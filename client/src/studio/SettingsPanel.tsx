@@ -1,0 +1,165 @@
+import { RotateCcw } from 'lucide-react';
+import type { EngineName, EngineStatus, Health } from '../api/types';
+import { ENGINES, engineClass, engineLabel } from '../lib/engines';
+import { defaults, type StudioSettings } from './settings';
+
+interface Props {
+  settings: StudioSettings;
+  update: (fn: (s: StudioSettings) => StudioSettings) => void;
+  health: Health | null;
+  groundTruth: string;
+  onGroundTruth: (v: string) => void;
+  gtFromSample: boolean;
+  disabled?: boolean;
+}
+
+const STATE_TEXT: Record<EngineStatus['state'], string> = {
+  ready: 'Ready',
+  loading: 'Loading',
+  idle: 'Loads on first use',
+  unavailable: 'Unavailable',
+};
+
+function StatusDot({ status }: { status: EngineStatus | undefined }) {
+  const state = status?.state ?? 'idle';
+  const text = status
+    ? state === 'unavailable'
+      ? `Unavailable: ${status.error ?? 'unknown reason'}`
+      : `${STATE_TEXT[state]}${status.version ? ` · ${status.version}` : ''}${status.model ? ` · ${status.model}` : ''}`
+    : 'Status unknown (backend not reachable)';
+  return (
+    <span className={`status-dot s-${state}`} title={text} role="img" aria-label={text}>
+      {state === 'loading' && <span className="status-pulse" aria-hidden />}
+    </span>
+  );
+}
+
+export function SettingsPanel({ settings, update, health, groundTruth, onGroundTruth, gtFromSample, disabled }: Props) {
+  const status = (e: EngineName) => health?.engines.find((x) => x.name === e);
+  const pre = settings.preprocess;
+  const setPre = (p: Partial<StudioSettings['preprocess']>) => update((s) => ({ ...s, preprocess: { ...s.preprocess, ...p } }));
+
+  return (
+    <>
+      <section className="panel-section" aria-labelledby="h-pre">
+        <h2 id="h-pre" className="panel-title">
+          Preprocessing
+        </h2>
+        <label className="switch">
+          <input type="checkbox" checked={pre.deskew} onChange={(e) => setPre({ deskew: e.target.checked })} disabled={disabled} />
+          Deskew
+        </label>
+        <label className="switch">
+          <input
+            type="checkbox"
+            checked={pre.normalize_illumination}
+            onChange={(e) => setPre({ normalize_illumination: e.target.checked })}
+            disabled={disabled}
+          />
+          Normalise illumination
+        </label>
+        <div className="field-row">
+          <span className="field-label" id="bin-label">
+            Binarisation
+          </span>
+          <div className="seg" role="radiogroup" aria-labelledby="bin-label">
+            {(['sauvola', 'otsu'] as const).map((b) => (
+              <button
+                key={b}
+                type="button"
+                role="radio"
+                aria-checked={pre.binarization === b}
+                onClick={() => setPre({ binarization: b })}
+                disabled={disabled}
+              >
+                {b === 'sauvola' ? 'Sauvola' : 'Otsu'}
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="panel-section" aria-labelledby="h-eng">
+        <div className="panel-title-row">
+          <h2 id="h-eng" className="panel-title">
+            Engines
+          </h2>
+          <button
+            type="button"
+            className="btn btn-quiet btn-small"
+            onClick={() => update(() => defaults(health?.default_weights))}
+            disabled={disabled}
+          >
+            <RotateCcw aria-hidden /> Reset to defaults
+          </button>
+        </div>
+        <ul className="engine-list">
+          {ENGINES.map((e) => {
+            const st = status(e);
+            const on = settings.enabled[e];
+            const w = settings.weights[e];
+            const label = st?.label ?? engineLabel(e);
+            return (
+              <li key={e} className={`engine-row ${engineClass(e)}${on ? '' : ' off'}`}>
+                <div className="engine-head">
+                  <StatusDot status={st} />
+                  <label className="switch engine-switch">
+                    <span className="engine-name">{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={on}
+                      onChange={(ev) => update((s) => ({ ...s, enabled: { ...s.enabled, [e]: ev.target.checked } }))}
+                      disabled={disabled}
+                    />
+                  </label>
+                </div>
+                <div className="engine-weight">
+                  <label htmlFor={`w-${e}`} className="field-label">
+                    Weight
+                  </label>
+                  <input
+                    id={`w-${e}`}
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={w}
+                    disabled={disabled || !on}
+                    aria-valuetext={w === 0 ? '0, reads but has no vote' : w.toFixed(2)}
+                    aria-label={`${label} weight`}
+                    onChange={(ev) => update((s) => ({ ...s, weights: { ...s.weights, [e]: Number(ev.target.value) } }))}
+                  />
+                  <output htmlFor={`w-${e}`} className="weight-value num">
+                    {w.toFixed(2)}
+                  </output>
+                </div>
+                {on && w === 0 && <p className="hint">Weight 0: reads and is shown, but has no vote.</p>}
+                {st?.state === 'unavailable' && <p className="hint engine-error">{st.error}</p>}
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+
+      <section className="panel-section" aria-labelledby="h-gt">
+        <h2 id="h-gt" className="panel-title">
+          Ground truth <span className="optional">optional</span>
+        </h2>
+        <textarea
+          id="gt"
+          aria-labelledby="h-gt"
+          aria-describedby="gt-hint"
+          rows={4}
+          value={groundTruth}
+          onChange={(e) => onGroundTruth(e.target.value)}
+          placeholder="Paste the true text to get CER and WER for every engine."
+          disabled={disabled}
+          spellCheck={false}
+        />
+        <p id="gt-hint" className="hint">
+          {gtFromSample ? 'Filled in from the sample’s transcript.' : 'Line breaks count as spaces when scoring.'}
+        </p>
+      </section>
+    </>
+  );
+}

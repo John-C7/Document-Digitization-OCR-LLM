@@ -1,0 +1,53 @@
+[project]
+name = "docdigitize"
+version = "3.1.0"
+description = "Handwritten document digitization: PP-OCRv6 + CRNN-CTC + Tesseract + EasyOCR, ROVER voting, constrained LLM correction"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "numpy>=1.26",
+    "opencv-contrib-python>=4.10",   # the same OpenCV build paddlex installs; two cv2 builds would clash
+    "pillow>=10",
+    "pypdfium2>=4.30",
+    "rapidfuzz>=3.9",
+    "reportlab>=4.2",
+    "httpx>=0.27",
+    "truststore>=0.10",
+    # engines
+    "paddleocr==3.7.0",
+    "paddlepaddle==3.3.1",
+    "pytesseract>=0.3.13",
+    "easyocr>=1.7.2",
+    "htr-pipeline",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.uv.sources]
+htr-pipeline = { path = "../HTRPipeline", editable = true }
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["docdigitize*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["models: needs the OCR models downloaded; run with -m models"]
+addopts = "-m \"not models\""
+
+[tool.ruff]
+line-length = 120
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B008", "B905", "E501"]  # B008: FastAPI File()/Form() defaults; long lines are fine
+
+[tool.ruff.lint.isort]
+known-first-party = ["docdigitize", "htr_pipeline"]

@@ -1,0 +1,24 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr libgl1
+      - run: uv --directory backend sync --extra dev --python 3.12
+      - run: uv --directory backend run ruff check docdigitize tests ../eval
+      - run: uv --directory backend run pytest   # fake engines; `-m models` stays manual
+      - run: scripts/check-scenarios.sh
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: client/package-lock.json }
+      - run: npm --prefix client ci
+      - run: npm --prefix client run lint
+      - run: npm --prefix client run typecheck
+      - run: npm --prefix client test          # vitest: client/src/lib (review, queue, find)
+      - run: npm --prefix client run build

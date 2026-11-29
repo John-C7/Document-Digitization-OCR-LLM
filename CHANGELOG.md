@@ -1,0 +1,151 @@
+# Changelog
+
+All notable changes to the **Document Digitization OCR-LLM** system are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [3.1.0] - 2026-10-03
+
+The studio becomes a working tool: check the words the vote was unsure about, read many pages at once and
+find things in them. Accuracy numbers are unchanged; nothing in the pipeline or ROVER changed.
+
+### Added
+- **Proofreading** (`specs/008`, ADR-0005). The Review tab steps through the flagged words with the word's crop,
+  its line, and every engine's (and the LLM's) reading. Keyboard-first. Decisions are stored per word
+  (`POST/DELETE /api/runs/{id}/review`), and the final text (decision > correction > consensus) is what every
+  export, `metrics.reviewed` and history search use. The transcript has a "Final" view.
+- **Batch runs** (`specs/009`). Several files go into a queue and are read one after another. Stop now cancels the run on
+  the server (`POST /api/runs/{id}/cancel`, the `accepted` and `cancelled` stream events), and Resume continues.
+  `GET /api/runs/active` lists runs in progress, which History shows.
+- **Find** (`specs/010`). `/` opens a find bar: matches are highlighted on the page and in the transcript, and Enter steps
+  through them. `GET /api/runs?q=` searches the final text of every run and returns a snippet.
+- **PAGE XML export** (2019 schema; a zip for multi-page runs), in the studio and the CLI (`--format page`).
+- A keyboard shortcuts dialog (`?`). vitest for the studio's pure functions. `make test` and CI run it, and
+  `scripts/check-scenarios.sh` now covers specs 008–010 and the vitest scenarios.
+
+### Fixed
+- `htr_pipeline` loaded both ONNX models when the package was imported. A checkout without `make models`
+  (CI, for example) failed SC-001-09, and every import took about 7 s. The models now load on first use, and the CRNN
+  engine loads them in `_load`, so missing weights still switch only that engine off.
+
+### Changed
+- The results column widens on large screens, so six tabs fit. The Copy button and the exports follow the
+  Final view.
+- The test fixtures (fake engines, the `client` fixture) moved to `backend/tests/conftest.py`.
+
+## [3.0.0] - 2026-10-02
+
+Measured before/after: `docs/findings.md`. Numbers: `eval/RESULTS.md` (reproduce with `make eval`).
+
+### Fixed
+- PaddleOCR never ran in 2.0.0: `paddleocr>=2.7` installs 3.x, which rejects `show_log`. Moved to the PaddleOCR 3.7
+  `.predict()` API with **PP-OCRv6** (`PP-OCRv6_medium_det` / `_rec`), pinned.
+- The ensemble aligned engines by line *index* and ignored "no word" votes, so it scored worse than any single engine
+  (samples CER 157%). Lines are now detected once and every engine reads the same crops, and ROVER counts null
+  votes (samples CER 4.2%, IAM subset 8.3%).
+- Confidence was clamped to 68–99%. It is now the measured vote share, and its calibration is reported.
+- Tesseract read nothing on most handwritten lines (crops are now scaled to 40 px). The CRNN's capitals no longer
+  count as errors in the vote.
+- `htr_pipeline` imported `pkg_resources` (removed in setuptools 81) and couldn't be installed.
+- The Gemini key was sent in the URL query string, and two browser pages shipped a `VITE_` key. Keys now stay
+  server-side, travel in a header and are never stored.
+
+### Added
+- PP-OCRv6 collapsed-line recovery (IAM CER 20.3% → 9.0%) and contraction joining (samples WER 34.6% → 24.0%).
+- Lexicon-assisted ROVER, with weights tuned on a dev split and scored on held-out lines.
+- **Constrained LLM correction**: only low-confidence words may change. Gemini, or any OpenAI-compatible
+  local server such as Ollama.
+- FastAPI backend with streamed progress, run history, scoring against ground truth, and exports to
+  TXT/MD/JSON/**ALTO XML**/**searchable PDF**, plus a CLI (`python -m docdigitize`).
+- Reproducible evaluation (`eval/`): a fixed IAM test subset, raw and normalised CER/WER, ablations, a
+  weight search and calibration.
+- New project page (academic) and studio: per-engine readings, the ROVER lattice, confidence overlays and the
+  correction diff.
+- 59 backend tests (plus 4 that need the models), `make` targets and CI.
+
+### Removed
+- The Flask app and its modules, the tkinter CLI scripts, the duplicate `HTRPipeline/data`, pricing,
+  testimonials, profile pictures, and the Poly/Mapping/Live OCR pages that called LAN addresses.
+
+## [2.0.0] - 2026-09-30
+
+### 🚀 Major Enhancements & Upgraded Algorithms
+
+#### 1. Advanced Computer Vision Preprocessing (`backend/preprocessor.py`)
+- **Automated Document Deskewing**:
+  - Implemented contour minimum area bounding rectangle and morphological text orientation detection to automatically correct document skew (±45° range).
+- **Background Illumination Normalization & Shadow Removal**:
+  - Added background illumination approximation using morphological dilation and adaptive difference normalization to eliminate harsh shadows from camera captures and degraded yellowed papers.
+- **Edge-Preserving Bilateral Smoothing**:
+  - Upgraded smoothing filter from naive Gaussian blur to bilateral filtering (`d=7`, `sigmaColor=50`, `sigmaSpace=50`), maintaining razor-sharp handwriting stroke edges while eliminating paper grain.
+- **Multi-Method Binarization**:
+  - Added support for both Otsu's global clustering threshold and Gaussian Adaptive thresholding (Sauvola-style) for uneven ink density.
+- **Multi-Stage Visual Previews**:
+  - Pipeline now returns base64 previews of all transformation stages: Original, Deskewed, Shadow-Removed, and Binarized.
+
+#### 2. ROVER Dynamic Sequence Alignment Consensus (`backend/ensemble_engine.py`)
+- **Needleman-Wunsch Global Word Sequence Alignment**:
+  - Replaced naive string padding (`.ljust()`) with dynamic programming sequence alignment across all model hypotheses with insertion/deletion gap tracking (`<null>` / `ε`).
+- **Word Transition Network (WTN) Voting**:
+  - Built slot-level voting with model-specific confidence weighting (`Custom CRNN-CTC: 1.25`, `PaddleOCR: 1.15`, `EasyOCR: 1.0`, `Tesseract: 0.85`).
+- **Lexicon-Assisted Consensus**:
+  - Integrated 370k-word English dictionary lookup bonus for candidate resolution.
+- **Character Confusion Resolution**:
+  - Added character-level discrepancy voting within aligned word slots for subtle OCR typos.
+- **Per-Line & Per-Word Confidence Scoring**:
+  - Returns detailed alignment metadata, consensus ratio, and high-confidence ratios.
+
+#### 3. State-of-the-Art Gemini Multimodal LLM Enhancement (`backend/llm_enhancer.py`)
+- **Latest Model Support**:
+  - Added full support for **Gemini 2.5 Flash** (default), **Gemini 2.0 Flash**, **Gemini 1.5 Flash**, and **Gemini 1.5 Pro** with automated fallbacks.
+- **Multimodal Visual Grounding**:
+  - When enabled, passes the document image alongside the OCR ensemble hypotheses so Gemini can visually inspect degraded strokes for ambiguous words.
+- **Domain-Tailored Restoration Presets**:
+  - Added 4 specialized domain prompts:
+    1. *Standard Document*: General handwriting & grammatical recovery.
+    2. *Historical Manuscript*: Paleographic restoration preserving archaic terminology.
+    3. *Completed Form*: Administrative records aligning labels with handwritten entries.
+    4. *Tabular Ledger*: Structured table and columnar data formatting.
+- **Interactive Word Diff Engine**:
+  - Implemented `difflib` sequence matching returning structured word insertions, deletions, and corrections between raw OCR consensus and LLM-enhanced text.
+
+#### 4. Frontend & User Interface Revamp (`client/`)
+- **Quick Test Sample Document Selector**:
+  - One-click load for bundled test manuscripts (`sample_1.png`, `sample_2.png`, `sample_2_line.png`).
+- **Side-by-Side Split View**:
+  - Added toggleable split screen comparing original document scan directly against restored text.
+- **Interactive Word Diff Viewer**:
+  - Visual badges highlighting words restored/corrected by the LLM vs raw OCR errors.
+- **Multi-Stage Image Inspector**:
+  - Interactive tabs switching between Original, Deskewed, Shadow-Removed, Binarized, and Bounding Box Word Detections.
+- **Multi-Format Export**:
+  - Instant export to PDF, Markdown (`.md`), JSON, and Plain Text (`.txt`).
+- **Modernized Responsive Design**:
+  - High-tech dark mode palette, smooth Tailwind transitions, and updated typography.
+
+#### 5. Security & Secret Remediation
+- **Complete Secret Elimination**:
+  - Fully removed all hardcoded API keys from frontend and backend components.
+  - Standardized on `GEMINI_API_KEY` (backend environment) and `VITE_GEMINI_API_KEY` (frontend environment / runtime UI entry).
+
+---
+
+## [1.0.0] - 2025-03-01
+
+### Initial Release
+- **Ensemble Architecture**:
+  - Custom CRNN-CTC model trained on the IAM Handwriting Database.
+  - Multi-OCR runner integrating EasyOCR, PaddleOCR, and Tesseract.
+- **Baseline ROVER Voting**:
+  - Character-level majority voting across models.
+- **Gemini LLM Integration**:
+  - Contextual post-processing with Google Gemini Pro.
+- **Evaluation & Benchmarking**:
+  - Levenshtein-based Word Error Rate (WER) and Character Error Rate (CER) calculation.
+- **PDF Generation**:
+  - Multi-page report generation using ReportLab.
+- **Web Interface**:
+  - Initial React + Vite client with webcam capture, form assistant (Poly), and landing page.

@@ -1,0 +1,96 @@
+{
+ "samples": {
+  "Custom CRNN-CTC": {
+   "cer": 0.8373,
+   "wer": 1.1442,
+   "cer_norm": 0.1012,
+   "wer_norm": 0.2952,
+   "ref_chars": 590,
+   "ref_words": 104,
+   "items": 3
+  },
+  "EasyOCR": {
+   "cer": 0.661,
+   "wer": 1.1442,
+   "cer_norm": 0.6143,
+   "wer_norm": 1.0667,
+   "ref_chars": 590,
+   "ref_words": 104,
+   "items": 3
+  },
+  "PaddleOCR": {
+   "cer": 1.0,
+   "wer": 1.0,
+   "cer_norm": 1.0,
+   "wer_norm": 1.0,
+   "ref_chars": 590,
+   "ref_words": 104,
+   "items": 3
+  },
+  "Tesseract": {
+   "cer": 0.4322,
+   "wer": 0.9519,
+   "cer_norm": 0.4154,
+   "wer_norm": 0.8952,
+   "ref_chars": 590,
+   "ref_words": 104,
+   "items": 3
+  },
+  "ensemble": {
+   "cer": 1.5746,
+   "wer": 2.25,
+   "cer_norm": 0.9459,
+   "wer_norm": 1.381,
+   "ref_chars": 590,
+   "ref_words": 104,
+   "items": 3
+  }
+ },
+ "iam": {
+  "Custom CRNN-CTC": {
+   "cer": 0.8723,
+   "wer": 1.1834,
+   "cer_norm": 0.1496,
+   "wer_norm": 0.4315,
+   "ref_chars": 4332,
+   "ref_words": 796,
+   "items": 100
+  },
+  "EasyOCR": {
+   "cer": 0.5972,
+   "wer": 1.0729,
+   "cer_norm": 0.551,
+   "wer_norm": 1.0452,
+   "ref_chars": 4332,
+   "ref_words": 796,
+   "items": 100
+  },
+  "PaddleOCR": {
+   "cer": 1.0,
+   "wer": 1.0,
+   "cer_norm": 1.0,
+   "wer_norm": 1.0,
+   "ref_chars": 4332,
+   "ref_words": 796,
+   "items": 100
+  },
+  "Tesseract": {
+   "cer": 0.536,
+   "wer": 0.9535,
+   "cer_norm": 0.4925,
+   "wer_norm": 0.8721,
+   "ref_chars": 4332,
+   "ref_words": 796,
+   "items": 100
+  },
+  "ensemble": {
+   "cer": 1.4407,
+   "wer": 2.0817,
+   "cer_norm": 0.9315,
+   "wer_norm": 1.4083,
+   "ref_chars": 4332,
+   "ref_words": 796,
+   "items": 100
+  }
+ }
+}

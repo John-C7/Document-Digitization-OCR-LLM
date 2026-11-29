@@ -1,0 +1,13 @@
+[project]
+name = "htr-pipeline"
+version = "1.2.0"
+description = "Word detector + CRNN-CTC reader for handwritten text (adapted from githubharald/HTRPipeline)"
+requires-python = ">=3.10"
+dependencies = ["numpy", "opencv-python-headless", "onnxruntime", "scikit-learn"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["htr_pipeline*"]

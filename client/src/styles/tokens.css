@@ -1,0 +1,113 @@
+/* Design tokens (spec 006, "Visual system"). Light is the default; dark applies when the system
+   asks for it and the reader hasn't chosen light, or when the reader chose dark. */
+
+:root {
+  --paper: #fbfbf8;
+  --surface: #ffffff;
+  --ink: #1b2130;
+  --muted: #5d6575;
+  --rule: #dfe2e8;
+  --accent: #2c4f9e;
+  --conf-low: #c2410c;
+  --conf-mid: #b7791f;
+  --conf-high: #2f7d5b;
+  --mark: #fff1b8;
+  --human: #0e7490;                    /* a word a person checked (spec 008) */
+  --find: #db2777;                     /* find matches (spec 010) */
+
+  --eng-paddle: #2c4f9e;
+  --eng-crnn: #7a4fa0;
+  --eng-tesseract: #5e7a2e;
+  --eng-easyocr: #a0522d;
+
+  /* derived */
+  --accent-ink: #ffffff;               /* text on the accent */
+  --rule-strong: #1b2130;              /* booktabs top/bottom rule */
+  --subtle: #f2f3f0;                   /* inset ground: code, image wells */
+  --hover: rgb(27 33 48 / 0.05);
+  --focus: #2c4f9e;
+  --danger: #b42318;
+  --danger-ground: #fdf0ee;
+  --shadow: 0 1px 2px rgb(27 33 48 / 0.06), 0 4px 16px rgb(27 33 48 / 0.08);
+  --tint: 20%;                         /* strength of confidence / engine tints */
+
+  --font-serif: 'Source Serif 4', 'Source Serif Pro', Georgia, 'Times New Roman', serif;
+  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+  --fs-xs: 0.8125rem;
+  --fs-sm: 0.875rem;
+  --fs-base: 1rem;
+  --fs-md: 1.125rem;
+  --fs-lg: 1.375rem;
+  --fs-xl: 1.75rem;
+  --fs-2xl: 2.5rem;
+
+  --radius: 6px;
+  --radius-sm: 4px;
+  --target: 40px;
+  --measure: 68ch;
+  --speed: 140ms;
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --paper: #111418;
+    --surface: #181c22;
+    --ink: #e7e9ee;
+    --muted: #a2a9b6;
+    --rule: #2b313b;
+    --accent: #91a9ee;
+    --conf-low: #fb8a5b;
+    --conf-mid: #e2b04a;
+    --conf-high: #6cc79b;
+    --mark: #4a3f12;
+    --human: #5fd4e8;
+    --find: #f79ac8;
+    --eng-paddle: #91a9ee;
+    --eng-crnn: #c3a0e0;
+    --eng-tesseract: #a9c46e;
+    --eng-easyocr: #e09a72;
+    --accent-ink: #111418;
+    --rule-strong: #c9ced8;
+    --subtle: #14181d;
+    --hover: rgb(231 233 238 / 0.06);
+    --focus: #91a9ee;
+    --danger: #ff8f84;
+    --danger-ground: #2a1715;
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 6px 20px rgb(0 0 0 / 0.35);
+    --tint: 26%;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme='dark'] {
+  --paper: #111418;
+  --surface: #181c22;
+  --ink: #e7e9ee;
+  --muted: #a2a9b6;
+  --rule: #2b313b;
+  --accent: #91a9ee;
+  --conf-low: #fb8a5b;
+  --conf-mid: #e2b04a;
+  --conf-high: #6cc79b;
+  --mark: #4a3f12;
+  --human: #5fd4e8;
+  --find: #f79ac8;
+  --eng-paddle: #91a9ee;
+  --eng-crnn: #c3a0e0;
+  --eng-tesseract: #a9c46e;
+  --eng-easyocr: #e09a72;
+  --accent-ink: #111418;
+  --rule-strong: #c9ced8;
+  --subtle: #14181d;
+  --hover: rgb(231 233 238 / 0.06);
+  --focus: #91a9ee;
+  --danger: #ff8f84;
+  --danger-ground: #2a1715;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 6px 20px rgb(0 0 0 / 0.35);
+  --tint: 26%;
+  color-scheme: dark;
+}
