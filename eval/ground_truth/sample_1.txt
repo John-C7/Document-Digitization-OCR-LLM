@@ -1,0 +1,5 @@
+This is a handwritten text recognition
+pipeline that operates on scanned pages
+and applies the following operations:
+Detect words
+Read words

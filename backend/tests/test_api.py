@@ -1,0 +1,142 @@
+"""API tests with fake engines: fast, no models needed."""
+import json
+import xml.etree.ElementTree as ET
+
+from fastapi.testclient import TestClient
+
+from docdigitize import api
+
+
+def test_SC_004_01_health_lists_engines_and_llm_config(client):
+    h = client.get("/api/health").json()
+    assert h["status"] == "ok" and {e["name"] for e in h["engines"]} == {"paddle", "crnn", "tesseract"}
+    assert "gemini_key_configured" in h["llm"] and "api_key" not in json.dumps(h).lower().replace("gemini_key_configured", "")
+
+
+def test_SC_004_02_samples_come_with_ground_truth(client):
+    s = client.get("/api/samples").json()
+    assert [x["id"] for x in s][:1] == ["sample_2_line"] and s[0]["ground_truth"].startswith("The doorman")
+    assert client.get(s[0]["image_url"]).headers["content-type"] == "image/png"
+
+
+def test_SC_004_03_streamed_run_reports_each_stage_then_the_result(client):
+    r = client.post("/api/runs?stream=1", data={"sample_id": "sample_2_line"})
+    events = [json.loads(x) for x in r.text.strip().split("\n")]
+    stages = [(e["stage"], e["status"]) for e in events if e["type"] == "progress"]
+    assert ("detect", "done") in stages and ("rover", "done") in stages and ("read:crnn", "done") in stages
+    run = events[-1]["run"]
+    assert events[-1]["type"] == "result"
+    assert run["text"] == "The doorman turned his attention"   # 2 of 3 engines say "attention"
+    assert run["metrics"]["consensus"]["cer"] == 0.0            # samples are scored automatically
+    assert client.get(run["pages"][0]["images"]["binary"]).status_code == 200
+
+
+def test_SC_004_04_plain_run_and_history(client):
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line",
+                                         "options": json.dumps({"weights": {"tesseract": 0, "crnn": 0}})}).json()
+    assert run["options"]["weights"]["tesseract"] == 0.0
+    assert run["text"] == "The doorman turned his attentian"     # only PP-OCRv6 votes now
+    assert [r["id"] for r in client.get("/api/runs").json()] == [run["id"]]
+    assert client.get(f"/api/runs/{run['id']}").json()["id"] == run["id"]
+    assert client.delete(f"/api/runs/{run['id']}").status_code == 204
+    assert client.get(f"/api/runs/{run['id']}").status_code == 404
+
+
+def test_SC_004_05_bad_inputs_are_422_with_a_message(client):
+    assert client.post("/api/runs", data={}).status_code == 422
+    r = client.post("/api/runs", files={"file": ("x.png", b"not an image", "image/png")})
+    assert r.status_code == 422 and "Couldn't read" in r.json()["error"]
+    r = client.post("/api/runs", data={"sample_id": "sample_2_line", "options": json.dumps({"weights": {"paddle": 99}})})
+    assert r.status_code == 422
+
+
+def test_SC_004_08_run_ids_are_validated(client):
+    assert client.get("/api/runs/..%2f..%2fetc").status_code == 404
+    assert client.get("/api/runs/zzz/pages/0/original.jpg").status_code == 404
+
+
+def test_SC_004_06_score_and_correct(client, monkeypatch):
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line", "options": json.dumps({"weights": {"tesseract": 0, "crnn": 0}})}).json()
+    scored = client.post(f"/api/runs/{run['id']}/score", json={"ground_truth": "The doorman turned his attention"}).json()
+    assert scored["metrics"]["consensus"]["wer"] == 0.2
+
+    from docdigitize import correct as C
+    monkeypatch.setattr(C, "_complete", lambda p, req, img: ('{"lines": ["The doorman turned his attention"]}', "gemini", "m"))
+    out = client.post(f"/api/runs/{run['id']}/correct", json={"mode": "free"}, headers={"X-Gemini-Key": "k"}).json()
+    assert out["correction"]["pages"]["0"] == ["The doorman turned his attention"]
+    assert out["metrics"]["corrected"]["wer"] == 0.0
+    assert "k" not in json.dumps(out["correction"]).replace('"k', "")  # the key isn't stored
+    assert client.delete(f"/api/runs/{run['id']}/correct").json()["correction"] is None
+
+
+def test_SC_004_07_exports(client):
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    base = f"/api/runs/{run['id']}/export"
+    assert client.get(f"{base}/txt").text.strip() == run["text"]
+    assert client.get(f"{base}/md").text.startswith("# Single cursive line")
+    assert json.loads(client.get(f"{base}/json").text)["id"] == run["id"]
+    alto = ET.fromstring(client.get(f"{base}/alto").content)
+    ns = {"a": "http://www.loc.gov/standards/alto/ns-v4#"}
+    assert [s.get("CONTENT") for s in alto.findall(".//a:String", ns)] == run["text"].split()
+    pdf = client.get(f"{base}/pdf")
+    assert pdf.content.startswith(b"%PDF") and 'filename="Single_cursive_line.pdf"' in pdf.headers["content-disposition"]
+    assert client.get(f"{base}/docx").status_code == 404
+
+
+def test_SC_004_09_built_studio_is_served(tmp_path, monkeypatch):
+    import dataclasses
+    import importlib
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><title>studio</title>")
+    (dist / "assets" / "app.js").write_text("console.log(1)")
+    monkeypatch.setattr("docdigitize.config.settings", dataclasses.replace(api.settings, client_dist=dist))
+    fresh = importlib.reload(api)
+    try:
+        c = TestClient(fresh.app)
+        assert "studio" in c.get("/studio/runs/abc").text
+        assert c.get("/assets/app.js").text == "console.log(1)"
+        assert c.get("/api/health").json()["status"] == "ok"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(api)
+
+
+def test_SC_004_10_cli_writes_a_file(client, tmp_path, capsys):
+    import shutil
+    from pathlib import Path
+
+    from docdigitize.__main__ import main
+    src = Path(api.settings.samples_dir) / "sample_2_line.png"
+    img = tmp_path / "line.png"
+    shutil.copy(src, img)
+    assert main([str(img), "--format", "md", "--out", str(tmp_path / "out")]) == 0
+    assert (tmp_path / "out" / "line.md").read_text().startswith("# line.png")
+    assert "doorman" in capsys.readouterr().out.lower()
+
+
+def test_SC_004_11_page_xml(client):
+    import io
+    import zipfile
+
+    from docdigitize import export
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    r = client.get(f"/api/runs/{run['id']}/export/page")
+    assert r.headers["content-type"].startswith("application/xml")
+    assert 'filename="Single_cursive_line.xml"' in r.headers["content-disposition"]
+    ns = {"p": "http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15"}
+    root = ET.fromstring(r.content)
+    page = root.find("p:Page", ns)
+    assert (page.get("imageWidth"), page.get("imageHeight")) == (str(run["pages"][0]["width"]), str(run["pages"][0]["height"]))
+    [line] = root.findall(".//p:TextLine", ns)
+    assert line.find("p:TextEquiv/p:Unicode", ns).text == run["text"]
+    assert len(line.find("p:Coords", ns).get("points").split()) == 4
+    words = line.findall("p:Word", ns)
+    assert [w.find("p:TextEquiv/p:Unicode", ns).text for w in words] == run["text"].split()
+    assert float(words[-1].find("p:TextEquiv", ns).get("conf")) == run["pages"][0]["lines"][0]["words"][-1]["conf"]
+
+    two = json.loads(json.dumps(run))
+    two["pages"].append({**two["pages"][0], "index": 1})
+    body, media, name = export.to_page(two, "notes")
+    assert media == "application/zip" and name == "notes_page.zip"
+    assert zipfile.ZipFile(io.BytesIO(body)).namelist() == ["notes_p1.xml", "notes_p2.xml"]

@@ -1,0 +1,90 @@
+# Findings: v2 (PR #1) → v3
+
+All numbers were measured on 2026-10-02 on an Apple M4 Pro, CPU only, with the same data, metric code and
+pooling (`backend/docdigitize/metrics.py`):
+- **v2** is the `improvements` branch (commit 42f2172) run as shipped (`eval/v2_baseline.json`);
+- **v3** is this branch (`eval/RESULTS.md`).
+
+CER/WER are in %; lower is better.
+
+## Headline
+
+| | Samples (3 pages) CER / WER | IAM subset (100 lines) CER / WER |
+|---|---|---|
+| v2 ensemble, as shipped | 157.5 / 225.0 | 144.1 / 208.2 |
+| v2 best single engine (Tesseract) | 43.2 / 95.2 | 53.6 / 95.4 |
+| v3 PP-OCRv6 alone | 4.6 / 24.0 | 9.0 / 34.2 |
+| **v3 ROVER (default)** | **4.2 / 20.2** | **8.3 / 29.6** |
+
+A CER over 100% means the output had more errors than the reference had characters: v2's
+ensemble added words. The papers report 7% for the ensemble and 5% with the LLM. Those may hold
+for the setup in the papers, but the v2 code with today's dependencies does not reproduce them.
+
+## What was wrong in v2, and the fix
+
+| # | Problem | Evidence | Fix (spec) |
+|---|---|---|---|
+| 1 | PaddleOCR never ran: `paddleocr>=2.7` installs 3.x, which rejects `show_log`; the error was caught and logged as a "notice" | v2 PaddleOCR CER 100% (empty output) | PaddleOCR 3.7 `.predict()` API, PP-OCRv6, pinned (001-01) |
+| 2 | Engines were aligned by line *index*; EasyOCR returns words, not lines | v2 ensemble CER worse than every engine | detect lines once and read the same crops with every engine (001-02) |
+| 3 | ROVER ignored "no word here" votes, so every insertion survived | "haul wert hen tuk" in v2 output | null votes (002-02) |
+| 4 | Words compared by character *sets* (Jaccard): "on" matched "no" | — | normalised Levenshtein similarity (002-01) |
+| 5 | Confidence clamped to 68–99%, and a flat 86% for a single engine | 83–95% shown with CER over 100% | vote share, unclamped; calibration measured (002-04) |
+| 6 | Tesseract fed whole pages or 130 px lines, so it read nothing on most lines | sample_2 CER 0.70 → 0.34 after scaling | 40 px line crops (001-07) |
+| 7 | The CRNN only knows capitals, so CER looked like 84% | normalised CER 13% | case-insensitive voting, case taken from aware engines (002-03) |
+| 8 | `pkg_resources` removed from setuptools; `pip install -e HTRPipeline/` had no packaging | ImportError | `importlib`/`pathlib` paths and a `pyproject.toml` (001-09) |
+| 9 | The Gemini key went in the URL query string; browser pages shipped a `VITE_` key | — | header-only, server-side, never stored (003-04) |
+| 10 | The LLM rewrites freely | — | constrained mode: only flagged words may change (003) |
+| 11 | Retired model names hard-coded (Gemini 1.5) | — | all model names in config |
+| 12 | `/poly`, `/mapping` and `/test` called LAN IPs (192.168.x.x) | — | removed (006-06) |
+| 13 | Landing page: pricing tiers, invented testimonials, ".AI" branding | — | academic project page (006) |
+| 14 | Wrong journal name in the README ("Journal of Open Source Software and Technology") | the journal's own metadata | "Journal of Information Technology and Sciences" (007-03) |
+
+## New failure modes found in PP-OCRv6, and the fixes
+
+- **Collapsed lines.** On 11 of 100 IAM lines, PP-OCRv6_medium_rec returned "[" or "T" for a
+  clearly written line; the same line cut in two reads fine. A width-based check plus a chunked
+  re-read took PP-OCRv6's IAM CER from **20.3% to 9.0%** (001-03).
+- **"can' t".** It puts a space after an apostrophe. Joining contractions took samples WER from
+  **34.6% to 24.0%** (001-05).
+- **One missed line.** It detected nothing on one tightly cropped IAM line, so a whole-strip
+  fallback was added (001-04).
+
+## What ROVER adds on top of PP-OCRv6, measured honestly
+
+- On the 50 held-out IAM lines (weights tuned on the other 50), CER is **11.0 → 10.3**.
+  WER falls more, **37.0 → 31.9**, because the CRNN's dictionary spellings fix whole words.
+- On the full 100 lines CER is 9.0 → 8.3 and WER 34.2 → 29.6; on the samples CER is 4.6 → 4.2 and
+  WER 24.0 → 20.2.
+- Without the lexicon bonus, ROVER is no better than PP-OCRv6 alone (IAM 9.3 vs 9.0). The gain
+  comes from the CRNN and Tesseract agreeing on *real words* where PP-OCRv6 misspells.
+- **The confidence is informative.** On IAM, words under 0.6 confidence are wrong 45% of the time
+  and words above it 5%, and the flagged words contain 85% of all word errors. The flags are broad,
+  though: 39% of words are flagged (298 of 762). A reviewer, or the LLM in constrained mode, can
+  skip the other 61% and miss only 15% of the errors. Raising precision means fewer flagged words
+  (a lower threshold, or a calibrated per-engine confidence); that's worth trying.
+- **The weakest engine adds nothing.** Removing EasyOCR changes nothing; its searched weight is 0.
+  It stays in the studio as a reader for comparison.
+
+## Negative results (kept on purpose)
+
+- **Equal weights** are worse than PP-OCRv6 alone on CER (IAM 11.6 vs 9.0).
+- **Gating** ("the strongest engine keeps its word unless two others agree") didn't help at
+  any weight setting.
+- **Dictionary re-spacing** ("legof" → "leg of") made WER *worse* (35.7 → 37.8), because
+  misspelled words split into dictionary fragments ("attentian" → "attent ian"). Not used.
+- **Preprocessing** doesn't help PP-OCRv6 on clean scans (9.0 vs 8.9) and slightly hurts ROVER
+  (8.3 vs 7.7 on IAM). It helps Tesseract (47.3 → 36.1 on the samples). The bundled sets are flat,
+  unshadowed scans, so the stages' value on phone photos is **untested**. That needs a photo
+  set (spec 005 [HAND]).
+- **Detector input size** (limit side 64 → 4000) made no difference to the collapsed lines; the
+  recogniser was the cause.
+
+## Not tried yet (roadmap)
+
+- **PaddleOCR-VL-1.6** (0.9B document VLM) as a fifth reader or as the corrector: likely the
+  biggest single gain on hard handwriting.
+- **The CRNN with the HTR word detector instead of PP-OCRv6's word regions.** v2's CRNN had a
+  lower normalised CER on the samples (10.1 vs 13.4), but a higher one on IAM (15.0 vs 12.9).
+- **LLM correction measured on the eval sets** (`run_eval.py --llm`); this needs a key.
+- **Character-level ROVER** inside disagreeing word slots, and a bootstrap confidence interval
+  for small differences.

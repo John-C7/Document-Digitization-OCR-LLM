@@ -1,0 +1,264 @@
+{
+ "id": "teaser",
+ "version": "3.0.0",
+ "created_at": "2026-10-02T16:55:36",
+ "source": {
+  "name": "Single cursive line",
+  "kind": "sample",
+  "sample_id": "sample_2_line",
+  "pages": 1
+ },
+ "options": {
+  "preprocess": {
+   "deskew": true,
+   "normalize_illumination": true,
+   "binarization": "sauvola"
+  },
+  "engines": [
+   "paddle",
+   "crnn",
+   "tesseract",
+   "easyocr"
+  ],
+  "weights": {
+   "paddle": 1.0,
+   "crnn": 0.9,
+   "tesseract": 0.7,
+   "easyocr": 0.0
+  }
+ },
+ "engines_used": [
+  "paddle",
+  "crnn",
+  "tesseract",
+  "easyocr"
+ ],
+ "pages": [
+  {
+   "index": 0,
+   "width": 2116,
+   "height": 198,
+   "skew_deg": -0.0,
+   "detector": "PP-OCRv6 det",
+   "timings_ms": {
+    "preprocess": 18.5,
+    "detect": 6233.9,
+    "read:paddle": 0.0,
+    "read:crnn": 72.0,
+    "read:tesseract": 736.1,
+    "read:easyocr": 75.9,
+    "rover": 41.0
+   },
+   "images": {
+    "original": "/teaser/sample_2_line.png",
+    "deskewed": "/teaser/sample_2_line.png",
+    "normalized": "/teaser/sample_2_line.png",
+    "enhanced": "/teaser/sample_2_line.png",
+    "binary": "/teaser/sample_2_line.png"
+   },
+   "lines": [
+    {
+     "id": 0,
+     "box": [
+      0,
+      41,
+      1759,
+      159
+     ],
+     "quad": [
+      [
+       -0.6000000238418579,
+       149.0
+      ],
+      [
+       0.0,
+       41.0
+      ],
+      [
+       1759.5999755859375,
+       51.0
+      ],
+      [
+       1759.0,
+       159.0
+      ]
+     ],
+     "text": "The doorman turned his attention",
+     "conf": 0.574,
+     "hypotheses": {
+      "paddle": {
+       "text": "The doorman turned his attentian",
+       "conf": 0.964
+      },
+      "crnn": {
+       "text": "THE TOORMAR TURNED SIS ATTENTION",
+       "conf": null
+      },
+      "tesseract": {
+       "text": "",
+       "conf": null
+      },
+      "easyocr": {
+       "text": "The dotny Hutned 6s ale~Hias",
+       "conf": 0.082
+      }
+     },
+     "words": [
+      {
+       "text": "The",
+       "conf": 0.806,
+       "votes": {
+        "paddle": "The",
+        "crnn": "THE",
+        "tesseract": null
+       },
+       "support": [
+        "crnn",
+        "paddle"
+       ],
+       "box": [
+        71,
+        41,
+        177,
+        159
+       ],
+       "flagged": false
+      },
+      {
+       "text": "doorman",
+       "conf": 0.453,
+       "votes": {
+        "paddle": "doorman",
+        "crnn": "TOORMAR",
+        "tesseract": null
+       },
+       "support": [
+        "paddle"
+       ],
+       "box": [
+        266,
+        41,
+        657,
+        159
+       ],
+       "flagged": true
+      },
+      {
+       "text": "turned",
+       "conf": 0.806,
+       "votes": {
+        "paddle": "turned",
+        "crnn": "TURNED",
+        "tesseract": null
+       },
+       "support": [
+        "crnn",
+        "paddle"
+       ],
+       "box": [
+        764,
+        41,
+        1030,
+        159
+       ],
+       "flagged": false
+      },
+      {
+       "text": "his",
+       "conf": 0.453,
+       "votes": {
+        "paddle": "his",
+        "crnn": "SIS",
+        "tesseract": null
+       },
+       "support": [
+        "paddle"
+       ],
+       "box": [
+        1137,
+        41,
+        1225,
+        159
+       ],
+       "flagged": true
+      },
+      {
+       "text": "attention",
+       "conf": 0.353,
+       "votes": {
+        "paddle": "attentian",
+        "crnn": "ATTENTION",
+        "tesseract": null
+       },
+       "support": [
+        "crnn"
+       ],
+       "box": [
+        1311,
+        38,
+        1705,
+        159
+       ],
+       "flagged": true
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "summary": {
+  "lines": 1,
+  "words": 5,
+  "flagged": 3,
+  "mean_conf": 0.574,
+  "seconds": 9.83
+ },
+ "text": "The doorman turned his attention",
+ "correction": null,
+ "ground_truth": "The doorman turned his attention\n",
+ "metrics": {
+  "consensus": {
+   "cer": 0.0,
+   "wer": 0.0,
+   "cer_norm": 0.0,
+   "wer_norm": 0.0,
+   "ref_chars": 32,
+   "ref_words": 5
+  },
+  "engines": {
+   "paddle": {
+    "cer": 0.0312,
+    "wer": 0.2,
+    "cer_norm": 0.0312,
+    "wer_norm": 0.2,
+    "ref_chars": 32,
+    "ref_words": 5
+   },
+   "crnn": {
+    "cer": 0.8438,
+    "wer": 1.0,
+    "cer_norm": 0.0938,
+    "wer_norm": 0.4,
+    "ref_chars": 32,
+    "ref_words": 5
+   },
+   "tesseract": {
+    "cer": 1.0,
+    "wer": 1.0,
+    "cer_norm": 1.0,
+    "wer_norm": 1.0,
+    "ref_chars": 32,
+    "ref_words": 5
+   },
+   "easyocr": {
+    "cer": 0.4688,
+    "wer": 0.8,
+    "cer_norm": 0.4688,
+    "wer_norm": 1.0,
+    "ref_chars": 32,
+    "ref_words": 5
+   }
+  },
+  "corrected": null
+ }
+}

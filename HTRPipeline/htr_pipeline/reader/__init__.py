@@ -1,20 +1,23 @@
 import json
 import math
+from functools import lru_cache
 from typing import Optional
 
 import cv2
 import numpy as np
 import onnxruntime as ort
-from pkg_resources import resource_filename
+
+from ..model_files import model_path, providers
 
 from .ctc import ctc_best_path, ctc_single_word_beam_search, PrefixTree
 
 
+@lru_cache(maxsize=1)
 def _load_model():
-    """Loads model and model metadata."""
-    ort_session = ort.InferenceSession(resource_filename('htr_pipeline', 'models/reader.onnx'),
-                                       providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
-    with open(resource_filename('htr_pipeline', 'models/reader.json')) as f:
+    """Loads model and model metadata on first use (not at import, so the package imports without weights)."""
+    ort_session = ort.InferenceSession(str(model_path('reader.onnx')),
+                                       providers=providers())
+    with open(model_path('reader.json')) as f:
         chars = json.load(f)['chars']
     return ort_session, chars
 
@@ -45,20 +48,18 @@ def transform(img: np.ndarray) -> np.ndarray:
     return res / 255 - 0.5
 
 
-# global vars holding the model and model metadata
-_ORT_SESSION, _CHARS = _load_model()
-
 
 def read(img: np.ndarray, decoder: str, prefix_tree: Optional[PrefixTree] = None) -> str:
     """Recognizes text in image."""
     img = transform(img)
     img = img[None, None].astype(np.float32)
-    outputs = _ORT_SESSION.run(None, {'input': img})
+    session, chars = _load_model()
+    outputs = session.run(None, {'input': img})
 
     if decoder == 'best_path':
-        text = ctc_best_path(outputs[0], _CHARS)[0]
+        text = ctc_best_path(outputs[0], chars)[0]
     elif decoder == 'word_beam_search':
-        text = ctc_single_word_beam_search(outputs[0], _CHARS, 25, prefix_tree)[0]
+        text = ctc_single_word_beam_search(outputs[0], chars, 25, prefix_tree)[0]
     else:
         raise Exception('Unknown decoder. Available: "best_path" and "word_beam_search".')
 

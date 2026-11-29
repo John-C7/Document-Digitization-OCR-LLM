@@ -1,11 +1,13 @@
 from collections import defaultdict
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import List
 
 import cv2
 import numpy as np
 import onnxruntime as ort
-from pkg_resources import resource_filename
+
+from ..model_files import model_path, providers
 from sklearn.cluster import DBSCAN
 
 from .aabb import AABB
@@ -14,16 +16,15 @@ from .coding import decode, fg_by_cc, fg_by_threshold
 from .iou import compute_iou
 
 
+@lru_cache(maxsize=1)
 def _load_model():
-    """Loads model and model metadata."""
-    ort_session = ort.InferenceSession(resource_filename('htr_pipeline', 'models/detector.onnx'),
-                                       providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
+    """Loads the model on first use (not at import, so the package imports without weights)."""
+    ort_session = ort.InferenceSession(str(model_path('detector.onnx')),
+                                       providers=providers())
 
     return ort_session
 
 
-# global vars holding the model and model metadata
-_ORT_SESSION = _load_model()
 
 
 @dataclass
@@ -50,7 +51,7 @@ def detect(img: np.ndarray, scale: float, margin: int) -> List[DetectorRes]:
     img_padded = pad_image(img_resized)
     img_batch = img_padded.astype(np.float32)[None, None] / 255 - 0.5
 
-    outputs = _ORT_SESSION.run(None, {'input': img_batch})
+    outputs = _load_model().run(None, {'input': img_batch})
     pred_map = outputs[0][0]
     aabbs = decode(pred_map, comp_fg=fg_by_cc(0.5, 100), f=img_batch.shape[2] / pred_map.shape[1])
     aabbs = [aabb.scale(1 / scale, 1 / scale) for aabb in aabbs if aabb.scale(1 / scale, 1 / scale)]

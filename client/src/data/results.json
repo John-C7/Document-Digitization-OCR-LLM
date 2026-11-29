@@ -1,0 +1,541 @@
+{
+ "version": "3.0.0",
+ "generated": "2026-10-02",
+ "machine": "arm64 Darwin, CPU only",
+ "commit": "42f2172+dirty",
+ "command": "make eval",
+ "datasets": {
+  "samples": {
+   "items": 3,
+   "systems": {
+    "paddle": {
+     "cer": 0.0458,
+     "wer": 0.2404,
+     "cer_norm": 0.0384,
+     "wer_norm": 0.1714,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "crnn": {
+     "cer": 0.8203,
+     "wer": 1.0481,
+     "cer_norm": 0.1344,
+     "wer_norm": 0.4952,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "tesseract": {
+     "cer": 0.361,
+     "wer": 0.8173,
+     "cer_norm": 0.3508,
+     "wer_norm": 0.7714,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "easyocr": {
+     "cer": 0.4254,
+     "wer": 0.9808,
+     "cer_norm": 0.4101,
+     "wer_norm": 0.9429,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "rover": {
+     "cer": 0.0424,
+     "wer": 0.2019,
+     "cer_norm": 0.0314,
+     "wer_norm": 0.1238,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "rover_equal": {
+     "cer": 0.0593,
+     "wer": 0.2692,
+     "cer_norm": 0.0314,
+     "wer_norm": 0.1048,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "rover_no_lexicon": {
+     "cer": 0.0525,
+     "wer": 0.2404,
+     "cer_norm": 0.0436,
+     "wer_norm": 0.1714,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    }
+   },
+   "ablation": {
+    "without_paddle": {
+     "cer": 0.1932,
+     "wer": 0.6538,
+     "cer_norm": 0.1431,
+     "wer_norm": 0.4952,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "without_crnn": {
+     "cer": 0.0458,
+     "wer": 0.2404,
+     "cer_norm": 0.0384,
+     "wer_norm": 0.1714,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "without_tesseract": {
+     "cer": 0.0576,
+     "wer": 0.2404,
+     "cer_norm": 0.0489,
+     "wer_norm": 0.1619,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "without_easyocr": {
+     "cer": 0.0424,
+     "wer": 0.2019,
+     "cer_norm": 0.0314,
+     "wer_norm": 0.1238,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    }
+   },
+   "calibration": {
+    "words": 105,
+    "ece": 0.237,
+    "bins": [
+     {
+      "lo": 0.0,
+      "hi": 0.1,
+      "n": 0,
+      "accuracy": null
+     },
+     {
+      "lo": 0.1,
+      "hi": 0.2,
+      "n": 0,
+      "accuracy": null
+     },
+     {
+      "lo": 0.2,
+      "hi": 0.3,
+      "n": 1,
+      "accuracy": 0.0
+     },
+     {
+      "lo": 0.3,
+      "hi": 0.4,
+      "n": 5,
+      "accuracy": 1.0
+     },
+     {
+      "lo": 0.4,
+      "hi": 0.5,
+      "n": 37,
+      "accuracy": 0.703
+     },
+     {
+      "lo": 0.5,
+      "hi": 0.6,
+      "n": 2,
+      "accuracy": 1.0
+     },
+     {
+      "lo": 0.6,
+      "hi": 0.7,
+      "n": 9,
+      "accuracy": 1.0
+     },
+     {
+      "lo": 0.7,
+      "hi": 0.8,
+      "n": 25,
+      "accuracy": 0.96
+     },
+     {
+      "lo": 0.8,
+      "hi": 0.9,
+      "n": 14,
+      "accuracy": 1.0
+     },
+     {
+      "lo": 0.9,
+      "hi": 1.0,
+      "n": 12,
+      "accuracy": 1.0
+     }
+    ],
+    "flagged": 45,
+    "flagged_error_rate": 0.267,
+    "unflagged_error_rate": 0.017,
+    "errors_caught_by_flags": 0.923
+   },
+   "seconds_per_item": 7.04,
+   "preprocess_off": {
+    "paddle": {
+     "cer": 0.0458,
+     "wer": 0.2404,
+     "cer_norm": 0.0384,
+     "wer_norm": 0.1714,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "crnn": {
+     "cer": 0.8237,
+     "wer": 1.0481,
+     "cer_norm": 0.1344,
+     "wer_norm": 0.4952,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "tesseract": {
+     "cer": 0.4729,
+     "wer": 0.875,
+     "cer_norm": 0.459,
+     "wer_norm": 0.8571,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "easyocr": {
+     "cer": 0.422,
+     "wer": 0.9712,
+     "cer_norm": 0.4049,
+     "wer_norm": 0.9333,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "rover": {
+     "cer": 0.0356,
+     "wer": 0.1923,
+     "cer_norm": 0.0262,
+     "wer_norm": 0.1143,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    }
+   }
+  },
+  "iam": {
+   "items": 100,
+   "systems": {
+    "paddle": {
+     "cer": 0.09,
+     "wer": 0.3417,
+     "cer_norm": 0.0779,
+     "wer_norm": 0.2817,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "crnn": {
+     "cer": 0.84,
+     "wer": 1.0214,
+     "cer_norm": 0.1291,
+     "wer_norm": 0.4651,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "tesseract": {
+     "cer": 0.4028,
+     "wer": 0.8241,
+     "cer_norm": 0.3788,
+     "wer_norm": 0.7481,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "easyocr": {
+     "cer": 0.4464,
+     "wer": 0.9698,
+     "cer_norm": 0.4238,
+     "wer_norm": 0.8786,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "rover": {
+     "cer": 0.0826,
+     "wer": 0.2965,
+     "cer_norm": 0.0676,
+     "wer_norm": 0.2313,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "rover_equal": {
+     "cer": 0.1159,
+     "wer": 0.353,
+     "cer_norm": 0.0873,
+     "wer_norm": 0.2326,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "rover_no_lexicon": {
+     "cer": 0.0935,
+     "wer": 0.3417,
+     "cer_norm": 0.0798,
+     "wer_norm": 0.2804,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    }
+   },
+   "ablation": {
+    "without_paddle": {
+     "cer": 0.1867,
+     "wer": 0.6156,
+     "cer_norm": 0.1287,
+     "wer_norm": 0.4315,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "without_crnn": {
+     "cer": 0.1,
+     "wer": 0.3467,
+     "cer_norm": 0.0854,
+     "wer_norm": 0.2791,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "without_tesseract": {
+     "cer": 0.087,
+     "wer": 0.3103,
+     "cer_norm": 0.0746,
+     "wer_norm": 0.2494,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "without_easyocr": {
+     "cer": 0.0826,
+     "wer": 0.2965,
+     "cer_norm": 0.0676,
+     "wer_norm": 0.2313,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    }
+   },
+   "calibration": {
+    "words": 762,
+    "ece": 0.133,
+    "bins": [
+     {
+      "lo": 0.0,
+      "hi": 0.1,
+      "n": 0,
+      "accuracy": null
+     },
+     {
+      "lo": 0.1,
+      "hi": 0.2,
+      "n": 0,
+      "accuracy": null
+     },
+     {
+      "lo": 0.2,
+      "hi": 0.3,
+      "n": 2,
+      "accuracy": 0.5
+     },
+     {
+      "lo": 0.3,
+      "hi": 0.4,
+      "n": 61,
+      "accuracy": 0.656
+     },
+     {
+      "lo": 0.4,
+      "hi": 0.5,
+      "n": 228,
+      "accuracy": 0.513
+     },
+     {
+      "lo": 0.5,
+      "hi": 0.6,
+      "n": 7,
+      "accuracy": 1.0
+     },
+     {
+      "lo": 0.6,
+      "hi": 0.7,
+      "n": 71,
+      "accuracy": 0.915
+     },
+     {
+      "lo": 0.7,
+      "hi": 0.8,
+      "n": 176,
+      "accuracy": 0.932
+     },
+     {
+      "lo": 0.8,
+      "hi": 0.9,
+      "n": 80,
+      "accuracy": 0.95
+     },
+     {
+      "lo": 0.9,
+      "hi": 1.0,
+      "n": 137,
+      "accuracy": 0.993
+     }
+    ],
+    "flagged": 298,
+    "flagged_error_rate": 0.446,
+    "unflagged_error_rate": 0.05,
+    "errors_caught_by_flags": 0.853
+   },
+   "seconds_per_item": 0.94,
+   "weight_search": {
+    "dev_items": 50,
+    "test_items": 50,
+    "weights": {
+     "paddle": 1.0,
+     "crnn": 0.9,
+     "tesseract": 0.7,
+     "easyocr": 0.0
+    },
+    "lexicon_bonus": 1.5,
+    "test_tuned": {
+     "cer": 0.1029,
+     "wer": 0.319,
+     "cer_norm": 0.0833,
+     "wer_norm": 0.2467,
+     "ref_chars": 2099,
+     "ref_words": 395,
+     "items": 50
+    },
+    "test_default": {
+     "cer": 0.1029,
+     "wer": 0.319,
+     "cer_norm": 0.0833,
+     "wer_norm": 0.2467,
+     "ref_chars": 2099,
+     "ref_words": 395,
+     "items": 50
+    },
+    "test_paddle": {
+     "cer": 0.1101,
+     "wer": 0.3696,
+     "cer_norm": 0.0959,
+     "wer_norm": 0.305,
+     "ref_chars": 2099,
+     "ref_words": 395,
+     "items": 50
+    }
+   },
+   "preprocess_off": {
+    "paddle": {
+     "cer": 0.0886,
+     "wer": 0.3379,
+     "cer_norm": 0.0772,
+     "wer_norm": 0.2804,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "crnn": {
+     "cer": 0.8382,
+     "wer": 1.0226,
+     "cer_norm": 0.1236,
+     "wer_norm": 0.4496,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "tesseract": {
+     "cer": 0.4139,
+     "wer": 0.8065,
+     "cer_norm": 0.3911,
+     "wer_norm": 0.7468,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "easyocr": {
+     "cer": 0.4425,
+     "wer": 0.9749,
+     "cer_norm": 0.4175,
+     "wer_norm": 0.8824,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "rover": {
+     "cer": 0.0773,
+     "wer": 0.2877,
+     "cer_norm": 0.063,
+     "wer_norm": 0.2196,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    }
+   }
+  }
+ },
+ "engines": [
+  {
+   "name": "paddle",
+   "label": "PP-OCRv6",
+   "state": "ready",
+   "error": null,
+   "version": "3.7.0",
+   "model": "PP-OCRv6_medium_det + PP-OCRv6_medium_rec",
+   "case_aware": true,
+   "description": "PaddleOCR 3.7 text detection + recognition (PP-OCRv6)",
+   "load_ms": 4135
+  },
+  {
+   "name": "crnn",
+   "label": "Custom CRNN-CTC",
+   "state": "ready",
+   "error": null,
+   "version": "htr-pipeline 1.2",
+   "model": "reader.onnx (IAM words, 42 symbols)",
+   "case_aware": false,
+   "description": "Project CRNN-CTC word reader trained on IAM (best-path decoding)",
+   "load_ms": 992
+  },
+  {
+   "name": "tesseract",
+   "label": "Tesseract 5",
+   "state": "ready",
+   "error": null,
+   "version": "5.5.3",
+   "model": "eng (LSTM), --psm 7",
+   "case_aware": true,
+   "description": "Tesseract LSTM, single-line mode on the binarised page",
+   "load_ms": 58
+  },
+  {
+   "name": "easyocr",
+   "label": "EasyOCR",
+   "state": "ready",
+   "error": null,
+   "version": "1.7.2",
+   "model": "english_g2",
+   "case_aware": true,
+   "description": "EasyOCR English recogniser on each detected line",
+   "load_ms": 2017
+  }
+ ]
+}

@@ -2,13 +2,18 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>DocDigitize.AI — Handwritten Document Digitization</title>
-    <meta name="description" content="Ensemble OCR pipeline with Gemini LLM post-processing for handwritten document digitization." />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Digitizing Handwritten Documents with Ensemble OCR and LLM Post-Correction</title>
+    <meta name="description" content="Project page and studio: preprocessing, four OCR engines, ROVER word voting and constrained LLM correction for handwritten documents." />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      // Apply the stored theme before first paint so there is no flash.
+      try { var t = localStorage.getItem('dd-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
