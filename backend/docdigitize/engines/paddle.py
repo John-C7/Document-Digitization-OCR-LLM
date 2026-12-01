@@ -12,6 +12,7 @@ Models (medium tier by default; set PADDLE_DET_MODEL / PADDLE_REC_MODEL for smal
 from __future__ import annotations
 
 import os
+import sys
 
 import numpy as np
 
@@ -32,6 +33,12 @@ class PaddleEngine(Engine):
         import paddleocr
         from paddleocr import PaddleOCR
 
+        common_kwargs: dict = {}
+        if sys.platform == "win32" and "PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT" not in os.environ:
+            # PaddlePaddle 3.3.1's PIR oneDNN executor crashes on Windows x86-64 CPUs
+            # (ConvertPirAttribute2RuntimeAttribute unsupported ArrayAttribute<DoubleAttribute>).
+            common_kwargs["enable_mkldnn"] = False
+
         self._ocr = PaddleOCR(
             text_detection_model_name=settings.paddle_det_model,
             text_recognition_model_name=settings.paddle_rec_model,
@@ -39,10 +46,14 @@ class PaddleEngine(Engine):
             use_doc_unwarping=False,             # UVDoc unwarping bends handwriting baselines
             use_textline_orientation=False,
             return_word_box=True,
+            **common_kwargs,
         )
         from paddleocr import TextRecognition
 
-        self._rec = TextRecognition(model_name=settings.paddle_rec_model)  # for re-reading collapsed lines
+        self._rec = TextRecognition(
+            model_name=settings.paddle_rec_model,  # for re-reading collapsed lines
+            **common_kwargs,
+        )
         self.version = paddleocr.__version__
         self.model = f"{settings.paddle_det_model} + {settings.paddle_rec_model}"
 
