@@ -34,6 +34,13 @@ def test_SC_005_01_iam_transcripts_are_detokenised():
     assert fetch_iam_lines.detokenize("Peasants' Revolt of 1381 .") == "Peasants' Revolt of 1381."
     assert fetch_iam_lines.detokenize('said - 3" Bill') == 'said - 3" Bill'
     assert fetch_iam_lines.detokenize('\" \' hello ! \' \"') == '"\'hello!\'"'
+    assert fetch_iam_lines.detokenize('yes , " she said . " No .') == 'yes," she said. "No.'
+    assert (
+        fetch_iam_lines.detokenize('Hello , " she said . " Good , " he said .')
+        == 'Hello," she said. "Good," he said.'
+    )
+    assert fetch_iam_lines.detokenize("Peasants ' Revolt of 1381 .") == "Peasants' Revolt of 1381."
+    assert fetch_iam_lines.detokenize("He shouted ' M is missing '") == "He shouted 'M is missing'"
 
 
 def cache_item(paddle, crnn):
@@ -136,6 +143,7 @@ def test_llm_eval_applies_sentence_case_fix(monkeypatch):
         return {"lines": [ln.text for ln in lines]}
 
     monkeypatch.setattr(correct_mod, "correct", fake_correct)
+    monkeypatch.setattr(run_eval, "DEFAULT_WEIGHTS", {"paddle": 1.0, "crnn": 0.9})
     items = [{"id": "x", "gt": "end. Start"}]
     cache = {
         "x": {
@@ -180,6 +188,21 @@ def test_SC_005_02_ocr_runs_once_then_comes_from_the_cache(tmp_path, monkeypatch
     assert first == second and len(calls) == 1
     run_eval.ocr("set", item, fresh=True)
     assert len(calls) == 2
+
+
+def test_llm_eval_passes_hypotheses_and_sentence_case_fix(monkeypatch):
+    import docdigitize.correct as correct_mod
+
+    seen = []
+    monkeypatch.setattr(
+        correct_mod,
+        "correct",
+        lambda lines, req: seen.append(lines) or {"lines": [ln.text for ln in lines]},
+    )
+    items = [{"id": "x", "gt": "hello"}]
+    cache = {"x": cache_item("hello", "HELLO")}
+    run_eval.llm_eval(items, cache)
+    assert seen and "paddle" in seen[0][0].hypotheses and "crnn" in seen[0][0].hypotheses
 
 
 def test_SC_005_07_results_render_as_markdown_tables():

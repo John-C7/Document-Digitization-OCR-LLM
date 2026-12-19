@@ -110,9 +110,29 @@ def test_SC_002_03_punctuation_is_kept_only_from_matching_backers():
 
 def test_default_weights_tune_down_crnn():
     from docdigitize.config import DEFAULT_WEIGHTS
-    assert DEFAULT_WEIGHTS["crnn"] == 0.7
+    assert DEFAULT_WEIGHTS["crnn"] == 0.59
+    assert DEFAULT_WEIGHTS["tesseract"] == 0.0
     assert DEFAULT_WEIGHTS["easyocr"] == 0.0
     assert DEFAULT_WEIGHTS["paddle"] == 1.0
+
+
+def test_live_crnn_confidence_drops_unilateral_and_zero_sim_disagreements():
+    from docdigitize.config import DEFAULT_WEIGHTS
+
+    lx = frozenset({"hello", "world", "cat", "dog", "extra"})
+    # Unilateral CRNN word even at high live CTC confidence (0.95) is dropped under default weights.
+    ins = {
+        "paddle": h("paddle", "hello world", 0.90),
+        "crnn": h("crnn", "HELLO EXTRA WORLD", 0.95),
+    }
+    assert [w.text for w in rover.vote(ins, DEFAULT_WEIGHTS, CASE, lx)] == ["hello", "world"]
+
+    # 0-similarity disagreement splits via GAP=-0.45; CRNN must not survive to emit both words.
+    dis = {
+        "paddle": h("paddle", "cat", 0.90),
+        "crnn": h("crnn", "DOG", 0.95),
+    }
+    assert [w.text for w in rover.vote(dis, DEFAULT_WEIGHTS, CASE, lx)] == ["cat"]
 
 
 def test_align_prefers_two_gaps_over_zero_similarity_substitution():
@@ -249,3 +269,12 @@ def test_lexicon_bonus_safer_for_short_words_digits_hyphens_and_proper_nouns():
     # Sentence-start typo still benefits from lexicon bonus.
     start = {"paddle": h("paddle", "Attentian", 0.9), "crnn": h("crnn", "ATTENTION", None)}
     assert rover.vote(start, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "Attention"
+
+    # Closing quote after period still counts as sentence end for the next word.
+    after_quote = {"paddle": h("paddle", 'Stop." Attentian', 0.9), "crnn": h("crnn", "STOP ATTENTION", None)}
+    assert [w.text for w in rover.vote(after_quote, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)] == ['Stop."', "Attention"]
+
+    # Split/merge parts do not get misclassified as camelCase internal caps.
+    lx2 = frozenset({"doorman", "door", "man"})
+    split_merge = {"paddle": h("paddle", "Door Man left", 0.9), "crnn": h("crnn", "DOORMAN LEFT", None)}
+    assert [w.text for w in rover.vote(split_merge, {"paddle": 1.0, "crnn": 0.9}, CASE, lx2, 1.5)] == ["Doorman", "left"]

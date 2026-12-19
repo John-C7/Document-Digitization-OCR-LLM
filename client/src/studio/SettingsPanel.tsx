@@ -125,7 +125,13 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
                     step={0.05}
                     value={w}
                     disabled={disabled || !on}
-                    aria-valuetext={w === 0 ? '0, reads but has no vote' : w.toFixed(2)}
+                    aria-valuetext={
+                      w === 0
+                        ? settings.run_zero_weight
+                          ? '0, reads with no vote'
+                          : '0, skipped'
+                        : w.toFixed(2)
+                    }
                     aria-label={`${label} weight`}
                     onChange={(ev) => update((s) => ({ ...s, weights: { ...s.weights, [e]: Number(ev.target.value) } }))}
                   />
@@ -133,12 +139,27 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
                     {w.toFixed(2)}
                   </output>
                 </div>
-                {on && w === 0 && <p className="hint">Weight 0: reads and is shown, but has no vote.</p>}
+                {on && w === 0 && (
+                  <p className="hint">
+                    {settings.run_zero_weight
+                      ? 'Weight 0: reads and is shown, but has no vote.'
+                      : 'Weight 0: skipped by default.'}
+                  </p>
+                )}
                 {st?.state === 'unavailable' && <p className="hint engine-error">{st.error}</p>}
               </li>
             );
           })}
         </ul>
+        <label className="switch">
+          <span>Run weight-0 engines</span>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.run_zero_weight)}
+            onChange={(ev) => update((s) => ({ ...s, run_zero_weight: ev.target.checked }))}
+            disabled={disabled}
+          />
+        </label>
       </section>
 
       <section className="panel-section" aria-labelledby="h-gt">

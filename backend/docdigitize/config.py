@@ -31,12 +31,13 @@ def _flag(name: str, default: bool) -> bool:
     return default if not v else v.lower() in ("1", "true", "yes", "on")
 
 
-# Engine weights for ROVER voting. Tuning on the IAM cache shows crnn=0.7 with LEXICON_BONUS=2.0
-# drops unilateral CRNN hallucinations (0.595 < 0.600 Paddle null vote) while still letting CRNN
-# beat Paddle typos when the CRNN spelling is in the lexicon (0.595 * 2.0 = 1.19 > 0.95).
+# Engine weights for ROVER voting. Tuning on the IAM cache shows crnn=0.59 with LEXICON_BONUS=2.0
+# drops unilateral CRNN hallucinations even at live CTC peak confidence 1.0 (0.59 < 0.600 Paddle
+# null vote) while still letting lexicon-backed 4+ char CRNN words beat Paddle typos
+# (0.59 * 0.85 * 2.0 = 1.003 > 0.95 at DEFAULT_CONF=0.7; 1.121 > 0.95 at conf=0.90).
 # Tesseract (41% CER) and EasyOCR (44.6% CER) get 0 weight on handwriting and are skipped by default
 # unless explicitly enabled.
-DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.0, "easyocr": 0.0}
+DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.59, "tesseract": 0.0, "easyocr": 0.0}
 
 
 @dataclass(frozen=True)

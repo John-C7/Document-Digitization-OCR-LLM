@@ -233,5 +233,37 @@ def test_retry_stops_on_non_retryable_status(monkeypatch):
 
 
 def test_complete_rejects_model_path_traversal():
-    with pytest.raises(InputError, match="Invalid model name"):
-        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k", model="../secret"), None)
+    for bad in ("../secret", "models/../../x", "bad?q=1", "bad#frag", "org/model"):
+        with pytest.raises(InputError, match="Invalid model name"):
+            C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k", model=bad), None)
+
+
+def test_replacement_is_plausible_short_swaps_voted_and_stutter():
+    # Classic short OCR swaps without shared characters are allowed.
+    assert C._replacement_is_plausible(["1"], ["I"], set())
+    assert C._replacement_is_plausible(["rn"], ["m"], set())
+    assert C._replacement_is_plausible(["cl"], ["d"], set())
+    # Engine-voted replacements bypass strict length/word-count caps.
+    assert C._replacement_is_plausible(["at"], ["attention"], {"at", "attention"})
+    assert C._replacement_is_plausible(["intheway"], ["in", "the", "way"], {"intheway", "in the way"})
+    # Stuttered duplicates are rejected unless voted as a multi-token span.
+    assert not C._replacement_is_plausible(["the"], ["to", "to"], {"the", "to"})
+
+
+def test_retry_delay_guards_non_finite_and_read_timeout_does_not_retry(monkeypatch):
+    class Resp:
+        headers = {"Retry-After": "nan"}
+
+    assert C._retry_delay(0, Resp()) == 0.5
+    assert C._retry_delay(1, Resp()) == 1.0
+
+    calls = []
+
+    def raise_read_timeout(*_a, **_k):
+        calls.append(1)
+        raise C.httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(C.httpx, "post", raise_read_timeout)
+    with pytest.raises(InputError, match="timed out"):
+        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k"), None)
+    assert len(calls) == 1

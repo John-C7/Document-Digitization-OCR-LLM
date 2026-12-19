@@ -68,6 +68,27 @@ def test_glue_punctuation_opening_and_closing():
     # Trailing dangling opening bracket is preserved without losing characters.
     assert [w for w, _ in glue_punctuation([("a", (0, 0, 10, 10)), ("(", (15, 0, 20, 10))])] == ["a", "("]
 
+    # Split contraction followed by a single-quoted phrase keeps quote parity intact.
+    mixed = glue_punctuation([
+        ("can", (0, 0, 30, 20)),
+        ("'", (31, 0, 34, 10)),
+        ("t", (35, 0, 42, 20)),
+        ("say", (50, 0, 80, 20)),
+        ("'", (85, 0, 88, 10)),
+        ("hi", (89, 0, 105, 20)),
+        ("'", (106, 0, 109, 10)),
+    ])
+    assert [t.text for t in join_contractions([Token(w, box=b) for w, b in mixed])] == ["can't", "say", "'hi'"]
+
+    # Whitespace-only trailing token does not turn opening quote into closing quote.
+    ws_glued = glue_punctuation([
+        ("hi", (0, 0, 20, 20)),
+        ("'", (25, 0, 28, 10)),
+        ("yo", (29, 0, 49, 20)),
+        ("   ", (50, 0, 60, 20)),
+    ])
+    assert [w for w, _ in ws_glued] == ["hi", "'yo"]
+
 
 def test_split_at_gaps_pads_internal_cuts_and_keeps_trailing_gap():
     crop = np.full((100, 1000), 255, np.uint8)
@@ -82,4 +103,14 @@ def test_split_at_gaps_pads_internal_cuts_and_keeps_trailing_gap():
     assert len(chunks) >= 2
     assert chunks[0][1] > chunks[1][0]
     assert chunks[0][1] - chunks[1][0] == 12
+
+
+def test_split_at_gaps_respects_max_aspect_on_padded_final_chunk():
+    # h=100 -> target=600, pad=6. When a remainder sits right at target width, split earlier
+    # so the left-padded final chunk never exceeds target.
+    crop = np.full((100, 1188), 255, np.uint8)
+    crop[30:70, 50:1150] = 0
+    chunks = split_at_gaps(crop, max_aspect=6.0, pad=6)
+    assert chunks[0][0] == 0 and chunks[-1][1] == 1188
+    assert all(b - a <= 600 for a, b in chunks)
 

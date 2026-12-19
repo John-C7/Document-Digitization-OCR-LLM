@@ -147,6 +147,7 @@ def test_paddle_load_reuses_pipeline_rec_model(monkeypatch):
         PaddleOCR=FakePaddleOCR,
         TextRecognition=FakeTextRecognition,
     )
+    monkeypatch.delenv("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", raising=False)
     monkeypatch.setitem(sys.modules, "paddleocr", fake_mod)
     eng = PaddleEngine()
     eng._load()
@@ -268,6 +269,16 @@ def test_ctc_beam_search_log_space_and_oov_fallback():
         [[0.0, 1.0, 0.0]],
     ], dtype=np.float64)
     assert ctc_single_word_beam_search(oov_strict, chars, beam_width=5, prefix_tree=PrefixTree(["AA"])) == ["BA"]
+
+    # Non-prefix OOV word (where "BAB" is unreachable due to prob 0.0 for 'B' at t=2)
+    # must fall back to ctc_best_path ("BAZ"), not truncated prefix ("BA").
+    chars3 = ["A", "B", "Z"]
+    oov_non_prefix = np.array([
+        [[0.05, 0.05, 0.90, 0.00]],
+        [[0.05, 0.90, 0.05, 0.00]],
+        [[0.05, 0.05, 0.00, 0.90]],
+    ], dtype=np.float64)
+    assert ctc_single_word_beam_search(oov_non_prefix, chars3, beam_width=5, prefix_tree=PrefixTree(["BAB"])) == ["BAZ"]
 
     # ctc_best_path_with_conf handles logits too.
     logits = np.array([

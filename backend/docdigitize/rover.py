@@ -83,17 +83,19 @@ def _has_internal_cap(text: str) -> bool:
 
 
 def _is_proper_noun_candidate(backers: list[tuple[str, Token]], case_aware: dict[str, bool],
-                               mid_sentence: bool) -> bool:
+                              mid_sentence: bool, slot: _Slot | None = None) -> bool:
     for e, tok in backers:
         if not case_aware.get(e, True):
             continue
-        core = _EDGES.match(_norm_apo(tok.text)).group(2)
-        if not core or core.isupper():
-            continue
-        if _has_internal_cap(core):
-            return True
-        if mid_sentence and core[:1].isupper() and len(core) >= 2:
-            return True
+        parts = slot.parts.get(e, (tok,)) if slot is not None else (tok,)
+        for part in parts:
+            core = _EDGES.match(_norm_apo(part.text)).group(2)
+            if not core or core.isupper():
+                continue
+            if _has_internal_cap(core):
+                return True
+            if mid_sentence and core[:1].isupper() and len(core) >= 2:
+                return True
     return False
 
 
@@ -291,10 +293,11 @@ def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dic
         non_null = sum(scores.values())
         if null > non_null:
             continue  # most of the vote mass says there is no word here
-        mid_sentence = bool(words) and not words[-1].text.endswith((".", "!", "?"))
+        mid_sentence = bool(words) and not words[-1].text.rstrip("\"'”’)]").endswith((".", "!", "?"))
         has_digit = any(any(c.isdigit() for c in c_k) for c_k in scores)
         has_proper = any(
-            not in_lexicon(c_k, lexicon) and _is_proper_noun_candidate(backers[c_k], case_aware, mid_sentence)
+            not all(in_lexicon(p, lexicon) for p in c_k.split())
+            and _is_proper_noun_candidate(backers[c_k], case_aware, mid_sentence, slot)
             for c_k in scores
         ) if lexicon else False
         use_lexicon = bool(lexicon) and len(scores) > 1 and lexicon_bonus != 1.0 and not has_digit and not has_proper
@@ -336,11 +339,14 @@ def _apply_case(text: str, pattern: str) -> str:
         if pattern[:1].isupper():
             return text[:1].upper() + text[1:].lower()
         return text.lower()
+    p_cf, t_cf = pattern.casefold(), text.casefold()
+    if len(p_cf) != len(pattern) or len(t_cf) != len(text):
+        return text[:1].upper() + text[1:].lower() if pattern[:1].isupper() else text.lower()
     out = list(text.lower())
-    for tag, i1, i2, j1, j2 in Levenshtein.opcodes(pattern.casefold(), text.casefold()):
+    for tag, i1, i2, j1, j2 in Levenshtein.opcodes(p_cf, t_cf):
         if tag in ("equal", "replace"):
             for pi, ti in zip(range(i1, i2), range(j1, j2)):
-                if pattern[pi].isupper():
+                if pattern[pi].isupper() and not (pi > 0 and pattern[pi - 1].isspace() and " " not in text):
                     out[ti] = out[ti].upper()
     return "".join(out)
 

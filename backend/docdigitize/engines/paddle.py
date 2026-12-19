@@ -150,15 +150,13 @@ def glue_punctuation(items: list[tuple[str, tuple | None]]) -> list[tuple[str, t
     Straight quotes (\" and ') open when not currently inside a matching quote and another token
     follows, and close otherwise.
     """
+    cleaned = [(text.strip(), box) for text, box in items if text.strip()]
     words: list[tuple[str, tuple | None]] = []
     pending: list[tuple[str, tuple | None]] = []
     in_dquote = False
     in_squote = False
-    n = len(items)
-    for idx, (text, box) in enumerate(items):
-        s = text.strip()
-        if not s:
-            continue
+    n = len(cleaned)
+    for idx, (s, box) in enumerate(cleaned):
         is_punct = not any(c.isalnum() for c in s)
         if not is_punct:
             if pending:
@@ -173,7 +171,15 @@ def glue_punctuation(items: list[tuple[str, tuple | None]]) -> list[tuple[str, t
             continue
 
         has_next = idx + 1 < n
-        next_is_close = has_next and all(c in _CLOSE_PUNCT for c in items[idx + 1][0].strip())
+        next_s = cleaned[idx + 1][0] if has_next else ""
+        next_is_close = bool(next_s) and all(c in _CLOSE_PUNCT for c in next_s)
+        is_split_apostrophe = (
+            s in ("'", "\u2019")
+            and bool(words)
+            and words[-1][0][-1:].isalnum()
+            and has_next
+            and _is_contraction_suffix(next_s)
+        )
         if all(c in _OPEN_PUNCT for c in s):
             pending.append((s, box))
         elif all(c == '"' for c in s):
@@ -185,7 +191,10 @@ def glue_punctuation(items: list[tuple[str, tuple | None]]) -> list[tuple[str, t
                 pending.append((s, box))
                 in_dquote = True
         elif all(c == "'" for c in s):
-            if words and (in_squote or not has_next or next_is_close):
+            if is_split_apostrophe:
+                prev, pb = words[-1]
+                words[-1] = (prev + s, _merge_boxes(pb, box))
+            elif words and (in_squote or not has_next or next_is_close):
                 prev, pb = words[-1]
                 words[-1] = (prev + s, _merge_boxes(pb, box))
                 in_squote = False
@@ -276,8 +285,9 @@ def split_at_gaps(crop: np.ndarray, max_aspect: float = 6.0, pad: int = 6) -> li
     target = int(max_aspect * h)
     pad = max(0, pad)
     eff_target = max(8, target - 2 * pad) if pad else target
+    stop_limit = max(8, target - pad) if pad else target
     cuts, left = [], 0
-    while w - left > target:
+    while w - left > (stop_limit if left > 0 else target):
         window = [g for g in gaps if left + 0.4 * eff_target < g[0] <= left + eff_target]
         cut = max(window, key=lambda g: g[1])[0] if window else left + eff_target
         cuts.append(cut)

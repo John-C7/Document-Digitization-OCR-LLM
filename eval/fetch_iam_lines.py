@@ -59,6 +59,7 @@ def _detokenize_quotes(text: str, q: str) -> str:
 
     actions: list[tuple[int, str]] = []  # (index, "open" | "close")
     opened = False
+    saw_close = False
     for k, pos in enumerate(matches):
         before = text[:pos].rstrip(" ")
         prev_char = before[-1] if before else ""
@@ -69,14 +70,28 @@ def _detokenize_quotes(text: str, q: str) -> str:
         if opened:
             actions.append((pos, "close"))
             opened = False
+            saw_close = True
         elif not next_char or next_char in ".,;:?!)]":
             actions.append((pos, "close"))
+            saw_close = True
         elif has_more and after.startswith(q) and prev_char in ".?!":
             actions.append((pos, "close"))
-        elif prev_char in ".?!" and not has_more:
+            saw_close = True
+        elif prev_char in ".?!" and not has_more and not saw_close:
             actions.append((pos, "close"))
-        elif prev_char == "," and not has_more and next_char.islower():
+            saw_close = True
+        elif prev_char == "," and next_char.islower():
             actions.append((pos, "close"))
+            saw_close = True
+        elif (
+            q == "'"
+            and prev_char in ("s", "S")
+            and len(before) >= 2
+            and before[-2].isalpha()
+            and (len(matches) - k) % 2 == 1
+        ):
+            actions.append((pos, "close"))
+            saw_close = True
         else:
             actions.append((pos, "open"))
             opened = True
@@ -98,7 +113,7 @@ def detokenize(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r" ([.,;:?!)])", r"\1", text)
     text = re.sub(r"\( ", "(", text)
-    text = re.sub(r" ' (s|t|d|ll|re|ve|m)\b", r"'\1", text, flags=re.IGNORECASE)   # "don ' t" -> "don't"
+    text = re.sub(r" ' (s|t|d|ll|re|ve|m)\b", r"'\1", text)   # "don ' t" -> "don't"
     text = re.sub(r" (n't|'s|'d|'ll|'re|'ve|'m)\b", r"\1", text, flags=re.IGNORECASE)
     text = _detokenize_quotes(text, '"')
     text = _detokenize_quotes(text, "'")

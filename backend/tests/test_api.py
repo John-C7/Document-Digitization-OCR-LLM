@@ -224,9 +224,15 @@ def test_lines_of_preserves_word_box_and_hypotheses(client, monkeypatch):
 
 def test_correct_model_rejects_path_traversal(client):
     run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
-    for bad in ("../secret", "models/../../etc/passwd", "foo..bar", "/abs/model"):
+    for bad in ("../secret", "models/../../etc/passwd", "foo..bar", "/abs/model", "org/model"):
         r = client.post(f"/api/runs/{run['id']}/correct", json={"model": bad})
         assert r.status_code == 422, f"expected 422 for model={bad!r}, got {r.status_code}"
+
+
+def test_runs_options_persists_run_zero_weight(client):
+    opts = json.dumps({"engines": ["paddle", "crnn"], "weights": {"paddle": 1.0, "crnn": 0.59}, "run_zero_weight": True})
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line", "options": opts}).json()
+    assert run["options"]["run_zero_weight"] is True
 
 
 def test_runs_save_utf8_and_no_leftover_tmp(client):

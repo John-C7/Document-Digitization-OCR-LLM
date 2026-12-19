@@ -18,6 +18,7 @@ import base64
 import difflib
 import json
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -99,7 +100,7 @@ def flagged_context(lines: list[ConsensusLine]) -> str:
         entries = []
         for w in flagged_words:
             votes = ", ".join(
-                f'{eng}="{v}"' if v is not None else f"{eng}=∅"
+                f"{eng}={json.dumps(v)}" if v is not None else f"{eng}=∅"
                 for eng, v in w.votes.items()
             )
             detail = f'"{w.text}" (conf={w.conf:.2f}'
@@ -123,6 +124,22 @@ _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _MAX_RETRIES = 2
 
 
+_MODEL_RE = re.compile(r"^[A-Za-z0-9_.:/\-]{1,100}$")
+_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,100}$")
+
+
+def _validate_model_name(model: str, provider: str) -> str:
+    if ".." in model or model.startswith("/") or "\\" in model:
+        raise InputError("Invalid model name.")
+    if provider == "gemini":
+        model = model.removeprefix("models/")
+        if not _GEMINI_MODEL_RE.match(model):
+            raise InputError("Invalid model name.")
+    elif not _MODEL_RE.match(model):
+        raise InputError("Invalid model name.")
+    return model
+
+
 def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
     base = 0.5 * (2 ** attempt)
     headers = getattr(response, "headers", None) if response is not None else None
@@ -130,7 +147,9 @@ def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
         raw = headers.get("Retry-After")
         if raw:
             try:
-                return min(max(float(raw), 0.0), 5.0)
+                val = float(raw)
+                if math.isfinite(val):
+                    return min(max(val, 0.0), 5.0)
             except ValueError:
                 pass
     return base
@@ -141,6 +160,8 @@ def _post_with_retry(url: str, *, headers: dict, json_body: dict, timeout: float
     for attempt in range(_MAX_RETRIES + 1):
         try:
             r = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+        except httpx.ReadTimeout as ex:
+            raise InputError(f"LLM request timed out: {type(ex).__name__}") from ex
         except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as ex:
             last_exc = ex
             if attempt < _MAX_RETRIES:
@@ -160,9 +181,7 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
         key = req.api_key or settings.gemini_api_key
         if not key:
             raise InputError("No Gemini API key. Set GEMINI_API_KEY in backend/.env, or paste a key in the studio.")
-        model = req.model or settings.gemini_model
-        if ".." in model or model.startswith("/") or "\\" in model:
-            raise InputError("Invalid model name.")
+        model = _validate_model_name(req.model or settings.gemini_model, "gemini")
         parts: list[dict] = []
         if image_jpeg:
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image_jpeg).decode()}})
@@ -187,8 +206,7 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
         model = req.model or settings.openai_model
         if not model:
             raise InputError("Set OPENAI_MODEL (e.g. an Ollama model you have pulled) to use a local LLM.")
-        if ".." in model or model.startswith("/") or "\\" in model:
-            raise InputError("Invalid model name.")
+        model = _validate_model_name(model, "openai")
         content: list[dict] | str = prompt
         if image_jpeg:
             content = [{"type": "text", "text": prompt},
@@ -251,16 +269,20 @@ def _replacement_is_plausible(old_span: list[str], new_span: list[str], votes: s
     new_cf = " ".join(new_span).casefold()
     if old_cf == new_cf:
         return True
+    old_len, new_len = len(old_cf), len(new_cf)
+    # Allow exact engine-voted replacements under a generous sanity cap (handles truncated/merged winners).
+    if new_cf in votes and new_len <= max(old_len * 4 + 8, 24) and len(new_span) <= max(len(old_span) * 3, 4):
+        return True
     max_words = max(len(old_span) * 2, len(old_span) + 1)
     if len(new_span) > max_words:
         return False
-    old_len, new_len = len(old_cf), len(new_cf)
+    # Allow classic short OCR swaps like 1->I, rn->m, cl->d.
+    if len(old_span) == 1 and len(new_span) == 1 and old_len <= 2 and new_len <= 2:
+        return True
     max_len = max(old_len * 2 + 2, old_len + 4)
     min_len = max(1, old_len // 2 - 1)
     if new_len > max_len or new_len < min_len:
         return False
-    if new_cf in votes or all(tok.casefold() in votes for tok in new_span):
-        return True
     sim = difflib.SequenceMatcher(None, old_cf, new_cf).ratio()
     if old_len <= 3:
         return sim >= 0.30 or (abs(old_len - new_len) <= 1 and len(set(old_cf) & set(new_cf)) >= 1)

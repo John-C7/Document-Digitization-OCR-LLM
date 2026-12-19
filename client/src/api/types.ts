@@ -23,7 +23,8 @@ export interface Sample { id: string; title: string; description: string; image_
 export interface RunOptions {
   preprocess: { deskew: boolean; normalize_illumination: boolean; binarization: 'sauvola' | 'otsu' };
   engines: EngineName[];
-  weights: Partial<Record<EngineName, number>>; // 0..5; 0 = engine reads but has no vote
+  weights: Partial<Record<EngineName, number>>; // 0..5; 0 = skipped unless run_zero_weight is true
+  run_zero_weight?: boolean;
 }
 
 export interface Word {

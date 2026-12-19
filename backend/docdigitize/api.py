@@ -241,7 +241,7 @@ class CorrectBody(BaseModel):
     mode: str = Field("constrained", pattern="^(constrained|free)$")
     preset: str = "standard"
     provider: str = Field("", pattern="^(|gemini|openai)$")
-    model: str = Field("", max_length=100, pattern=r"^[\w.:/\-]*$")
+    model: str = Field("", max_length=100, pattern=r"^[A-Za-z0-9_.:/\-]*$")
     vision: bool = False
 
     @field_validator("model")
@@ -250,6 +250,13 @@ class CorrectBody(BaseModel):
         if ".." in v or v.startswith("/") or "\\" in v:
             raise ValueError("model must not contain path traversal sequences")
         return v
+
+    def model_post_init(self, __context) -> None:
+        effective = self.provider or settings.llm_provider
+        if effective == "gemini" and self.model:
+            cleaned = self.model.removeprefix("models/")
+            if "/" in cleaned:
+                raise ValueError("Gemini model name must not contain '/'")
 
 
 def _lines_of(page: dict) -> list[ConsensusLine]:

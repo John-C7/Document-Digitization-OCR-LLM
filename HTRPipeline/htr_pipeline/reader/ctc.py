@@ -38,8 +38,9 @@ def _to_log_probs(predictions: np.ndarray) -> np.ndarray:
         return arr
     row_sums = arr.sum(axis=-1, keepdims=True)
     if np.all(arr >= -1e-6) and np.allclose(row_sums, 1.0, atol=1e-2):
-        out = np.full_like(arr, _NEG_INF)
-        np.log(arr, out=out, where=arr > 0)
+        clipped = np.clip(arr, 0.0, 1.0)
+        out = np.full_like(clipped, _NEG_INF)
+        np.log(clipped, out=out, where=clipped > 0)
         return out
     shifted = arr - np.max(arr, axis=-1, keepdims=True)
     return shifted - np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
@@ -179,7 +180,9 @@ def ctc_single_word_beam_search(predictions: np.ndarray,
             word_beams = [text for text, _ in ranked if text and prefix_tree.is_word(text)]
             if word_beams:
                 res.append(word_beams[0])
-                continue
+            else:
+                res.append(ctc_best_path(predictions[:, batch_idx:batch_idx + 1, :], chars)[0])
+            continue
         non_empty = [text for text, _ in ranked if text]
         if non_empty:
             res.append(non_empty[0])

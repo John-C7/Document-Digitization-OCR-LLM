@@ -332,9 +332,10 @@ def llm_eval(items: list[dict], cache: dict) -> dict:
             c = cache[it["id"]]
             lines = []
             for i, line in enumerate(c["lines"]):
-                words = rover.vote(hyps_of(line), DEFAULT_WEIGHTS, CASE_AWARE, lexicon())
+                hs = hyps_of(line)
+                words = rover.vote(hs, DEFAULT_WEIGHTS, CASE_AWARE, lexicon())
                 rover.sentence_case_fix(words, CASE_AWARE)
-                lines.append(ConsensusLine(i, (0, 0, 0, 0), [], {}, words, " ".join(w.text for w in words), 0))
+                lines.append(ConsensusLine(i, (0, 0, 0, 0), [], hs, words, " ".join(w.text for w in words), 0))
             try:
                 res = correct(lines, CorrectionRequest(mode=mode))
                 pairs.append((it["gt"], "\n".join(res["lines"])))

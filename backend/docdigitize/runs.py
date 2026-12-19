@@ -72,7 +72,8 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
                   key=lambda e: -opts.weights.get(e, 1.0))
     run = {"id": run_id, "version": __version__, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
            "source": {"name": name, "kind": kind, "sample_id": sample_id, "pages": len(pages)},
-           "options": {"preprocess": asdict(opts.preprocess), "engines": opts.engines, "weights": opts.weights},
+           "options": {"preprocess": asdict(opts.preprocess), "engines": opts.engines, "weights": opts.weights,
+                       "run_zero_weight": opts.run_zero_weight},
            "engines_used": used,
            "engines": [{k: s[k] for k in ("name", "label", "version", "model", "case_aware")}
                        for s in engine_statuses() if s["name"] in used],
