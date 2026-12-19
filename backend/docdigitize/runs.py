@@ -3,8 +3,10 @@ re-corrects, scores and exports. Nothing here leaves the machine."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 from dataclasses import asdict
@@ -109,16 +111,23 @@ def save(run: dict) -> None:
     review.refresh(run)
     d = run_dir(run["id"])
     d.mkdir(parents=True, exist_ok=True)
-    tmp = d / "run.json.tmp"
-    tmp.write_text(json.dumps(run, ensure_ascii=False))
-    tmp.replace(d / "run.json")  # atomic: a reader never sees half a file
+    data = json.dumps(run, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=d, prefix=".run-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        tmp.replace(d / "run.json")  # atomic: a reader never sees half a file
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load(run_id: str) -> dict:
     p = run_dir(run_id) / "run.json"
     if not p.exists():
         raise NotFound("No such run.")
-    return review.refresh(json.loads(p.read_text()))  # older runs gain `final` and `review`
+    return review.refresh(json.loads(p.read_text(encoding="utf-8")))  # older runs gain `final` and `review`
 
 
 def recent(limit: int = 30, q: str = "") -> list[dict]:
@@ -131,7 +140,7 @@ def recent(limit: int = 30, q: str = "") -> list[dict]:
         if not p.exists():
             continue
         try:
-            r = json.loads(p.read_text())
+            r = json.loads(p.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             continue
         hit = None

@@ -149,7 +149,8 @@ def to_page(run: dict, stem: str) -> tuple[bytes, str, str]:
 
 
 def to_pdf(run: dict, page_images: list[bytes]) -> bytes:
-    """One PDF page per document page: the image, plus each line as invisible text stretched over
+    """One PDF page per document page: the image (deskewed when available so it matches the line
+    box coordinate space, falling back to original), plus each line as invisible text stretched over
     its box (text render mode 3), so search and copy-paste find the words where they are."""
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -160,22 +161,29 @@ def to_pdf(run: dict, page_images: list[bytes]) -> bytes:
     c.setTitle(run["source"]["name"])
     c.setCreator(f"docdigitize {run['version']}")
     for p, jpeg in zip(run["pages"], page_images):
-        w, h = Image.open(io.BytesIO(jpeg)).size
+        with Image.open(io.BytesIO(jpeg)) as im:
+            w, h = im.size
         scale = 72 / 150  # treat the page as 150 dpi
         pw, ph = w * scale, h * scale
+        src_w = p.get("width") or w
+        src_h = p.get("height") or h
+        sx = (w / src_w) * scale
+        sy = (h / src_h) * scale
         c.setPageSize((pw, ph))
         c.drawImage(ImageReader(io.BytesIO(jpeg)), 0, 0, pw, ph)
         texts = final_lines(run, p)
         for line, text in zip(p["lines"], texts):
             if not text:
                 continue
-            x0, y0, x1, y1 = (v * scale for v in line["box"])
+            bx0, by0, bx1, by1 = line["box"]
+            x0, x1 = bx0 * sx, bx1 * sx
+            y0, y1 = by0 * sy, by1 * sy
             size = max(4.0, (y1 - y0) * 0.75)
             t = c.beginText()
             t.setTextRenderMode(3)  # invisible
             t.setFont("Helvetica", size)
             natural = stringWidth(text, "Helvetica", size)
-            t.setHorizScale(100 * (x1 - x0) / natural if natural else 100)
+            t.setHorizScale(100 * (x1 - x0) / natural if natural and x1 > x0 else 100)
             t.setTextOrigin(x0, ph - y1 + (y1 - y0) * 0.2)
             t.textOut(text)
             c.drawText(t)

@@ -31,11 +31,12 @@ def _flag(name: str, default: bool) -> bool:
     return default if not v else v.lower() in ("1", "true", "yes", "on")
 
 
-# Engine weights for ROVER voting, from a grid search (with rover.LEXICON_BONUS = 1.5) on the first 50
-# lines of the IAM subset; eval/RESULTS.md scores them on the other 50. The CRNN earns nearly a full
-# vote: weak alone (no lower case, no punctuation) but its spelling errors differ from PP-OCRv6's.
-# EasyOCR gets none: on these lines it only added noise. It still reads, so the studio shows it.
-DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.9, "tesseract": 0.7, "easyocr": 0.0}
+# Engine weights for ROVER voting. Tuning on the IAM cache shows crnn=0.7 with LEXICON_BONUS=2.0
+# drops unilateral CRNN hallucinations (0.595 < 0.600 Paddle null vote) while still letting CRNN
+# beat Paddle typos when the CRNN spelling is in the lexicon (0.595 * 2.0 = 1.19 > 0.95).
+# Tesseract (41% CER) and EasyOCR (44.6% CER) get 0 weight on handwriting and are skipped by default
+# unless explicitly enabled.
+DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.0, "easyocr": 0.0}
 
 
 @dataclass(frozen=True)

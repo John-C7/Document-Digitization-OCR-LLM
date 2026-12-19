@@ -26,6 +26,7 @@ class RunOptions:
     preprocess: PreprocessOptions = field(default_factory=PreprocessOptions)
     engines: list[str] = field(default_factory=lambda: list(DEFAULT_WEIGHTS))
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
+    run_zero_weight: bool = False  # set True to load/run engines even when their weight is 0.0
 
 
 @dataclass
@@ -66,46 +67,66 @@ def detect_lines(prep: Prepared) -> tuple[list[Line], str]:
     raise InputError("No text detector is available. Install PaddleOCR (make install) or the CRNN weights (make models).")
 
 
-def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop) -> PageResult:
+def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
+             cancel_check: Callable[[], None] | None = None) -> PageResult:
+    def _check() -> None:
+        if cancel_check is not None:
+            cancel_check()
+
     timings: dict[str, float] = {}
+    _check()
     t = time.perf_counter()
     progress("preprocess", "start", {"page": index})
     prep = preprocess(bgr, opts.preprocess)
     timings["preprocess"] = (time.perf_counter() - t) * 1000
     progress("preprocess", "done", {"page": index, "ms": round(timings["preprocess"]), "skew_deg": prep.skew_deg})
 
+    _check()
     t = time.perf_counter()
     progress("detect", "start", {"page": index})
     lines, detector = detect_lines(prep)
     timings["detect"] = (time.perf_counter() - t) * 1000
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector})
 
-    wanted = [e for e in opts.engines if engines.get(e)]  # weight 0 still reads (shown), but has no vote
+    wanted = []
+    for e in opts.engines:
+        if not engines.get(e):
+            continue
+        if opts.weights.get(e, 1.0) <= 0.0 and not opts.run_zero_weight:
+            progress(f"read:{e}", "skip", {"page": index, "reason": "weight is 0"})
+            continue
+        wanted.append(e)
     hyps: dict[str, list[Hypothesis]] = {}
 
     def read(name: str) -> tuple[str, list[Hypothesis] | None, float]:
+        _check()
         eng = engines.get(name)
         progress(f"read:{name}", "start", {"page": index})
         if not eng.ensure_loaded():
             progress(f"read:{name}", "skip", {"page": index, "reason": eng.error})
             return name, None, 0.0
+        _check()
         t0 = time.perf_counter()
         out = eng.read(prep, lines) if lines else []
         ms = (time.perf_counter() - t0) * 1000
+        _check()
         progress(f"read:{name}", "done", {"page": index, "ms": round(ms)})
         return name, out, ms
 
     with ThreadPoolExecutor(max_workers=max(1, len(wanted))) as pool:
         for name, out, ms in pool.map(read, wanted):
+            _check()
             if out is not None:
                 hyps[name] = out
                 timings[f"read:{name}"] = ms
 
+    _check()
     t = time.perf_counter()
     progress("rover", "start", {"page": index})
     case_aware = {name: engines.get(name).case_aware for name in hyps}
     result_lines = []
     for i, line in enumerate(lines):
+        _check()
         per_line = {name: hs[i] for name, hs in hyps.items()}
         words = rover.vote(per_line, opts.weights, case_aware, lexicon())
         rover.sentence_case_fix(words, case_aware)

@@ -96,3 +96,142 @@ def test_SC_003_08_presets_change_only_the_document_description(monkeypatch):
     fake(monkeypatch, {"lines": ["te the nest", "dark; and"]}, prompts)
     C.correct(LINES, C.CorrectionRequest(preset="historical"))
     assert "archaic spellings" in prompts[0] and "You may change ONLY marked words" in prompts[0]
+
+
+def test_prompt_includes_votes_and_confidence_without_leaking_key(monkeypatch):
+    from docdigitize.model import Hypothesis
+    lines = [
+        ConsensusLine(
+            0,
+            (0, 0, 100, 20),
+            [],
+            {"paddle": Hypothesis("paddle", "te the nest", 0.72), "crnn": Hypothesis("crnn", "TO THE NEXT", 0.65)},
+            LINES[0].words,
+            LINES[0].text,
+            0.7,
+        ),
+        LINES[1],
+    ]
+    prompts = []
+    fake(monkeypatch, {"lines": ["to the next", "dark; and"]}, prompts)
+    C.correct(lines, C.CorrectionRequest(api_key="super-secret-xyz"))
+    p = prompts[0]
+    assert "Flagged word evidence:" in p
+    assert "conf=0.40" in p
+    assert 'paddle="te"' in p and 'crnn="TO"' in p
+    assert "paddle=0.72" in p and "crnn=0.65" in p
+    assert "super-secret-xyz" not in p
+
+
+def test_enforce_rejects_hallucinated_paragraph_and_unrelated_word():
+    para_lines, reverted = C.enforce(
+        LINES,
+        ["This is a completely hallucinated paragraph about something else the nest", "dark; and"],
+    )
+    assert para_lines == ["te the nest", "dark; and"]
+    assert reverted > 0
+
+    long_lines, reverted2 = C.enforce(
+        LINES,
+        ["supercalifragilisticexpialidocious the nest", "dark; and"],
+    )
+    assert long_lines == ["te the nest", "dark; and"]
+    assert reverted2 >= 1
+
+    unrelated_lines, reverted3 = C.enforce(
+        LINES,
+        ["elephant the nest", "dark; and"],
+    )
+    assert unrelated_lines == ["te the nest", "dark; and"]
+    assert reverted3 >= 1
+
+    ok_lines, reverted4 = C.enforce(LINES, ["to the next", "dark; and"])
+    assert ok_lines == ["to the next", "dark; and"]
+    assert reverted4 == 0
+
+
+def test_leading_numbered_list_prefix_preserved(monkeypatch):
+    list_lines = [
+        line(0, [("1.", False, "1."), ("Buy", False, "BUY"), ("mllk", True, "MILK")]),
+        line(1, [("2.", False, "2."), ("Call", False, "CALL"), ("Bob", False, "BOB")]),
+    ]
+    fake(monkeypatch, {"lines": ["1. Buy milk", "2. Call Bob"]})
+    res_free = C.correct(list_lines, C.CorrectionRequest(mode="free"))
+    assert res_free["lines"] == ["1. Buy milk", "2. Call Bob"]
+
+    res_constrained = C.correct(list_lines, C.CorrectionRequest(mode="constrained"))
+    assert res_constrained["lines"] == ["1. Buy milk", "2. Call Bob"]
+
+    # Doubled echoed prefix in constrained mode strips only the prompt's line number
+    fake(monkeypatch, {"lines": ["1. 1. Buy milk", "2. 2. Call Bob"]})
+    res_doubled = C.correct(list_lines, C.CorrectionRequest(mode="constrained"))
+    assert res_doubled["lines"] == ["1. Buy milk", "2. Call Bob"]
+
+
+def test_free_mode_line_count_mismatch_keeps_consensus(monkeypatch):
+    fake(monkeypatch, {"lines": ["merged into a single line"]})
+    res = C.correct(LINES, C.CorrectionRequest(mode="free"))
+    assert res["lines"] == ["te the nest", "dark; and"]
+    assert not res["line_count_ok"]
+    assert res["note"] and "not applied" in res["note"]
+
+
+def test_parse_lines_guards_malformed_fallback_json():
+    with pytest.raises(InputError, match="valid JSON"):
+        C._parse_lines("here is output: {not: valid json} thanks")
+
+
+def test_retry_backoff_on_transient_errors(monkeypatch):
+    sleeps = []
+    calls = []
+
+    class Resp:
+        def __init__(self, code, payload=None, headers=None):
+            self.status_code = code
+            self._payload = payload or {}
+            self.headers = headers or {}
+            self.text = json.dumps(self._payload)
+
+        def json(self):
+            return self._payload
+
+    responses = [
+        Resp(503, {"error": {"message": "busy"}}),
+        Resp(429, {"error": {"message": "rate"}}, headers={"Retry-After": "0.25"}),
+        Resp(200, {"candidates": [{"content": {"parts": [{"text": '{"lines": ["ok"]}'}]}}]}),
+    ]
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(url)
+        return responses.pop(0)
+
+    monkeypatch.setattr(C.httpx, "post", fake_post)
+    monkeypatch.setattr(C.time, "sleep", lambda s: sleeps.append(s))
+    text, provider, model = C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k"), None)
+    assert text == '{"lines": ["ok"]}' and provider == "gemini"
+    assert len(calls) == 3
+    assert sleeps == [0.5, 0.25]
+
+
+def test_retry_stops_on_non_retryable_status(monkeypatch):
+    calls = []
+    sleeps = []
+
+    class Resp:
+        status_code = 400
+        headers = {}
+        text = '{"error": {"message": "bad request"}}'
+
+        def json(self):
+            return {"error": {"message": "bad request"}}
+
+    monkeypatch.setattr(C.httpx, "post", lambda *a, **k: calls.append(1) or Resp())
+    monkeypatch.setattr(C.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(InputError, match="HTTP 400"):
+        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k"), None)
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_complete_rejects_model_path_traversal():
+    with pytest.raises(InputError, match="Invalid model name"):
+        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k", model="../secret"), None)

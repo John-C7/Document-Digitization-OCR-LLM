@@ -75,3 +75,205 @@ def test_SC_001_09_model_files_are_found_or_explained(tmp_path, monkeypatch):
     monkeypatch.setattr(model_files, "_PACKAGE_MODELS", tmp_path / "nope2")
     with pytest.raises(FileNotFoundError, match="make models"):
         model_files.model_path("missing.onnx")
+
+
+def test_paddle_detect_glues_punct_and_joins_contractions():
+    eng = PaddleEngine()
+
+    class OCR:
+        def predict(self, img):
+            poly = [[10, 10], [400, 10], [400, 60], [10, 60]]
+            return [{
+                "rec_texts": ["(can't) dark;"],
+                "rec_scores": [0.95],
+                "rec_polys": [poly],
+                "text_word": [["(", "can'", "t", ")", "dark", ";"]],
+                "text_word_region": [[
+                    [[10, 10], [18, 10], [18, 50], [10, 50]],
+                    [[20, 10], [90, 10], [90, 50], [20, 50]],
+                    [[92, 10], [110, 10], [110, 50], [92, 50]],
+                    [[112, 10], [120, 10], [120, 50], [112, 50]],
+                    [[140, 10], [220, 10], [220, 50], [140, 50]],
+                    [[222, 10], [230, 10], [230, 50], [222, 50]],
+                ]],
+            }]
+
+    eng._ocr, eng._rec, eng.state = OCR(), None, "ready"
+    lines = eng.detect(page(w=600, h=80))
+    assert [w for w, _ in lines[0].segments[0]["words"]] == ["(can't)", "dark;"]
+
+
+def test_paddle_reread_in_chunks_batches_calls():
+    eng = PaddleEngine()
+    calls = []
+
+    class OCR:
+        def predict(self, img):
+            return [{"rec_texts": [], "rec_scores": [], "rec_polys": [], "text_word": [], "text_word_region": []}]
+
+    class Rec:
+        def predict(self, crops):
+            calls.append(len(crops))
+            for i in range(len(crops)):
+                yield {"rec_text": (f"part{i}", []), "rec_score": 0.9}
+
+    eng._ocr, eng._rec, eng.state = OCR(), Rec(), "ready"
+    lines = eng.detect(page(w=1500, h=100))
+    assert len(calls) == 1 and calls[0] >= 2
+    assert lines[0].segments[0]["text"].startswith("part0 part1")
+
+
+def test_paddle_load_reuses_pipeline_rec_model(monkeypatch):
+    import sys
+    import types
+
+    sentinel_rec = object()
+    created_rec = []
+
+    class FakePipeline:
+        text_rec_model = sentinel_rec
+
+    class FakePaddleOCR:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.paddlex_pipeline = FakePipeline()
+
+    class FakeTextRecognition:
+        def __init__(self, **kwargs):
+            created_rec.append(kwargs)
+
+    fake_mod = types.SimpleNamespace(
+        __version__="3.7.0-fake",
+        PaddleOCR=FakePaddleOCR,
+        TextRecognition=FakeTextRecognition,
+    )
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_mod)
+    eng = PaddleEngine()
+    eng._load()
+    assert eng._rec is sentinel_rec
+    assert created_rec == []
+    if sys.platform == "win32":
+        assert eng._ocr.kwargs.get("enable_mkldnn") is False
+
+
+def test_crnn_skips_prefix_tree_for_best_path(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    lex = tmp_path / "words.txt"
+    lex.write_text("HELLO WORLD\n", encoding="utf-8")
+    monkeypatch.setattr("docdigitize.engines.crnn.settings", types.SimpleNamespace(lexicon_path=lex))
+
+    fake_reader = types.SimpleNamespace(
+        _load_model=lambda: (object(), ["A", "B"]),
+        read=lambda img, dec, tree: "A",
+        transform=lambda img: np.zeros((48, 32), np.float32),
+    )
+    monkeypatch.setitem(sys.modules, "htr_pipeline.reader", fake_reader)
+
+    eng_bp = CRNNEngine()
+    eng_bp._load()
+    assert eng_bp._tree is None
+
+    eng_bs = CRNNEngine(decoder="word_beam_search")
+    eng_bs._load()
+    assert eng_bs._tree is not None and eng_bs._tree.is_word("HELLO")
+
+
+def test_crnn_filters_punctuation_only_and_tiny_boxes():
+    eng = CRNNEngine()
+    crops = []
+    eng._read_word = lambda img, decoder, tree: crops.append(img.shape) or "WORD"
+    eng.state = "ready"
+    prep = page()
+    h, w = prep.color.shape[:2]
+    lines = group_lines([{
+        "box": (10, 10, w - 10, h - 10),
+        "quad": [[10, 10], [w - 10, 10], [w - 10, h - 10], [10, h - 10]],
+        "text": "",
+        "score": 0.9,
+        "words": [
+            ("(", (20, 30, 30, 90)),
+            (".", (35, 70, 42, 78)),
+            ("tiny", (50, 50, 53, 53)),
+            ("hello", (60, 30, 180, 90)),
+            (";", (185, 30, 195, 90)),
+        ],
+    }])
+    hyp = eng.read(prep, lines)[0]
+    assert hyp.text == "WORD" and len(crops) == 1
+
+
+def test_crnn_extracts_ctc_confidence_from_session():
+    chars = ["A", "B"]
+    # Timesteps: blank, A(0.8), A(0.9), blank, B(0.7) -> mean peak = (0.9 + 0.7) / 2 = 0.8
+    probs = np.array([
+        [[0.9, 0.05, 0.05]],
+        [[0.1, 0.8, 0.1]],
+        [[0.05, 0.9, 0.05]],
+        [[0.8, 0.1, 0.1]],
+        [[0.1, 0.2, 0.7]],
+    ], dtype=np.float32)
+
+    class FakeSession:
+        def run(self, *_args):
+            return [probs]
+
+    def fake_read(*_args):
+        return "SHOULD_NOT_CALL"
+
+    eng = CRNNEngine()
+    eng._session = FakeSession()
+    eng._chars = chars
+    eng._transform = lambda img: np.zeros((48, 32), np.float32)
+    eng._read_word = fake_read
+    eng._default_read = fake_read
+    eng.state = "ready"
+    prep = page()
+    hyp = eng.read(prep, line_for(prep))[0]
+    assert hyp.text == "AB AB"
+    assert hyp.tokens[0].conf == pytest.approx(0.8)
+    assert hyp.conf == pytest.approx(0.8)
+
+
+def test_ctc_beam_search_log_space_and_oov_fallback():
+    from htr_pipeline.reader.ctc import PrefixTree, ctc_best_path_with_conf, ctc_single_word_beam_search
+
+    chars = ["A", "B"]
+    # Two paths for "A": (A, blank) = 0.36, (blank, A) = 0.36 -> total "A" beats "B".
+    # Under unmerged beams each path is separate; merged log-space sums them properly.
+    probs = np.array([
+        [[0.4, 0.4, 0.2]],
+        [[0.4, 0.4, 0.2]],
+    ], dtype=np.float64)
+    tree = PrefixTree(["A", "B"])
+    assert ctc_single_word_beam_search(probs, chars, beam_width=2, prefix_tree=tree) == ["A"]
+
+    # Long sequence should not underflow to empty string.
+    long_probs = np.tile(np.array([[[0.7, 0.2, 0.1]]], dtype=np.float64), (1500, 1, 1))
+    long_probs[100, 0] = [0.05, 0.9, 0.05]
+    long_probs[500, 0] = [0.05, 0.05, 0.9]
+    out_long = ctc_single_word_beam_search(long_probs, chars, beam_width=5, prefix_tree=PrefixTree(["AB"]))
+    assert out_long == ["AB"]
+
+    # OOV word (no complete dictionary word reachable) falls back to non-empty best decoded path.
+    oov_probs = np.array([
+        [[0.05, 0.05, 0.9]],
+        [[0.05, 0.9, 0.05]],
+    ], dtype=np.float64)
+    assert ctc_single_word_beam_search(oov_probs, chars, beam_width=5, prefix_tree=PrefixTree(["BAB"])) == ["BA"]
+    # Even when prefix tree has no matching first char at all, fall back to ctc_best_path instead of "".
+    oov_strict = np.array([
+        [[0.0, 0.0, 1.0]],
+        [[0.0, 1.0, 0.0]],
+    ], dtype=np.float64)
+    assert ctc_single_word_beam_search(oov_strict, chars, beam_width=5, prefix_tree=PrefixTree(["AA"])) == ["BA"]
+
+    # ctc_best_path_with_conf handles logits too.
+    logits = np.array([
+        [[-5.0, 5.0, -5.0]],
+        [[5.0, -5.0, -5.0]],
+        [[-5.0, -5.0, 5.0]],
+    ], dtype=np.float64)
+    text, conf = ctc_best_path_with_conf(logits, chars)[0]
+    assert text == "AB" and conf is not None and conf > 0.99

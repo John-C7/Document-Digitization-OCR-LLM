@@ -140,3 +140,132 @@ def test_SC_004_11_page_xml(client):
     body, media, name = export.to_page(two, "notes")
     assert media == "application/zip" and name == "notes_page.zip"
     assert zipfile.ZipFile(io.BytesIO(body)).namelist() == ["notes_p1.xml", "notes_p2.xml"]
+
+
+def test_zero_weight_engines_are_skipped_by_default(client):
+    from docdigitize import engines
+    run = client.post(
+        "/api/runs?stream=1",
+        data={"sample_id": "sample_2_line", "options": json.dumps({"weights": {"tesseract": 0, "crnn": 0}})},
+    )
+    events = [json.loads(x) for x in run.text.strip().split("\n")]
+    skipped = [e["stage"] for e in events if e.get("type") == "progress" and e.get("status") == "skip"]
+    assert "read:tesseract" in skipped and "read:crnn" in skipped
+    final = events[-1]["run"]
+    assert final["engines_used"] == ["paddle"]
+    assert engines.REGISTRY["tesseract"].state == "idle"
+    assert engines.REGISTRY["crnn"].state == "idle"
+
+
+def test_zero_weight_engine_runs_when_explicitly_enabled(client):
+    run = client.post(
+        "/api/runs",
+        data={
+            "sample_id": "sample_2_line",
+            "options": json.dumps({"weights": {"tesseract": 0, "crnn": 0}, "run_zero_weight": True}),
+        },
+    ).json()
+    assert set(run["engines_used"]) == {"paddle", "crnn", "tesseract"}
+    assert run["text"] == "The doorman turned his attentian"
+
+
+def test_run_page_checks_cancel_between_stages(client):
+    import numpy as np
+    import pytest
+
+    from docdigitize import pipeline
+
+    class Stop(Exception):
+        pass
+
+    calls = 0
+
+    def cancel_check():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise Stop("cancelled")
+
+    img = np.full((60, 200, 3), 255, dtype=np.uint8)
+    with pytest.raises(Stop):
+        pipeline.run_page(0, img, pipeline.RunOptions(), cancel_check=cancel_check)
+    assert calls == 2
+
+
+def test_lines_of_preserves_word_box_and_hypotheses(client, monkeypatch):
+    captured = {}
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    run["pages"][0]["lines"][0]["words"][0]["box"] = [12, 14, 48, 38]
+    from docdigitize import runs
+    runs.save(run)
+
+    def fake_correct(lines, req, image=None):
+        captured["lines"] = lines
+        return {
+            "mode": req.mode,
+            "provider": "gemini",
+            "model": "test",
+            "lines": [line.text for line in lines],
+            "reverted": 0,
+            "changed_words": 0,
+            "flagged_words": 0,
+            "line_count_ok": True,
+            "note": None,
+            "diff": [],
+        }
+
+    monkeypatch.setattr(api, "correct", fake_correct)
+    r = client.post(f"/api/runs/{run['id']}/correct", json={"mode": "constrained"})
+    assert r.status_code == 200
+    line0 = captured["lines"][0]
+    assert line0.words[0].box == (12, 14, 48, 38)
+    assert "paddle" in line0.hypotheses and line0.hypotheses["paddle"].text
+
+
+def test_correct_model_rejects_path_traversal(client):
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    for bad in ("../secret", "models/../../etc/passwd", "foo..bar", "/abs/model"):
+        r = client.post(f"/api/runs/{run['id']}/correct", json={"model": bad})
+        assert r.status_code == 422, f"expected 422 for model={bad!r}, got {r.status_code}"
+
+
+def test_runs_save_utf8_and_no_leftover_tmp(client):
+    from docdigitize import runs
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    run["ground_truth"] = "café — naïve «quote» ⟦ok⟧"
+    runs.save(run)
+    loaded = runs.load(run["id"])
+    assert loaded["ground_truth"] == "café — naïve «quote» ⟦ok⟧"
+    d = runs.run_dir(run["id"])
+    assert not list(d.glob("*.tmp"))
+
+
+def test_pdf_export_prefers_deskewed_and_falls_back_to_original(client, monkeypatch):
+    from docdigitize import export, runs
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    seen_stages = []
+    real_page_image = runs.page_image
+
+    def spy_page_image(run_id, index, stage):
+        seen_stages.append(stage)
+        return real_page_image(run_id, index, stage)
+
+    monkeypatch.setattr(runs, "page_image", spy_page_image)
+    r = client.get(f"/api/runs/{run['id']}/export/pdf")
+    assert r.status_code == 200 and r.content.startswith(b"%PDF")
+    assert seen_stages == ["deskewed"]
+
+    # Remove deskewed image and verify fallback to original
+    real_page_image(run["id"], 0, "deskewed").unlink()
+    seen_stages.clear()
+    r2 = client.get(f"/api/runs/{run['id']}/export/pdf")
+    assert r2.status_code == 200 and r2.content.startswith(b"%PDF")
+    assert seen_stages == ["deskewed", "original"]
+
+    # Verify to_pdf handles images whose dimensions differ from recorded page dimensions
+    img_bytes = real_page_image(run["id"], 0, "original").read_bytes()
+    scaled_run = json.loads(json.dumps(run))
+    scaled_run["pages"][0]["width"] = run["pages"][0]["width"] * 2
+    scaled_run["pages"][0]["height"] = run["pages"][0]["height"] * 2
+    pdf_bytes = export.to_pdf(scaled_run, [img_bytes])
+    assert pdf_bytes.startswith(b"%PDF")

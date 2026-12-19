@@ -19,6 +19,7 @@ import difflib
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -88,6 +89,71 @@ def marked_lines(lines: list[ConsensusLine]) -> list[str]:
     return out
 
 
+def flagged_context(lines: list[ConsensusLine]) -> str:
+    """Concise confidence and per-engine vote context for flagged words (no secrets)."""
+    rows: list[str] = []
+    for i, line in enumerate(lines, start=1):
+        flagged_words = [w for w in line.words if w.flagged]
+        if not flagged_words:
+            continue
+        entries = []
+        for w in flagged_words:
+            votes = ", ".join(
+                f'{eng}="{v}"' if v is not None else f"{eng}=∅"
+                for eng, v in w.votes.items()
+            )
+            detail = f'"{w.text}" (conf={w.conf:.2f}'
+            if votes:
+                detail += f"; votes: {votes}"
+            detail += ")"
+            entries.append(detail)
+        hyp_confs = [
+            f"{eng}={h.conf:.2f}"
+            for eng, h in line.hypotheses.items()
+            if h.conf is not None
+        ]
+        line_meta = f" [engine conf: {', '.join(hyp_confs)}]" if hyp_confs else ""
+        rows.append(f"Line {i}{line_meta}: " + "; ".join(entries))
+    if not rows:
+        return ""
+    return "Flagged word evidence:\n" + "\n".join(rows)
+
+
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+_MAX_RETRIES = 2
+
+
+def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
+    base = 0.5 * (2 ** attempt)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers:
+        raw = headers.get("Retry-After")
+        if raw:
+            try:
+                return min(max(float(raw), 0.0), 5.0)
+            except ValueError:
+                pass
+    return base
+
+
+def _post_with_retry(url: str, *, headers: dict, json_body: dict, timeout: float) -> httpx.Response:
+    last_exc: Exception | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            r = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+        except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as ex:
+            last_exc = ex
+            if attempt < _MAX_RETRIES:
+                time.sleep(_retry_delay(attempt))
+                continue
+            raise InputError(f"LLM request failed after {_MAX_RETRIES + 1} attempts: {type(ex).__name__}") from ex
+        if r.status_code in _RETRY_STATUSES and attempt < _MAX_RETRIES:
+            time.sleep(_retry_delay(attempt, r))
+            continue
+        return r
+    raise InputError(f"LLM request failed after {_MAX_RETRIES + 1} attempts: {last_exc}")
+
+
 def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> tuple[str, str, str]:
     provider = req.provider or settings.llm_provider
     if provider == "gemini":
@@ -95,14 +161,20 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
         if not key:
             raise InputError("No Gemini API key. Set GEMINI_API_KEY in backend/.env, or paste a key in the studio.")
         model = req.model or settings.gemini_model
+        if ".." in model or model.startswith("/") or "\\" in model:
+            raise InputError("Invalid model name.")
         parts: list[dict] = []
         if image_jpeg:
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(image_jpeg).decode()}})
         parts.append({"text": prompt})
         body = {"contents": [{"role": "user", "parts": parts}],
                 "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
-        r = httpx.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                       headers={"x-goog-api-key": key}, json=body, timeout=settings.llm_timeout_s)
+        r = _post_with_retry(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key},
+            json_body=body,
+            timeout=settings.llm_timeout_s,
+        )
         if r.status_code != 200:
             raise InputError(f"Gemini returned HTTP {r.status_code}: {_error_message(r)}")
         data = r.json()
@@ -115,16 +187,21 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
         model = req.model or settings.openai_model
         if not model:
             raise InputError("Set OPENAI_MODEL (e.g. an Ollama model you have pulled) to use a local LLM.")
+        if ".." in model or model.startswith("/") or "\\" in model:
+            raise InputError("Invalid model name.")
         content: list[dict] | str = prompt
         if image_jpeg:
             content = [{"type": "text", "text": prompt},
                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(image_jpeg).decode()}}]
         headers = {"Authorization": f"Bearer {settings.openai_api_key}"} if settings.openai_api_key else {}
         try:
-            r = httpx.post(settings.openai_base_url.rstrip("/") + "/chat/completions", headers=headers,
-                           json={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
-                                 "messages": [{"role": "user", "content": content}]},
-                           timeout=settings.llm_timeout_s)
+            r = _post_with_retry(
+                settings.openai_base_url.rstrip("/") + "/chat/completions",
+                headers=headers,
+                json_body={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                           "messages": [{"role": "user", "content": content}]},
+                timeout=settings.llm_timeout_s,
+            )
         except httpx.ConnectError as ex:
             raise InputError(f"Couldn't reach {settings.openai_base_url}. Is Ollama (or your server) running?") from ex
         if r.status_code != 200:
@@ -156,15 +233,56 @@ def _parse_lines(raw: str) -> list[str]:
         m = re.search(r"\{.*\}", raw, re.S)
         if not m:
             raise InputError("The LLM didn't return JSON.") from ex
-        data = json.loads(m.group(0))
+        try:
+            data = json.loads(m.group(0))
+        except json.JSONDecodeError as ex2:
+            raise InputError("The LLM didn't return valid JSON.") from ex2
     lines = data.get("lines") if isinstance(data, dict) else data
     if not isinstance(lines, list) or not all(isinstance(x, str) for x in lines):
         raise InputError("The LLM's JSON had no list of lines.")
     return [x.strip() for x in lines]
 
 
+def _replacement_is_plausible(old_span: list[str], new_span: list[str], votes: set[str]) -> bool:
+    """Reject hallucinated paragraphs or unrelated words on flagged replacement slots."""
+    if not new_span:
+        return True
+    old_cf = " ".join(old_span).casefold()
+    new_cf = " ".join(new_span).casefold()
+    if old_cf == new_cf:
+        return True
+    max_words = max(len(old_span) * 2, len(old_span) + 1)
+    if len(new_span) > max_words:
+        return False
+    old_len, new_len = len(old_cf), len(new_cf)
+    max_len = max(old_len * 2 + 2, old_len + 4)
+    min_len = max(1, old_len // 2 - 1)
+    if new_len > max_len or new_len < min_len:
+        return False
+    if new_cf in votes or all(tok.casefold() in votes for tok in new_span):
+        return True
+    sim = difflib.SequenceMatcher(None, old_cf, new_cf).ratio()
+    if old_len <= 3:
+        return sim >= 0.30 or (abs(old_len - new_len) <= 1 and len(set(old_cf) & set(new_cf)) >= 1)
+    return sim >= 0.45
+
+
+def _strip_line_prefix(index: int, proposed: str, original: str) -> str:
+    """Strip an echoed prompt line-number prefix (e.g. '1. ') without stripping real list items."""
+    pat = re.compile(rf"^{index + 1}\.\s+")
+    if not pat.match(proposed):
+        return proposed
+    if not pat.match(original):
+        return pat.sub("", proposed, count=1)
+    remainder = pat.sub("", proposed, count=1)
+    if pat.match(remainder):
+        return remainder
+    return proposed
+
+
 def enforce(lines: list[ConsensusLine], proposed: list[str]) -> tuple[list[str], int]:
-    """Keep the LLM's changes to flagged words only. Returns (lines, reverted_count)."""
+    """Keep the LLM's changes to flagged words only, guarding against hallucinated replacements.
+    Returns (lines, reverted_count)."""
     out, reverted = [], 0
     for line, new in zip(lines, proposed):
         old = [w.text for w in line.words]
@@ -175,7 +293,17 @@ def enforce(lines: list[ConsensusLine], proposed: list[str]) -> tuple[list[str],
             if tag == "equal":
                 result += old[i1:i2]
             elif tag == "replace" and all(flagged[i1:i2]):
-                result += new_words[j1:j2]
+                span_votes = {
+                    v.casefold()
+                    for w in line.words[i1:i2]
+                    for v in w.votes.values()
+                    if v
+                }
+                if _replacement_is_plausible(old[i1:i2], new_words[j1:j2], span_votes):
+                    result += new_words[j1:j2]
+                else:
+                    result += old[i1:i2]
+                    reverted += max(i2 - i1, j2 - j1)
             elif tag == "delete" and all(flagged[i1:i2]):
                 pass
             else:  # an insertion, or a change touching an unmarked word: keep the original
@@ -216,17 +344,22 @@ def correct(lines: list[ConsensusLine], req: CorrectionRequest, image_jpeg: byte
                     "note": "No low-confidence words, so there was nothing to correct.", "diff": []}
         prompt = CONSTRAINED_PROMPT.format(preset=preset, vision=vision, n=len(lines),
                                            lines="\n".join(f"{i + 1}. {m}" for i, m in enumerate(marked)))
+        ctx = flagged_context(lines)
+        if ctx:
+            prompt = f"{prompt}\n\n{ctx}"
     else:
         prompt = FREE_PROMPT.format(preset=preset, vision=vision, lines="\n".join(consensus))
     raw, provider, model = _complete(prompt, req, image_jpeg if req.vision else None)
-    proposed = [re.sub(r"^\d+\.\s*", "", x) for x in _parse_lines(raw)]
+    proposed = _parse_lines(raw)
+    if req.mode == "constrained" and len(proposed) == len(consensus):
+        proposed = [_strip_line_prefix(i, x, orig) for i, (x, orig) in enumerate(zip(proposed, consensus))]
     # a model that echoes a marker unresolved ("⟦te|to⟧") gets its first option
     proposed = [re.sub(r"⟦([^|⟧]*)[^⟧]*⟧", r"\1", p) for p in proposed]
     line_count_ok = len(proposed) == len(lines)
     reverted = 0
-    if req.mode == "constrained":
-        if not line_count_ok:  # can't map lines back safely: keep the consensus, say so
-            proposed = consensus
+    if not line_count_ok:  # can't map lines back safely in either mode: keep the consensus, say so
+        proposed = consensus
+    elif req.mode == "constrained":
         proposed, reverted = enforce(lines, proposed)
     before, after = "\n".join(consensus), "\n".join(proposed)
     diff = word_diff(before, after)

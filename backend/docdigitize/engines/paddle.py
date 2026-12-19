@@ -48,12 +48,19 @@ class PaddleEngine(Engine):
             return_word_box=True,
             **common_kwargs,
         )
-        from paddleocr import TextRecognition
+        # Reuse the recognition predictor already owned by PaddleOCR's pipeline
+        # instead of loading a second TextRecognition model (~10.7s extra startup).
+        pipeline = getattr(self._ocr, "paddlex_pipeline", None)
+        rec_model = getattr(pipeline, "text_rec_model", None) if pipeline is not None else None
+        if rec_model is not None:
+            self._rec = rec_model
+        else:
+            from paddleocr import TextRecognition
 
-        self._rec = TextRecognition(
-            model_name=settings.paddle_rec_model,  # for re-reading collapsed lines
-            **common_kwargs,
-        )
+            self._rec = TextRecognition(
+                model_name=settings.paddle_rec_model,  # for re-reading collapsed lines
+                **common_kwargs,
+            )
         self.version = paddleocr.__version__
         self.model = f"{settings.paddle_det_model} + {settings.paddle_rec_model}"
 
@@ -68,17 +75,14 @@ class PaddleEngine(Engine):
             quad = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
             words: list[tuple[str, tuple]] = []
             if i < len(words_all):
-                for w, region in zip(words_all[i], regions_all[i]):
-                    if not w.strip():
-                        continue
-                    box = quad_box(np.asarray(region, dtype=np.float32))
-                    if words and not any(c.isalnum() for c in w):
-                        # word regions split punctuation off ("dark", ";"); the line text doesn't
-                        # ("dark;"). Glue it back so words match what was written.
-                        prev, pb = words[-1]
-                        words[-1] = (prev + w.strip(), (pb[0], min(pb[1], box[1]), max(pb[2], box[2]), max(pb[3], box[3])))
-                    else:
-                        words.append((w.strip(), box))
+                raw_words = [
+                    (w.strip(), quad_box(np.asarray(region, dtype=np.float32)))
+                    for w, region in zip(words_all[i], regions_all[i])
+                    if w.strip()
+                ]
+                glued = glue_punctuation(raw_words)
+                joined = join_contractions([Token(w, float(score), box) for w, box in glued])
+                words = [(t.text, t.box) for t in joined]
             seg = {"box": quad_box(quad), "quad": quad.tolist(), "text": text.strip(),
                    "score": float(score), "words": words}
             if collapsed(seg):
@@ -97,13 +101,18 @@ class PaddleEngine(Engine):
     def _reread_in_chunks(self, prep: Prepared, seg: dict) -> None:
         """Re-read a collapsed line in pieces cut at the widest gaps between words."""
         crop = crop_quad(prep.color, np.asarray(seg["quad"]), pad=4)
+        chunks = [crop[:, x0:x1] for x0, x1 in split_at_gaps(crop)]
+        if not chunks:
+            return
         texts, scores = [], []
         with self._lock:
-            for x0, x1 in split_at_gaps(crop):
-                r = self._rec.predict([crop[:, x0:x1]])[0]
-                if r["rec_text"].strip():
-                    texts.append(r["rec_text"].strip())
-                    scores.append(float(r["rec_score"]))
+            results = list(self._rec.predict(chunks))
+        for r in results:
+            raw_text = r["rec_text"][0] if isinstance(r["rec_text"], (tuple, list)) else r["rec_text"]
+            text = raw_text.strip()
+            if text:
+                texts.append(text)
+                scores.append(float(r["rec_score"]))
         if texts and len(" ".join(texts)) > len(seg["text"]):
             seg["text"] = " ".join(texts)
             seg["score"] = float(np.mean(scores))
@@ -125,6 +134,88 @@ class PaddleEngine(Engine):
 
 
 _SUFFIXES = {"t", "s", "d", "m", "ll", "re", "ve"}
+_OPEN_PUNCT = frozenset("([{\u201c\u2018")
+_CLOSE_PUNCT = frozenset(",.;:!?)]}\u201d\u2019")
+
+
+def _merge_boxes(a: tuple | None, b: tuple | None) -> tuple | None:
+    if a and b:
+        return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+    return a or b
+
+
+def glue_punctuation(items: list[tuple[str, tuple | None]]) -> list[tuple[str, tuple | None]]:
+    """Attach split opening punctuation to the next word and closing punctuation to the previous.
+
+    Straight quotes (\" and ') open when not currently inside a matching quote and another token
+    follows, and close otherwise.
+    """
+    words: list[tuple[str, tuple | None]] = []
+    pending: list[tuple[str, tuple | None]] = []
+    in_dquote = False
+    in_squote = False
+    n = len(items)
+    for idx, (text, box) in enumerate(items):
+        s = text.strip()
+        if not s:
+            continue
+        is_punct = not any(c.isalnum() for c in s)
+        if not is_punct:
+            if pending:
+                prefix = "".join(p for p, _ in pending)
+                pbox = box
+                for _, pb in pending:
+                    pbox = _merge_boxes(pb, pbox)
+                words.append((prefix + s, pbox))
+                pending.clear()
+            else:
+                words.append((s, box))
+            continue
+
+        has_next = idx + 1 < n
+        next_is_close = has_next and all(c in _CLOSE_PUNCT for c in items[idx + 1][0].strip())
+        if all(c in _OPEN_PUNCT for c in s):
+            pending.append((s, box))
+        elif all(c == '"' for c in s):
+            if words and (in_dquote or not has_next or next_is_close):
+                prev, pb = words[-1]
+                words[-1] = (prev + s, _merge_boxes(pb, box))
+                in_dquote = False
+            else:
+                pending.append((s, box))
+                in_dquote = True
+        elif all(c == "'" for c in s):
+            if words and (in_squote or not has_next or next_is_close):
+                prev, pb = words[-1]
+                words[-1] = (prev + s, _merge_boxes(pb, box))
+                in_squote = False
+            else:
+                pending.append((s, box))
+                in_squote = True
+        elif words:
+            prev, pb = words[-1]
+            words[-1] = (prev + s, _merge_boxes(pb, box))
+        else:
+            pending.append((s, box))
+
+    if pending:
+        if words and all(c in {'"', "'"} for p, _ in pending for c in p):
+            suffix = "".join(p for p, _ in pending)
+            prev, pb = words[-1]
+            for _, pbox in pending:
+                pb = _merge_boxes(pb, pbox)
+            words[-1] = (prev + suffix, pb)
+        else:
+            words.extend(pending)
+    return words
+
+
+_CLOSE_PUNCT_STR = "".join(_CLOSE_PUNCT)
+
+
+def _is_contraction_suffix(text: str) -> bool:
+    core = text.rstrip(_CLOSE_PUNCT_STR)
+    return bool(core) and core.casefold() in _SUFFIXES
 
 
 def join_contractions(tokens: list[Token]) -> list[Token]:
@@ -132,12 +223,17 @@ def join_contractions(tokens: list[Token]) -> list[Token]:
     took WER on the bundled samples from 34.6% to 24.0% (eval/RESULTS.md)."""
     out: list[Token] = []
     for t in tokens:
-        if out and out[-1].text.endswith(("'", "\u2019")) and t.text.casefold() in _SUFFIXES and len(out[-1].text) > 1:
+        if out and out[-1].text.endswith(("'", "\u2019")) and _is_contraction_suffix(t.text) and len(out[-1].text) > 1:
             prev = out[-1]
-            box = None
-            if prev.box and t.box:
-                box = (min(prev.box[0], t.box[0]), min(prev.box[1], t.box[1]), max(prev.box[2], t.box[2]), max(prev.box[3], t.box[3]))
-            out[-1] = Token(prev.text + t.text, prev.conf, box or prev.box)
+            out[-1] = Token(prev.text + t.text, prev.conf, _merge_boxes(prev.box, t.box))
+        elif (
+            out
+            and out[-1].text[-1:].isalnum()
+            and t.text.startswith(("'", "\u2019"))
+            and _is_contraction_suffix(t.text[1:])
+        ):
+            prev = out[-1]
+            out[-1] = Token(prev.text + t.text, prev.conf, _merge_boxes(prev.box, t.box))
         else:
             out.append(t)
     return out
@@ -155,8 +251,12 @@ def collapsed(seg: dict) -> bool:
     return aspect > 3 and len(seg["text"]) < 0.6 * aspect
 
 
-def split_at_gaps(crop: np.ndarray, max_aspect: float = 6.0) -> list[tuple[int, int]]:
-    """Column ranges of at most ~max_aspect line-heights, cut in the middle of inter-word gaps."""
+def split_at_gaps(crop: np.ndarray, max_aspect: float = 6.0, pad: int = 6) -> list[tuple[int, int]]:
+    """Column ranges of at most ~max_aspect line-heights, cut in the middle of inter-word gaps.
+
+    Internal boundaries get a small horizontal padding (`pad` px) so slanted cursive strokes are
+    not clipped mid-letter; `eff_target` reserves room so padded chunks still fit `max_aspect`.
+    """
     import cv2
 
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
@@ -171,12 +271,23 @@ def split_at_gaps(crop: np.ndarray, max_aspect: float = 6.0) -> list[tuple[int, 
         elif not e and start is not None:
             gaps.append(((start + x) // 2, x - start))
             start = None
+    if start is not None:
+        gaps.append(((start + w) // 2, w - start))
     target = int(max_aspect * h)
+    pad = max(0, pad)
+    eff_target = max(8, target - 2 * pad) if pad else target
     cuts, left = [], 0
     while w - left > target:
-        window = [g for g in gaps if left + 0.4 * target < g[0] <= left + target]
-        cut = max(window, key=lambda g: g[1])[0] if window else left + target
+        window = [g for g in gaps if left + 0.4 * eff_target < g[0] <= left + eff_target]
+        cut = max(window, key=lambda g: g[1])[0] if window else left + eff_target
         cuts.append(cut)
         left = cut
     edges = [0, *cuts, w]
-    return [(a, b) for a, b in zip(edges, edges[1:]) if b - a > 4]
+    ranges = []
+    for a, b in zip(edges, edges[1:]):
+        if b - a <= 4:
+            continue
+        pa = max(0, a - pad) if a > 0 else 0
+        pb = min(w, b + pad) if b < w else w
+        ranges.append((pa, pb))
+    return ranges
