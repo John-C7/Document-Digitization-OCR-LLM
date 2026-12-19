@@ -48,13 +48,75 @@ def _get(url: str) -> bytes:
     raise RuntimeError("unreachable")
 
 
+def _detokenize_quotes(text: str, q: str) -> str:
+    """Attach spaced quote tokens (`"` or `'`) to the word they open or close without disturbing
+    intra-word apostrophes ("don't") or attached possessives ("Peasants'")."""
+    other_q = "'" if q == '"' else '"'
+    pattern = re.compile(rf"(?:(?<=^)|(?<=[\s(\[{other_q}])){re.escape(q)}(?=$|[\s.,;:?!)\]{other_q}])")
+    matches = [m.start() for m in pattern.finditer(text)]
+    if not matches:
+        return text
+
+    actions: list[tuple[int, str]] = []  # (index, "open" | "close")
+    opened = False
+    saw_close = False
+    for k, pos in enumerate(matches):
+        before = text[:pos].rstrip(" ")
+        prev_char = before[-1] if before else ""
+        after = text[pos + 1:].lstrip(" ")
+        next_char = after[0] if after else ""
+        has_more = k + 1 < len(matches)
+
+        if opened:
+            actions.append((pos, "close"))
+            opened = False
+            saw_close = True
+        elif not next_char or next_char in ".,;:?!)]":
+            actions.append((pos, "close"))
+            saw_close = True
+        elif has_more and after.startswith(q) and prev_char in ".?!":
+            actions.append((pos, "close"))
+            saw_close = True
+        elif prev_char in ".?!" and not has_more and not saw_close:
+            actions.append((pos, "close"))
+            saw_close = True
+        elif prev_char == "," and next_char.islower():
+            actions.append((pos, "close"))
+            saw_close = True
+        elif (
+            q == "'"
+            and prev_char in ("s", "S")
+            and len(before) >= 2
+            and before[-2].isalpha()
+            and (len(matches) - k) % 2 == 1
+        ):
+            actions.append((pos, "close"))
+            saw_close = True
+        else:
+            actions.append((pos, "open"))
+            opened = True
+
+    chars = list(text)
+    for pos, action in reversed(actions):
+        if action == "open":
+            if pos + 1 < len(chars) and chars[pos + 1] == " ":
+                del chars[pos + 1]
+        else:
+            if pos > 0 and chars[pos - 1] == " ":
+                del chars[pos - 1]
+    return "".join(chars)
+
+
 def detokenize(text: str) -> str:
     """IAM transcriptions separate punctuation by spaces ("affairs . The"); join it back the way it
     was written on the page ("affairs. The"), so raw CER doesn't punish engines for correct spacing."""
+    text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r" ([.,;:?!)])", r"\1", text)
     text = re.sub(r"\( ", "(", text)
     text = re.sub(r" ' (s|t|d|ll|re|ve|m)\b", r"'\1", text)   # "don ' t" -> "don't"
-    text = re.sub(r" (n't|'s|'d|'ll|'re|'ve|'m)\b", r"\1", text)
+    text = re.sub(r" (n't|'s|'d|'ll|'re|'ve|'m)\b", r"\1", text, flags=re.IGNORECASE)
+    text = _detokenize_quotes(text, '"')
+    text = _detokenize_quotes(text, "'")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -79,7 +141,7 @@ def main() -> int:
         time.sleep(0.5)
         print(f"\r{i + 1}/{args.n}", end="", file=sys.stderr)
     (OUT / "manifest.json").write_text(json.dumps({"dataset": DATASET, "split": "test", "stride": stride,
-                                                   "lines": manifest}, indent=1))
+                                                   "lines": manifest}, indent=1), encoding="utf-8")
     print(f"\nwrote {args.n} lines to {OUT}", file=sys.stderr)
     return 0
 

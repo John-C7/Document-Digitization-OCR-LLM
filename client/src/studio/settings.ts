@@ -8,18 +8,20 @@ export interface StudioSettings {
   preprocess: RunOptions['preprocess'];
   enabled: Record<EngineName, boolean>;
   weights: Record<EngineName, number>;
+  run_zero_weight?: boolean;
 }
 
 const KEY = 'dd-studio-settings';
 
 // Used until /api/health answers; the backend's defaults replace them on "Reset to defaults".
-export const FALLBACK_WEIGHTS: Record<EngineName, number> = { paddle: 1, crnn: 1, tesseract: 0.45, easyocr: 0 };
+export const FALLBACK_WEIGHTS: Record<EngineName, number> = { paddle: 1, crnn: 0.59, tesseract: 0, easyocr: 0 };
 
 export function defaults(weights: Partial<Record<EngineName, number>> = FALLBACK_WEIGHTS): StudioSettings {
   return {
     preprocess: { deskew: true, normalize_illumination: true, binarization: 'sauvola' },
     enabled: { paddle: true, crnn: true, tesseract: true, easyocr: true },
     weights: { ...FALLBACK_WEIGHTS, ...weights },
+    run_zero_weight: false,
   };
 }
 
@@ -33,6 +35,7 @@ function load(): StudioSettings | null {
       preprocess: { ...d.preprocess, ...s.preprocess },
       enabled: { ...d.enabled, ...s.enabled },
       weights: { ...d.weights, ...s.weights },
+      run_zero_weight: s.run_zero_weight ?? d.run_zero_weight,
     };
   } catch {
     return null;
@@ -75,5 +78,6 @@ export function toOptions(s: StudioSettings): RunOptions {
     preprocess: s.preprocess,
     engines,
     weights: Object.fromEntries(engines.map((e) => [e, s.weights[e]])),
+    run_zero_weight: Boolean(s.run_zero_weight),
   };
 }

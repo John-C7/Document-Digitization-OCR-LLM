@@ -93,7 +93,188 @@ def test_SC_002_07_contractions_count_as_words():
     assert rover.in_lexicon("don't", lx) and rover.in_lexicon("it'll", lx) and not rover.in_lexicon("xq'zz", lx)
 
 
-def test_SC_002_03_punctuation_is_kept_when_another_engine_spells_the_word():
+def test_SC_002_03_punctuation_is_kept_only_from_matching_backers():
     lx = frozenset({"station"})
+    # Non-matching "statia," must not leak its comma onto winning "station".
     hyps = {"paddle": h("paddle", "statia,", 0.9), "crnn": h("crnn", "STATION", None)}
-    assert rover.vote(hyps, {"paddle": 1, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "station,"
+    assert rover.vote(hyps, {"paddle": 1, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "station"
+    # A matching backer that saw edge punctuation donates it even if a stronger backer dropped it.
+    hyps2 = {"paddle": h("paddle", "dark", 0.9), "tesseract": h("tesseract", "dark,", 0.9),
+             "crnn": h("crnn", "DARK", None)}
+    assert rover.vote(hyps2, {"paddle": 1, "tesseract": 0.7, "crnn": 0.7}, CASE)[0].text == "dark,"
+    # A non-matching engine's punctuation does not leak onto a different winning word.
+    hyps3 = {"paddle": h("paddle", "(hello,", 0.9), "tesseract": h("tesseract", "world.", 0.9),
+             "crnn": h("crnn", "WORLD", None)}
+    assert rover.vote(hyps3, {"paddle": 1, "tesseract": 0.7, "crnn": 0.7}, CASE)[0].text == "world."
+
+
+def test_default_weights_tune_down_crnn():
+    from docdigitize.config import DEFAULT_WEIGHTS
+    assert DEFAULT_WEIGHTS["crnn"] == 0.59
+    assert DEFAULT_WEIGHTS["tesseract"] == 0.0
+    assert DEFAULT_WEIGHTS["easyocr"] == 0.0
+    assert DEFAULT_WEIGHTS["paddle"] == 1.0
+
+
+def test_live_crnn_confidence_drops_unilateral_and_zero_sim_disagreements():
+    from docdigitize.config import DEFAULT_WEIGHTS
+
+    lx = frozenset({"hello", "world", "cat", "dog", "extra"})
+    # Unilateral CRNN word even at high live CTC confidence (0.95) is dropped under default weights.
+    ins = {
+        "paddle": h("paddle", "hello world", 0.90),
+        "crnn": h("crnn", "HELLO EXTRA WORLD", 0.95),
+    }
+    assert [w.text for w in rover.vote(ins, DEFAULT_WEIGHTS, CASE, lx)] == ["hello", "world"]
+
+    # 0-similarity disagreement splits via GAP=-0.45; CRNN must not survive to emit both words.
+    dis = {
+        "paddle": h("paddle", "cat", 0.90),
+        "crnn": h("crnn", "DOG", 0.95),
+    }
+    assert [w.text for w in rover.vote(dis, DEFAULT_WEIGHTS, CASE, lx)] == ["cat"]
+
+
+def test_align_prefers_two_gaps_over_zero_similarity_substitution():
+    assert rover.align(["cat"], ["dog"]) == [(0, None), (None, 0)]
+    assert rover.align(["the", "cat", "sat"], ["the", "dog", "sat"]) == [
+        (0, 0), (1, None), (None, 1), (2, 2),
+    ]
+
+
+def test_split_merge_2_to_1_prevents_duplicated_word():
+    # Backbone reads "can not" while the other two engines read "cannot".
+    hyps = {
+        "paddle": h("paddle", "the can not go", 0.9),
+        "crnn": h("crnn", "THE CANNOT GO", None),
+        "tesseract": h("tesseract", "the cannot go", 0.9),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.7}, CASE)
+    assert [w.text for w in words] == ["the", "cannot", "go"]
+
+
+def test_split_merge_1_to_2_emits_both_words_with_boxes():
+    b_can, b_not = (10, 0, 40, 20), (45, 0, 75, 20)
+    hyps = {
+        "paddle": Hypothesis("paddle", "the cannot go", 0.9, [
+            Token("the", 0.9, (0, 0, 8, 20)),
+            Token("cannot", 0.9, (10, 0, 75, 20)),
+            Token("go", 0.9, (80, 0, 100, 20)),
+        ]),
+        "crnn": h("crnn", "THE CAN NOT GO", None),
+        "tesseract": Hypothesis("tesseract", "the can not go", 0.9, [
+            Token("the", 0.9, (0, 0, 8, 20)),
+            Token("can", 0.9, b_can),
+            Token("not", 0.9, b_not),
+            Token("go", 0.9, (80, 0, 100, 20)),
+        ]),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.7}, CASE)
+    assert [w.text for w in words] == ["the", "can", "not", "go"]
+    assert words[1].box == b_can and words[2].box == b_not
+    assert set(words[1].support) == {"crnn", "tesseract"}
+
+
+def test_split_merge_minority_split_does_not_leak_extra_word():
+    hyps = {
+        "paddle": h("paddle", "the doorman left", 0.9),
+        "crnn": h("crnn", "THE DOOR MAN LEFT", None),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7}, CASE)
+    assert [w.text for w in words] == ["the", "doorman", "left"]
+
+
+def test_split_merge_rejects_dissimilar_words():
+    assert not rover._is_split_merge("cat", "dog", "catalog")
+    assert not rover._is_split_merge("a", ",", "a,")
+    assert rover._is_split_merge("door", "mam", "doorman")
+    assert rover._is_split_merge("red", "eyed", "red-eyed")
+
+
+def test_line_empty_engine_does_not_cast_null_votes():
+    hyps = {
+        "paddle": h("paddle", "the next", 0.9),
+        "crnn": h("crnn", "THE NEXT", None),
+        "tesseract": Hypothesis("tesseract", "", None, []),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.7}, CASE)
+    assert [w.text for w in words] == ["the", "next"]
+    assert all(w.conf == 1.0 and not w.flagged for w in words)
+    assert all(w.votes["tesseract"] is None for w in words)
+    # Single active engine with two blank engines still survives.
+    single = {
+        "paddle": h("paddle", "alone", 0.9),
+        "crnn": Hypothesis("crnn", "", None, []),
+        "tesseract": Hypothesis("tesseract", "   ", None, [Token("   ", 0.5)]),
+    }
+    out = rover.vote(single, {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.7}, CASE)
+    assert [w.text for w in out] == ["alone"] and out[0].conf == 1.0
+
+
+def test_null_compared_against_total_non_null_vote_mass():
+    # Null = 1.0 * 0.6 = 0.60 beats each single candidate (0.525, 0.595)
+    # but loses to total non-null mass (1.12), so the word is kept and flagged.
+    hyps = {
+        "paddle": h("paddle", "the go", 0.5),
+        "tesseract": h("tesseract", "the nest go", 0.5),
+        "crnn": h("crnn", "THE NEXT GO", None),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "tesseract": 0.7, "crnn": 0.7}, CASE)
+    assert [w.text for w in words] == ["the", "next", "go"]
+    assert words[1].flagged
+
+
+def test_surface_preserves_standalone_I_internal_caps_and_normalizes_apostrophes():
+    # Standalone "I" preserved when capitalized by any backing engine.
+    hyps_i = {"paddle": h("paddle", "i went", 0.9), "tesseract": h("tesseract", "I went", 0.9)}
+    assert [w.text for w in rover.vote(hyps_i, {"paddle": 1.0, "tesseract": 0.7}, CASE)] == ["I", "went"]
+    hyps_i_crnn = {"paddle": h("paddle", "i went", 0.9), "crnn": h("crnn", "I WENT", None)}
+    assert [w.text for w in rover.vote(hyps_i_crnn, {"paddle": 1.0, "crnn": 0.7}, CASE)] == ["I", "went"]
+
+    # Internal capitals preserved when borrowing case pattern from a case-aware engine.
+    hyps_mc = {"paddle": h("paddle", "McDonal", 0.9), "crnn": h("crnn", "MCDONALD", None)}
+    assert rover.vote(hyps_mc, {"paddle": 0.7, "crnn": 1.0}, CASE)[0].text == "McDonald"
+    hyps_mc_match = {"paddle": h("paddle", "McDonald", 0.9), "crnn": h("crnn", "MCDONALD", None)}
+    assert rover.vote(hyps_mc_match, {"paddle": 1.0, "crnn": 0.7}, CASE)[0].text == "McDonald"
+    hyps_ip = {"paddle": h("paddle", "iPhon,", 0.9), "crnn": h("crnn", "IPHONE", None)}
+    # Preserves internal capital 'P', and does not copy ',' from non-matching typo "iPhon,".
+    assert rover.vote(hyps_ip, {"paddle": 0.7, "crnn": 1.0}, CASE)[0].text == "iPhone"
+
+    # Curly apostrophe normalized to ASCII straight apostrophe in key and surface.
+    hyps_apo = {"paddle": h("paddle", "don\u2019t", 0.9), "crnn": h("crnn", "DON'T", None)}
+    w = rover.vote(hyps_apo, {"paddle": 1.0, "crnn": 0.7}, CASE)[0]
+    assert w.text == "don't" and w.conf == 1.0
+
+
+def test_lexicon_bonus_safer_for_short_words_digits_hyphens_and_proper_nouns():
+    lx = frozenset({"so", "fob", "smith", "devices", "red", "eyed", "attention"})
+    assert rover.in_lexicon("red-eyed", lx)
+    # Short 2-3 char lexicon bonus is scaled down so a weaker engine does not override a stronger one.
+    short3 = {"paddle": h("paddle", "fop", 0.9), "crnn": h("crnn", "FOB", None)}
+    assert rover.vote(short3, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "fop"
+    # Equal-weight tie still breaks toward the lexicon word.
+    short3_tie = {"paddle": h("paddle", "fop", 0.9), "tesseract": h("tesseract", "fob", 0.9)}
+    assert rover.vote(short3_tie, {"paddle": 0.8, "tesseract": 0.8}, CASE, lx, 1.5)[0].text == "fob"
+
+    # Digits are not overridden by a dictionary word like "SO".
+    digits = {"paddle": h("paddle", "50", 0.9), "crnn": h("crnn", "SO", None)}
+    assert rover.vote(digits, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "50"
+
+    # Mid-sentence capitalized proper noun and internal-cap name are protected from lexicon bonus.
+    name = {"paddle": h("paddle", "met Smyth", 0.9), "crnn": h("crnn", "MET SMITH", None)}
+    assert [w.text for w in rover.vote(name, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)] == ["met", "Smyth"]
+    brand = {"paddle": h("paddle", "DeVries", 0.9), "crnn": h("crnn", "DEVICES", None)}
+    assert rover.vote(brand, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "DeVries"
+
+    # Sentence-start typo still benefits from lexicon bonus.
+    start = {"paddle": h("paddle", "Attentian", 0.9), "crnn": h("crnn", "ATTENTION", None)}
+    assert rover.vote(start, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)[0].text == "Attention"
+
+    # Closing quote after period still counts as sentence end for the next word.
+    after_quote = {"paddle": h("paddle", 'Stop." Attentian', 0.9), "crnn": h("crnn", "STOP ATTENTION", None)}
+    assert [w.text for w in rover.vote(after_quote, {"paddle": 1.0, "crnn": 0.9}, CASE, lx, 1.5)] == ['Stop."', "Attention"]
+
+    # Split/merge parts do not get misclassified as camelCase internal caps.
+    lx2 = frozenset({"doorman", "door", "man"})
+    split_merge = {"paddle": h("paddle", "Door Man left", 0.9), "crnn": h("crnn", "DOORMAN LEFT", None)}
+    assert [w.text for w in rover.vote(split_merge, {"paddle": 1.0, "crnn": 0.9}, CASE, lx2, 1.5)] == ["Doorman", "left"]

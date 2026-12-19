@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, Form, Header, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__, engines, export, find, jobs, review, runs
@@ -31,7 +31,7 @@ from .config import DEFAULT_WEIGHTS, settings
 from .correct import PRESETS, CorrectionRequest, correct
 from .errors import InputError, NotFound
 from .imaging import PreprocessOptions, decode
-from .model import ConsensusLine, Word
+from .model import ConsensusLine, Hypothesis, Word
 from .pipeline import RunOptions, run_page
 
 log = logging.getLogger("docdigitize.api")
@@ -41,7 +41,14 @@ log = logging.getLogger("docdigitize.api")
 async def lifespan(_: FastAPI):
     settings.runs_dir.mkdir(parents=True, exist_ok=True)
     if settings.warm_up:  # load models in the background so the first run doesn't wait 30 s
-        threading.Thread(target=lambda: [e.ensure_loaded() for e in engines.REGISTRY.values()], daemon=True).start()
+        threading.Thread(
+            target=lambda: [
+                e.ensure_loaded()
+                for name, e in engines.REGISTRY.items()
+                if DEFAULT_WEIGHTS.get(name, 1.0) > 0.0
+            ],
+            daemon=True,
+        ).start()
     yield
 
 
@@ -82,7 +89,7 @@ def samples() -> list[dict]:
         if (settings.samples_dir / f"{sid}.png").exists():
             gt = settings.ground_truth_dir / f"{sid}.txt"
             out.append({"id": sid, "title": title, "description": desc, "image_url": f"/api/samples/{sid}/image",
-                        "ground_truth": gt.read_text().strip() if gt.exists() else None})
+                        "ground_truth": gt.read_text(encoding="utf-8").strip() if gt.exists() else None})
     return out
 
 
@@ -114,7 +121,8 @@ def _options(raw: str | None) -> RunOptions:
     return RunOptions(preprocess=PreprocessOptions(deskew=bool(pre.get("deskew", True)),
                                                    normalize_illumination=bool(pre.get("normalize_illumination", True)),
                                                    binarization=pre.get("binarization", "sauvola")),
-                      engines=chosen, weights=weights)
+                      engines=chosen, weights=weights,
+                      run_zero_weight=bool(o.get("run_zero_weight", False)))
 
 
 @app.post("/api/runs")
@@ -133,7 +141,7 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
         name, kind, sid = SAMPLES[sample_id][0], "sample", sample_id
         gt_file = settings.ground_truth_dir / f"{sample_id}.txt"
         if not ground_truth and gt_file.exists():
-            ground_truth = gt_file.read_text()
+            ground_truth = gt_file.read_text(encoding="utf-8")
     else:
         raise InputError("Upload an image or PDF, or choose a sample.")
     pages_bgr = await run_in_threadpool(decode, data, name, max_pages=settings.max_pdf_pages,
@@ -155,7 +163,7 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
             acquired = True
             t = time.perf_counter()
             emit("queued", "done", {"pages": len(pages_bgr)})
-            pages = [run_page(i, img, opts, emit) for i, img in enumerate(pages_bgr)]
+            pages = [run_page(i, img, opts, emit, cancel_check=job.check) for i, img in enumerate(pages_bgr)]
             job.check()
             runs.save_pages(run_id, pages)
             run = runs.build(run_id, name, kind, sid, opts, pages, time.perf_counter() - t, gt)
@@ -233,15 +241,50 @@ class CorrectBody(BaseModel):
     mode: str = Field("constrained", pattern="^(constrained|free)$")
     preset: str = "standard"
     provider: str = Field("", pattern="^(|gemini|openai)$")
-    model: str = Field("", max_length=100, pattern=r"^[\w.:/\-]*$")
+    model: str = Field("", max_length=100, pattern=r"^[A-Za-z0-9_.:/\-]*$")
     vision: bool = False
+
+    @field_validator("model")
+    @classmethod
+    def _reject_traversal(cls, v: str) -> str:
+        if ".." in v or v.startswith("/") or "\\" in v:
+            raise ValueError("model must not contain path traversal sequences")
+        return v
+
+    def model_post_init(self, __context) -> None:
+        effective = self.provider or settings.llm_provider
+        if effective == "gemini" and self.model:
+            cleaned = self.model.removeprefix("models/")
+            if "/" in cleaned:
+                raise ValueError("Gemini model name must not contain '/'")
 
 
 def _lines_of(page: dict) -> list[ConsensusLine]:
-    return [ConsensusLine(id=line["id"], box=tuple(line["box"]), quad=line["quad"], hypotheses={},
-                          words=[Word(**{k: w[k] for k in ("text", "conf", "votes", "support", "flagged")})
-                                 for w in line["words"]],
-                          text=line["text"], conf=line["conf"]) for line in page["lines"]]
+    return [
+        ConsensusLine(
+            id=line["id"],
+            box=tuple(line["box"]),
+            quad=line["quad"],
+            hypotheses={
+                eng: Hypothesis(engine=eng, text=h["text"], conf=h.get("conf"))
+                for eng, h in (line.get("hypotheses") or {}).items()
+            },
+            words=[
+                Word(
+                    text=w["text"],
+                    conf=w["conf"],
+                    votes=w["votes"],
+                    support=w["support"],
+                    box=tuple(w["box"]) if w.get("box") is not None else None,
+                    flagged=w.get("flagged", False),
+                )
+                for w in line["words"]
+            ],
+            text=line["text"],
+            conf=line["conf"],
+        )
+        for line in page["lines"]
+    ]
 
 
 @app.post("/api/runs/{run_id}/correct")
@@ -338,7 +381,13 @@ def export_run(run_id: str, fmt: str):
         data, media, filename = export.to_page(run, stem)
         return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
     if fmt == "pdf":
-        images = [runs.page_image(run_id, p["index"], "original").read_bytes() for p in run["pages"]]
+        images = []
+        for p in run["pages"]:
+            try:
+                img_path = runs.page_image(run_id, p["index"], "deskewed")
+            except NotFound:
+                img_path = runs.page_image(run_id, p["index"], "original")
+            images.append(img_path.read_bytes())
         body: bytes | str = export.to_pdf(run, images)
     else:
         body = {"txt": export.to_text, "md": export.to_markdown, "json": export.to_json, "alto": export.to_alto}[fmt](run)
@@ -352,7 +401,7 @@ def eval_results():
     p = settings.ground_truth_dir.parent / "results.json"
     if not p.exists():
         raise NotFound("No evaluation yet. Run `make eval`.")
-    return json.loads(p.read_text())
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 if settings.client_dist.exists():
