@@ -117,3 +117,33 @@ for the setup in the papers, but the v2 code with today's dependencies does not 
   - Wired opt-in into `pipeline.py` (`RunOptions.detect_tables = False`), `runs.py`, and `export.py` (`to_markdown()` appends Markdown tables; `to_tables_csv()`).
 - **Trustworthy evaluation (`evaluation.py`, Section 18 — IMPROVEMENT OPPORTUNITY → IMPLEMENTED AND TESTED):**
   - Added `DatasetSample`, `DatasetManifest`, `sha256_file()`, `validate_dataset_splits()` (duplicate IDs, hashes, normalized texts, cross-split leaks), `box_iou()` / `detection_metrics()` (precision/recall/F1/missed/merged/split), `reading_order_accuracy()` (exact match, pairwise, Kendall's tau), `bootstrap_ci()` (seeded local RNG + `math.isfinite()` guard), `config_hash()`, `hardware_snapshot()`, and `run_controlled_ablation()` (enforces no test-set tuning unless `allow_test_tuning=True`, records latency and `tracemalloc` peak memory).
+
+## Phase 3: AI safety, performance, batch reliability & security (2026-12-22)
+
+Section 21 classifications for audited items:
+
+- **Selective VLM fallback (`vlm.py`, Section 8 — IMPROVEMENT OPPORTUNITY → IMPLEMENTED AND TESTED):**
+  - Added configurable tiered decision policy (`ensemble` -> `contextual` -> `vlm_fallback` -> `vlm_accepted` / `human_review`), `FallbackPolicy`, `select_difficult_regions()`, `crop_region_jpeg()`, `validate_vlm_response()`, `run_selective_vlm()`, and `vlm_result_to_dict()`.
+  - Enforces `local_only` and explicit `cloud_consent` for cloud providers (Gemini & non-loopback OpenAI-compatible endpoints); keeps API keys in `x-goog-api-key` header only; isolates per-region failures; tracks token/cost/latency summaries without mutating original OCR readings.
+  - Wired via `POST /api/runs/{run_id}/vlm-fallback`.
+- **Safer LLM correction & audit trail (`correct.py`, Section 9 — IMPROVEMENT OPPORTUNITY → IMPLEMENTED AND TESTED):**
+  - Preserved existing constrained-edit baseline while adding `mode="disabled"`, `strategy="votes_only"`, configurable `max_retries`/`timeout_s`, `local_only`/`cloud_consent` enforcement, `locked_words` protection for human-reviewed text (in both `constrained` and `free` modes), truncation detection (`MAX_TOKENS`, `length`, incomplete JSON), and secret redaction in error messages.
+  - Added `enforce_with_audit()` recording provenance, separate `correction_conf` vs `ocr_conf`, status, and explicit rejection reasons (`human_reviewed`, `unflagged_word`, `unauthorized_insertion`, `not_in_ocr_votes`, `number_or_date_protected`, `proper_noun_protected`, `grammar_rewrite_rejected`).
+- **Performance profiling & bounded caching (`profiling.py`, `pipeline.py`, `imaging.py`, Section 12 — IMPROVEMENT OPPORTUNITY → IMPLEMENTED AND TESTED):**
+  - Added `StageProfiler` (wall/CPU ms + conditional `tracemalloc` peak KB preserving external tracers), `BoundedResultCache` (thread-safe LRU with entry + byte caps), `make_cache_key()`, and `benchmark_cold_vs_warm()`.
+  - Wired configurable `max_ocr_workers` (avoiding CPU oversubscription and skipping thread-pool overhead when `effective_workers <= 1`), optional `RunOptions.profile`, and reused `gray0` in `preprocess()` when no deskew/perspective warp occurred.
+- **Reliable batch processing (`batch.py`, `jobs.py`, `api.py`, Section 13 — CONFIRMED LIMITATION → IMPLEMENTED AND TESTED):**
+  - Hardened `jobs.py` state/stage/page access under `_lock` and added `Job.is_cancelled()`.
+  - Added `BatchStore` with atomic `batch.json` persistence, SHA-256 duplicate skipping, per-document failure isolation, cooperative mid-batch cancellation preserving completed items, `retry_failed()`, `resume_batch()` (recovering crashed `running` items without duplicating completed work), accurate progress reporting, input cleanup, and `json`/`csv` (RFC-4180 + formula neutralization)/`txt` exports.
+  - Wired `POST/GET /api/batches`, `/cancel`, `/retry`, and `/export/{fmt}`.
+- **File-upload security hardening (`security.py`, `imaging.py`, `api.py`, Section 14 — CONFIRMED DEFECT → IMPLEMENTED AND TESTED):**
+  - Added magic-byte `detect_file_type()`, `sanitize_filename()`, header-only PIL decompression-bomb check in `validate_upload()`, `validate_pdf_dimensions()` before PDF rendering, `safe_temp_dir()`, `redact_secrets()`, and `purge_expired_runs()` (symlink-safe, 12-hex ID scoped).
+  - Hardened `_decode_pdf()` with `try/finally` resource closing (`pdf`/`page`/`bitmap`) and per-page error handling; added `strict_page_limit=False` opt-in; resolved `client_dist` before traversal check in `spa()`.
+- **Section 20-Backend audit fixes:**
+  - `CONFIRMED DEFECT` fixed: padded short engine hypothesis lists in `pipeline.py` (prevents `IndexError`).
+  - `CONFIRMED DEFECT` fixed: added `runs.cleanup_partial()` and `job.check()` between `save_pages()` and `save()` in `api.py` to prevent orphaned partial run dirs on cancel/failure.
+  - `CONFIRMED DEFECT` fixed: redacted raw exception messages returned to clients (`api.py`).
+  - `CONFIRMED DEFECT` fixed: clamped ALTO XML `<TextLine>`/`<String>` boxes to page bounds and suppressed empty `<TextBlock>` (`export.py`).
+  - `CONFIRMED DEFECT` fixed: guarded warm-up thread per-engine (`api.py`).
+  - `IMPROVEMENT OPPORTUNITY` applied: NFC Unicode normalization for engine hypotheses/tokens in `pipeline.py`; preserved `region_id`/`reading_order` and Word diagnostic fields in `api._lines_of()`; exposed `analyze_structure`/`detect_tables` options and `GET /api/runs/{id}/export/csv` (PR #5 follow-ups).
+  - `CONFIRMED LIMITATION` (documented, not silently masked): cooperative cancellation cannot interrupt an active engine call mid-inference; client disconnect does not abort background NDJSON worker; PDF invisible text layer still uses WinAnsi Helvetica; single-engine `read()` exception still aborts the page.

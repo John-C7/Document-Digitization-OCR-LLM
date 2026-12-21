@@ -15,7 +15,9 @@ export interface Health {
   presets: string[]; // standard | historical | form | tabular
   llm: { provider: 'gemini' | 'openai'; gemini_key_configured: boolean; gemini_model: string;
          openai_base_url: string; openai_model: string | null };
-  limits: { max_upload_mb: number; max_pdf_pages: number };
+  limits: { max_upload_mb: number; max_pdf_pages: number;
+            max_image_pixels?: number; max_image_dimension?: number;
+            require_cloud_consent?: boolean; max_ocr_workers?: number };
 }
 
 export interface Sample { id: string; title: string; description: string; image_url: string; ground_truth: string | null }
@@ -25,6 +27,12 @@ export interface RunOptions {
   engines: EngineName[];
   weights: Partial<Record<EngineName, number>>; // 0..5; 0 = skipped unless run_zero_weight is true
   run_zero_weight?: boolean;
+  detector?: 'auto' | 'paddle' | 'htr' | 'projection';
+  crop_pad?: number;
+  analyze_structure?: boolean;
+  detect_tables?: boolean;
+  max_workers?: number;
+  profile?: boolean;
 }
 
 export interface Word {
@@ -64,12 +72,67 @@ export type DiffOp =
   | { op: 'delete'; before: string }
   | { op: 'insert'; after: string };
 
+export interface CorrectionAuditEntry {
+  word_id: string; line_id: number; word_index: number;
+  original: string; alternatives: string[]; suggested: string; applied: string;
+  source: string; provider: string | null; model: string | null;
+  correction_conf: number | null; ocr_conf: number;
+  status: 'accepted' | 'rejected' | 'unchanged' | 'pending_review';
+  rejection_reason: string | null;
+}
+
 export interface Correction {
-  mode: 'constrained' | 'free'; preset: string; provider: string | null; model: string | null; vision: boolean;
+  mode: 'constrained' | 'free' | 'disabled'; preset: string; provider: string | null; model: string | null; vision: boolean;
+  strategy?: 'default' | 'votes_only';
   pages: Record<string, string[]>;           // page index -> corrected lines
   diffs: Record<string, DiffOp[]>;           // page index -> word diff vs consensus
   words?: Record<string, string[][]>;        // page index -> per line, the LLM's reading of each consensus word (008)
+  audit?: Record<string, CorrectionAuditEntry[]>;
+  rejected_reasons?: Record<string, number>;
   changed_words: number; flagged_words: number; reverted: number; notes: string[]; seconds: number; created_at: string;
+}
+
+export interface BatchItem {
+  item_id: string; filename: string; sha256: string; size_bytes: number;
+  state: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled';
+  run_id: string | null; error: string | null; skipped_reason: string | null; duplicate_of: string | null;
+  attempts: number; started_at: string | null; finished_at: string | null;
+}
+
+export interface BatchProgress {
+  total: number; completed: number; failed: number; skipped: number;
+  cancelled: number; pending: number; running: number; percent: number;
+}
+
+export interface BatchJob {
+  batch_id: string;
+  state: 'queued' | 'running' | 'completed' | 'partial_failure' | 'failed' | 'cancelled';
+  created_at: string; updated_at: string;
+  options: Record<string, unknown>;
+  items: BatchItem[];
+  progress: BatchProgress;
+}
+
+export interface VLMUsageSummary {
+  requests: number; succeeded: number; failed: number; crops_sent: number;
+  prompt_tokens: number; completion_tokens: number; estimated_cost_usd: number; total_ms: number;
+}
+
+export interface VLMRegionResult {
+  region_id: string; line_id: number; word_indices: number[]; box: Box;
+  original_text: string; alternatives: string[]; ocr_conf: number;
+  suggested_text: string | null; vlm_conf: number | null;
+  accepted: boolean; rejection_reason: string | null; final_tier: string;
+  reasoning: string | null; error: string | null;
+  provider: string | null; model: string | null;
+  latency_ms: number; prompt_tokens: number; completion_tokens: number;
+}
+
+export interface VLMFallbackResult {
+  provider: string | null; model: string | null;
+  local_only: boolean; cloud_consent: boolean;
+  regions: VLMRegionResult[]; usage: VLMUsageSummary;
+  skipped_regions: number; notes: string[];
 }
 
 export interface Score { cer: number; wer: number; cer_norm: number; wer_norm: number; ref_chars: number; ref_words: number }

@@ -5,7 +5,9 @@ run without repeating OCR. `run_page` reports progress through a callback; api.p
 """
 from __future__ import annotations
 
+import logging
 import time
+import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -23,7 +25,10 @@ from .layout import (
     segments_from_boxes,
     validate_lines,
 )
-from .model import ConsensusLine, Hypothesis, Line
+from .model import ConsensusLine, Hypothesis, Line, Token
+from .profiling import StageProfiler
+
+log = logging.getLogger("docdigitize.pipeline")
 
 Progress = Callable[[str, str, dict], None]   # (stage, status "start"|"done"|"skip", details)
 
@@ -39,6 +44,8 @@ class RunOptions:
     flag_below: float = rover.FLAG_BELOW
     analyze_structure: bool = True
     detect_tables: bool = False
+    max_workers: int | None = None
+    profile: bool = False
 
 
 @dataclass
@@ -56,6 +63,7 @@ class PageResult:
     applied_stages: list[str] = field(default_factory=list)
     structure: dict | None = None
     tables: list[dict] = field(default_factory=list)
+    profile: dict | None = None
 
     @property
     def text(self) -> str:
@@ -94,22 +102,38 @@ def detect_lines(prep: Prepared, *, detector: str = "auto") -> tuple[list[Line],
     raise InputError(f"Unknown detector: {detector!r}.")
 
 
+def _nfc_hypothesis(engine_name: str, hyp: Hypothesis) -> Hypothesis:
+    text = unicodedata.normalize("NFC", hyp.text) if hyp.text else ""
+    tokens = [
+        Token(text=unicodedata.normalize("NFC", tok.text), conf=tok.conf, box=tok.box)
+        if tok.text
+        else tok
+        for tok in hyp.tokens
+    ]
+    return Hypothesis(engine=engine_name, text=text, conf=hyp.conf, tokens=tokens, ms=hyp.ms)
+
+
 def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
              cancel_check: Callable[[], None] | None = None) -> PageResult:
     def _check() -> None:
         if cancel_check is not None:
             cancel_check()
 
+    profiler = StageProfiler(page_index=index) if opts.profile else None
     timings: dict[str, float] = {}
     _check()
     t = time.perf_counter()
+    c0 = time.process_time()
     progress("preprocess", "start", {"page": index})
     prep = preprocess(bgr, opts.preprocess)
     timings["preprocess"] = (time.perf_counter() - t) * 1000
+    if profiler is not None:
+        profiler.record("preprocess", timings["preprocess"], (time.process_time() - c0) * 1000)
     progress("preprocess", "done", {"page": index, "ms": round(timings["preprocess"]), "skew_deg": prep.skew_deg})
 
     _check()
     t = time.perf_counter()
+    c0 = time.process_time()
     progress("detect", "start", {"page": index})
     lines, detector = detect_lines(prep) if opts.detector == "auto" else detect_lines(prep, detector=opts.detector)
     h, w = prep.gray.shape[:2]
@@ -131,6 +155,8 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
             line.region_id = page_structure.line_regions.get(line.id)
             line.reading_order = ro_idx
     timings["detect"] = (time.perf_counter() - t) * 1000
+    if profiler is not None:
+        profiler.record("detect", timings["detect"], (time.process_time() - c0) * 1000)
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector})
 
     wanted = []
@@ -152,21 +178,44 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
             return name, None, 0.0
         _check()
         t0 = time.perf_counter()
-        out = eng.read(prep, lines) if lines else []
+        raw_out = eng.read(prep, lines) if lines else []
         ms = (time.perf_counter() - t0) * 1000
         _check()
+        # Pad missing hypothesis slots and NFC-normalize text/tokens to keep engines aligned and comparable.
+        normalized = [
+            _nfc_hypothesis(name, raw_out[i]) if i < len(raw_out) else Hypothesis(engine=name, text="", conf=None)
+            for i in range(len(lines))
+        ]
+        if len(raw_out) < len(lines):
+            log.warning("engine %s returned %d hypotheses for %d lines; padded missing slots", name, len(raw_out), len(lines))
         progress(f"read:{name}", "done", {"page": index, "ms": round(ms)})
-        return name, out, ms
+        return name, normalized, ms
 
-    with ThreadPoolExecutor(max_workers=max(1, len(wanted))) as pool:
-        for name, out, ms in pool.map(read, wanted):
+    configured_workers = opts.max_workers if opts.max_workers is not None else settings.max_ocr_workers
+    effective_workers = max(1, min(len(wanted), configured_workers)) if wanted else 1
+    if effective_workers <= 1:
+        for name in wanted:
+            _check()
+            name, out, ms = read(name)
             _check()
             if out is not None:
                 hyps[name] = out
                 timings[f"read:{name}"] = ms
+                if profiler is not None:
+                    profiler.record(f"read:{name}", ms)
+    else:
+        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+            for name, out, ms in pool.map(read, wanted):
+                _check()
+                if out is not None:
+                    hyps[name] = out
+                    timings[f"read:{name}"] = ms
+                    if profiler is not None:
+                        profiler.record(f"read:{name}", ms)
 
     _check()
     t = time.perf_counter()
+    c0 = time.process_time()
     progress("rover", "start", {"page": index})
     case_aware = {name: engines.get(name).case_aware for name in hyps}
     result_lines = []
@@ -180,11 +229,14 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
                                           words=words, text=" ".join(w.text for w in words), conf=round(conf, 3),
                                           region_id=line.region_id, reading_order=line.reading_order))
     timings["rover"] = (time.perf_counter() - t) * 1000
+    if profiler is not None:
+        profiler.record("rover", timings["rover"], (time.process_time() - c0) * 1000)
     progress("rover", "done", {"page": index, "ms": round(timings["rover"])})
     page_tables: list[dict] = []
     if opts.detect_tables:
         _check()
         t_tbl = time.perf_counter()
+        c0 = time.process_time()
         progress("tables", "start", {"page": index})
         detected = tables.detect_tables(prep.gray, lines=lines, page_w=w, page_h=h)
         _check()
@@ -192,10 +244,13 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
             associated = tables.associate_lines_to_tables(detected, result_lines)
             page_tables = [tables.table_to_dict(tbl) for tbl in associated]
         timings["tables"] = (time.perf_counter() - t_tbl) * 1000
+        if profiler is not None:
+            profiler.record("tables", timings["tables"], (time.process_time() - c0) * 1000)
         progress("tables", "done", {"page": index, "ms": round(timings["tables"]), "tables": len(page_tables)})
     return PageResult(index=index, width=w, height=h, skew_deg=prep.skew_deg, detector=detector,
                       lines=result_lines, timings_ms={k: round(v, 1) for k, v in timings.items()}, prepared=prep,
                       detection_report=detection_report, quality=prep.quality,
                       applied_stages=list(prep.applied_stages),
                       structure=structure.structure_to_dict(page_structure) if page_structure is not None else None,
-                      tables=page_tables)
+                      tables=page_tables,
+                      profile=profiler.to_dict() if profiler is not None else None)

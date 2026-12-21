@@ -76,6 +76,8 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
             page_dict["structure"] = p.structure
         if p.tables:
             page_dict["tables"] = p.tables
+        if p.profile is not None:
+            page_dict["profile"] = p.profile
         page_dicts.append(page_dict)
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
@@ -83,7 +85,9 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
     run = {"id": run_id, "version": __version__, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
            "source": {"name": name, "kind": kind, "sample_id": sample_id, "pages": len(pages)},
            "options": {"preprocess": asdict(opts.preprocess), "engines": opts.engines, "weights": opts.weights,
-                       "run_zero_weight": opts.run_zero_weight},
+                       "run_zero_weight": opts.run_zero_weight,
+                       "analyze_structure": opts.analyze_structure,
+                       "detect_tables": opts.detect_tables},
            "engines_used": used,
            "engines": [{k: s[k] for k in ("name", "label", "version", "model", "case_aware")}
                        for s in engine_statuses() if s["name"] in used],
@@ -168,6 +172,15 @@ def recent(limit: int = 30, q: str = "") -> list[dict]:
         if len(out) >= limit:
             break
     return out
+
+
+def cleanup_partial(run_id: str) -> None:
+    """Remove an incomplete run directory (e.g. after cancel/error post save_pages)."""
+    if not _ID.match(run_id):
+        return
+    d = settings.runs_dir / run_id
+    if d.exists() and not (d / "run.json").exists():
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def delete(run_id: str) -> None:

@@ -267,3 +267,199 @@ def test_retry_delay_guards_non_finite_and_read_timeout_does_not_retry(monkeypat
     with pytest.raises(InputError, match="timed out"):
         C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k"), None)
     assert len(calls) == 1
+
+
+def test_disabled_mode_skips_llm_and_returns_audit(monkeypatch):
+    def boom(*_a, **_k):
+        raise AssertionError("LLM must not be called in disabled mode")
+
+    monkeypatch.setattr(C, "_complete", boom)
+    res = C.correct(LINES, C.CorrectionRequest(mode="disabled"))
+    assert res["mode"] == "disabled"
+    assert res["provider"] is None and res["model"] is None
+    assert res["lines"] == ["te the nest", "dark; and"]
+    assert res["reverted"] == 0 and res["changed_words"] == 0
+    assert res["audit"] == [] and res["rejected_reasons"] == {}
+    assert res["strategy"] == "default"
+    assert res["note"] == "Correction disabled."
+
+
+def test_enforce_with_audit_schema_provenance_and_no_k_leak(monkeypatch):
+    fake(monkeypatch, {"lines": ["to the next", "Dark; and extra"]})
+    res = C.correct(LINES, C.CorrectionRequest(mode="constrained"))
+    assert res["lines"] == ["to the next", "dark; and"]
+    assert res["strategy"] == "default"
+    assert res["rejected_reasons"]["unflagged_word"] == 1
+    assert res["rejected_reasons"]["unauthorized_insertion"] == 1
+    assert len(res["audit"]) >= 4
+
+    expected_keys = {
+        "word_id",
+        "line_id",
+        "word_index",
+        "original",
+        "alternatives",
+        "suggested",
+        "applied",
+        "source",
+        "provider",
+        "model",
+        "correction_conf",
+        "ocr_conf",
+        "status",
+        "rejection_reason",
+    }
+    for entry in res["audit"]:
+        assert set(entry.keys()) == expected_keys
+        assert entry["source"] == "llm"
+        assert entry["provider"] == "gemini"
+        assert entry["model"] == "test-model"
+        assert entry["correction_conf"] is None
+        assert isinstance(entry["ocr_conf"], float)
+        assert entry["status"] in ("accepted", "rejected", "unchanged", "pending_review")
+
+    # Verify the default audit keys, statuses, reasons, and strategy contain no lowercase 'k'.
+    k_checked = {
+        "audit": res["audit"],
+        "rejected_reasons": res["rejected_reasons"],
+        "strategy": res["strategy"],
+        "mode": res["mode"],
+        "note": res["note"],
+    }
+    # Strip dynamic text payloads (original/alternatives/suggested/applied) which can hold document words like "dark;".
+    sanitized_audit = [
+        {k: v for k, v in e.items() if k not in ("original", "alternatives", "suggested", "applied")}
+        for e in k_checked["audit"]
+    ]
+    dumped = json.dumps({**k_checked, "audit": sanitized_audit}).replace('"k', "")
+    assert "k" not in dumped
+
+
+def test_locked_words_protected_in_constrained_and_free_modes(monkeypatch):
+    fake(monkeypatch, {"lines": ["to the next", "dark; and"]})
+    res_c = C.correct(LINES, C.CorrectionRequest(mode="constrained", locked_words={(0, 0)}))
+    assert res_c["lines"] == ["te the next", "dark; and"]
+    assert res_c["rejected_reasons"]["human_reviewed"] == 1
+    locked_entry = next(e for e in res_c["audit"] if e["line_id"] == 0 and e["word_index"] == 0)
+    assert locked_entry["status"] == "rejected"
+    assert locked_entry["rejection_reason"] == "human_reviewed"
+
+    # Free mode also protects locked words from replace and delete.
+    fake(monkeypatch, {"lines": ["to the", "Dark; and"]})
+    res_f = C.correct(LINES, C.CorrectionRequest(mode="free", locked_words={(0, 2), (1, 0)}))
+    assert res_f["lines"] == ["to the nest", "dark; and"]
+    assert res_f["rejected_reasons"]["human_reviewed"] == 2
+    assert res_f["reverted"] == 2
+
+
+def test_number_date_and_proper_noun_safeguards():
+    lines_num = [
+        line(0, [("2024-01-15", True, "2024-01-15"), ("total", False, "total"), ("10O", True, "10O")]),
+    ]
+    out, reverted, audit = C.enforce_with_audit(
+        lines_num,
+        ["2025-01-15 total 100"],
+        provider="gemini",
+        model="m",
+    )
+    # 2024->2025 is rejected; 10O->100 is an OCR O/0 confusion and is allowed.
+    assert out == ["2024-01-15 total 100"]
+    assert reverted == 1
+    date_entry = next(e for e in audit if e["word_index"] == 0)
+    amt_entry = next(e for e in audit if e["word_index"] == 2)
+    assert date_entry["rejection_reason"] == "number_or_date_protected"
+    assert amt_entry["status"] == "accepted"
+
+    lines_pn = [
+        line(0, [("Visit", False, "Visit"), ("London", True, "London"), ("soon", False, "soon")]),
+    ]
+    out_pn, rev_pn, audit_pn = C.enforce_with_audit(
+        lines_pn,
+        ["Visit Lisbon soon"],
+        provider="gemini",
+        model="m",
+    )
+    assert out_pn == ["Visit London soon"]
+    assert rev_pn == 1
+    pn_entry = next(e for e in audit_pn if e["word_index"] == 1)
+    assert pn_entry["rejection_reason"] == "proper_noun_protected"
+
+
+def test_votes_only_strategy_rejects_non_voted_changes(monkeypatch):
+    fake(monkeypatch, {"lines": ["ta the NEXT", "dark; and"]})
+    res = C.correct(LINES, C.CorrectionRequest(mode="constrained", strategy="votes_only"))
+    assert res["lines"] == ["te the NEXT", "dark; and"]
+    assert res["strategy"] == "votes_only"
+    assert res["rejected_reasons"]["not_in_ocr_votes"] == 1
+    assert any(
+        e["word_index"] == 0 and e["rejection_reason"] == "not_in_ocr_votes"
+        for e in res["audit"]
+    )
+
+
+def test_complete_privacy_retries_timeout_and_truncation(monkeypatch):
+    with pytest.raises(InputError, match="local-only"):
+        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="secret-1234", local_only=True), None)
+
+    with pytest.raises(InputError, match="consent"):
+        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="secret-1234", cloud_consent=False), None)
+
+    calls = []
+    seen_timeouts = []
+
+    class Resp:
+        def __init__(self, code, payload):
+            self.status_code = code
+            self._payload = payload
+            self.headers = {}
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    def retry_post(url, headers=None, json=None, timeout=None):
+        calls.append(url)
+        seen_timeouts.append(timeout)
+        return Resp(503, {"error": {"message": "key secret-1234 failed"}})
+
+    monkeypatch.setattr(C.httpx, "post", retry_post)
+    monkeypatch.setattr(C.time, "sleep", lambda _s: None)
+    with pytest.raises(InputError) as exc:
+        C._complete(
+            "p",
+            C.CorrectionRequest(provider="gemini", api_key="secret-1234", max_retries=1, timeout_s=7.5),
+            None,
+        )
+    assert len(calls) == 2
+    assert seen_timeouts == [7.5, 7.5]
+    assert "secret-1234" not in str(exc.value)
+    assert "[REDACTED]" in str(exc.value)
+
+    # Truncated Gemini finishReason
+    monkeypatch.setattr(
+        C.httpx,
+        "post",
+        lambda *a, **k: Resp(200, {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"lines": ["a'}]}}]}),
+    )
+    with pytest.raises(InputError, match="truncated"):
+        C._complete("p", C.CorrectionRequest(provider="gemini", api_key="secret-1234"), None)
+
+    # Truncated OpenAI finish_reason
+    monkeypatch.setattr(
+        C,
+        "settings",
+        dataclasses.replace(C.settings, openai_base_url="http://localhost:11434/v1", openai_model="llama3"),
+    )
+    monkeypatch.setattr(
+        C.httpx,
+        "post",
+        lambda *a, **k: Resp(200, {"choices": [{"finish_reason": "length", "message": {"content": '{"lines": ["a'}}]}),
+    )
+    with pytest.raises(InputError, match="truncated"):
+        C._complete("p", C.CorrectionRequest(provider="openai", local_only=True), None)
+
+    # Truncated raw JSON parser check
+    with pytest.raises(InputError, match="truncated"):
+        C._parse_lines('{"lines": ["hello world')
+    with pytest.raises(InputError, match="truncated"):
+        C._parse_lines('{"lines": ["hello"]')
