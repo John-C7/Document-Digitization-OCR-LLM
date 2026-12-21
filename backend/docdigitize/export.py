@@ -11,6 +11,7 @@ correction, then the consensus (`review.final_lines` / `review.final_words`).
 """
 from __future__ import annotations
 
+import csv
 import io
 import json
 import zipfile
@@ -52,7 +53,79 @@ def to_markdown(run: dict) -> str:
         if len(run["pages"]) > 1:
             body += ["", f"## Page {p['index'] + 1}"]
         body += ["", *[(x + "  ") for x in final_lines(run, p) if x]]  # two spaces = Markdown line break
+        for tbl in p.get("tables") or []:
+            md_tbl = _table_dict_to_markdown(tbl)
+            if md_tbl:
+                body += ["", md_tbl]
     return "\n".join(head + body) + "\n"
+
+
+def _table_dict_to_csv_rows(tbl: dict) -> list[list[str]]:
+    rows = int(tbl.get("rows") or 0)
+    cols = int(tbl.get("cols") or 0)
+    if rows <= 0 or cols <= 0:
+        return []
+    grid = [["" for _ in range(cols)] for _ in range(rows)]
+    for cell in tbl.get("cells") or []:
+        r = int(cell.get("row", 0))
+        c = int(cell.get("col", 0))
+        if 0 <= r < rows and 0 <= c < cols:
+            grid[r][c] = str(cell.get("text", ""))
+    return grid
+
+
+def _table_dict_to_markdown(tbl: dict) -> str:
+    grid = _table_dict_to_csv_rows(tbl)
+    if not grid:
+        return ""
+    lines: list[str] = []
+    if not tbl.get("supported", True):
+        warnings = "; ".join(str(w).replace("-->", "-- >") for w in (tbl.get("warnings") or ["irregular structure"]))
+        lines.append(f"<!-- unsupported table structure: {warnings} -->")
+
+    def _fmt(row: list[str]) -> str:
+        return "| " + " | ".join(cell.replace("\r\n", " ").replace("\n", " ").replace("|", r"\|") for cell in row) + " |"
+
+    lines.append(_fmt(grid[0]))
+    lines.append("| " + " | ".join("---" for _ in grid[0]) + " |")
+    for row in grid[1:]:
+        lines.append(_fmt(row))
+    return "\n".join(lines)
+
+
+def to_tables_csv(run: dict) -> str:
+    """Export all detected tables across pages as CSV text (blank line separating tables)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    first = True
+    for p in run.get("pages") or []:
+        for tbl in p.get("tables") or []:
+            grid = _table_dict_to_csv_rows(tbl)
+            if not grid:
+                continue
+            if not first:
+                buf.write("\n")
+            first = False
+            for row in grid:
+                writer.writerow(row)
+    return buf.getvalue()
+
+
+def _ordered_regions(page: dict) -> list[dict]:
+    struct = page.get("structure")
+    if not struct:
+        return []
+    regions = struct.get("regions") or []
+    if len(regions) <= 1:
+        return []
+    by_id = {r["id"]: r for r in regions if "id" in r}
+    ro = struct.get("reading_order") or []
+    if ro:
+        ordered = [by_id[e["region_id"]] for e in sorted(ro, key=lambda x: x.get("index", 0)) if e.get("region_id") in by_id]
+        seen = {r["id"] for r in ordered}
+        ordered.extend(r for r in regions if r.get("id") not in seen)
+        return ordered
+    return sorted(regions, key=lambda r: r.get("reading_order", 0))
 
 
 def to_json(run: dict) -> str:
@@ -73,18 +146,58 @@ def to_alto(run: dict) -> str:
     for p in run["pages"]:
         out.append(f'    <Page ID="p{p["index"]}" PHYSICAL_IMG_NR="{p["index"] + 1}" WIDTH="{p["width"]}" HEIGHT="{p["height"]}">')
         out.append(f'      <PrintSpace HPOS="0" VPOS="0" WIDTH="{p["width"]}" HEIGHT="{p["height"]}">')
-        out.append(f'        <TextBlock ID="p{p["index"]}_b0">')
-        for line, words in _final_word_rows(run, p):
-            x0, y0, x1, y1 = line["box"]
-            out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
-            for n, (wi, w, text) in enumerate(words):
-                bx = w.get("box") or line["box"]
-                out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
-                           f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
-                if n < len(words) - 1:
-                    out.append("            <SP/>")
-            out.append("          </TextLine>")
-        out += ["        </TextBlock>", "      </PrintSpace>", "    </Page>"]
+        rows = list(_final_word_rows(run, p))
+        regions = _ordered_regions(p)
+        if regions:
+            by_lid = {line["id"]: (line, words) for line, words in rows}
+            used_lids: set[int] = set()
+            for r in regions:
+                r_rows = [by_lid[lid] for lid in (r.get("line_ids") or []) if lid in by_lid and lid not in used_lids]
+                if not r_rows:
+                    continue
+                for line, _ in r_rows:
+                    used_lids.add(line["id"])
+                rx0, ry0, rx1, ry1 = r.get("box") or (0, 0, p["width"], p["height"])
+                out.append(f'        <TextBlock ID={quoteattr(r["id"])} HPOS="{rx0}" VPOS="{ry0}" WIDTH="{rx1 - rx0}" HEIGHT="{ry1 - ry0}">')
+                for line, words in r_rows:
+                    x0, y0, x1, y1 = line["box"]
+                    out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
+                    for n, (wi, w, text) in enumerate(words):
+                        bx = w.get("box") or line["box"]
+                        out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
+                                   f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
+                        if n < len(words) - 1:
+                            out.append("            <SP/>")
+                    out.append("          </TextLine>")
+                out.append("        </TextBlock>")
+            leftover = [(line, words) for line, words in rows if line["id"] not in used_lids]
+            if leftover:
+                out.append(f'        <TextBlock ID="p{p["index"]}_b0">')
+                for line, words in leftover:
+                    x0, y0, x1, y1 = line["box"]
+                    out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
+                    for n, (wi, w, text) in enumerate(words):
+                        bx = w.get("box") or line["box"]
+                        out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
+                                   f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
+                        if n < len(words) - 1:
+                            out.append("            <SP/>")
+                    out.append("          </TextLine>")
+                out.append("        </TextBlock>")
+        else:
+            out.append(f'        <TextBlock ID="p{p["index"]}_b0">')
+            for line, words in rows:
+                x0, y0, x1, y1 = line["box"]
+                out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
+                for n, (wi, w, text) in enumerate(words):
+                    bx = w.get("box") or line["box"]
+                    out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
+                               f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
+                    if n < len(words) - 1:
+                        out.append("            <SP/>")
+                out.append("          </TextLine>")
+            out.append("        </TextBlock>")
+        out += ["      </PrintSpace>", "    </Page>"]
     out += ["  </Layout>", "</alto>"]
     return "\n".join(out) + "\n"
 
@@ -114,9 +227,52 @@ def to_page_xml(run: dict, page: dict, image_name: str) -> str:
            f"    <Created>{escape(run['created_at'])}</Created>",
            f"    <LastChange>{escape((run.get('review') or {}).get('updated_at') or run['created_at'])}</LastChange>",
            "  </Metadata>",
-           f'  <Page imageFilename={quoteattr(image_name)} imageWidth="{w}" imageHeight="{h}">',
-           f'    <TextRegion id="{pid}_r0" type="paragraph">',
-           f'      <Coords points="0,0 {w},0 {w},{h} 0,{h}"/>']
+           f'  <Page imageFilename={quoteattr(image_name)} imageWidth="{w}" imageHeight="{h}">']
+    regions = _ordered_regions(page)
+    if regions:
+        by_lid = {line["id"]: ((line, words), text) for (line, words), text in zip(lines, texts)}
+        emitted_regions: list[tuple[dict, list[tuple[tuple[dict, list], str]]]] = []
+        used_lids: set[int] = set()
+        for r in regions:
+            r_items = [by_lid[lid] for lid in (r.get("line_ids") or []) if lid in by_lid and lid not in used_lids]
+            if not r_items:
+                continue
+            for (line, _), _ in r_items:
+                used_lids.add(line["id"])
+            emitted_regions.append((r, r_items))
+        leftover = [item for item in zip(lines, texts) if item[0][0]["id"] not in used_lids]
+        if leftover:
+            emitted_regions.append(({"id": f"{pid}_r_other", "region_type": "paragraph", "box": [0, 0, w, h]}, leftover))
+        out.append("    <ReadingOrder>")
+        out.append(f'      <OrderedGroup id="{pid}_ro">')
+        for idx, (r, _) in enumerate(emitted_regions):
+            out.append(f'        <RegionRefIndexed index="{idx}" regionRef={quoteattr(r["id"])}/>')
+        out.append("      </OrderedGroup>")
+        out.append("    </ReadingOrder>")
+        for r, r_items in emitted_regions:
+            rtype = r.get("region_type") or "paragraph"
+            page_type = rtype if rtype in ("heading", "paragraph", "footnote") else ("marginalia" if rtype == "marginal" else "paragraph")
+            rbox = r.get("box") or [0, 0, w, h]
+            out.append(f'    <TextRegion id={quoteattr(r["id"])} type="{page_type}">')
+            out.append(f'      <Coords points="{_box_points(rbox, w, h)}"/>')
+            for (line, words), text in r_items:
+                lid = f"{pid}_l{line['id']}"
+                quad = line.get("quad") or []
+                out.append(f'      <TextLine id="{lid}">')
+                out.append(f'        <Coords points="{_points(quad, w, h) if len(quad) >= 3 else _box_points(line["box"], w, h)}"/>')
+                for wi, word, wtext in words:
+                    out.append(f'        <Word id="{lid}_w{wi}">')
+                    out.append(f'          <Coords points="{_box_points(word.get("box") or line["box"], w, h)}"/>')
+                    out.append(f'          <TextEquiv conf="{word["conf"]:.3f}"><Unicode>{escape(wtext)}</Unicode></TextEquiv>')
+                    out.append("        </Word>")
+                out.append(f'        <TextEquiv conf="{line["conf"]:.3f}"><Unicode>{escape(text)}</Unicode></TextEquiv>')
+                out.append("      </TextLine>")
+            out.append(f"      <TextEquiv><Unicode>{escape(chr(10).join(t for _, t in r_items if t))}</Unicode></TextEquiv>")
+            out.append("    </TextRegion>")
+        out += ["  </Page>", "</PcGts>"]
+        return "\n".join(out) + "\n"
+    out += [f'    <TextRegion id="{pid}_r0" type="paragraph">',
+            f'      <Coords points="0,0 {w},0 {w},{h} 0,{h}"/>']
     for (line, words), text in zip(lines, texts):
         lid = f"{pid}_l{line['id']}"
         quad = line.get("quad") or []

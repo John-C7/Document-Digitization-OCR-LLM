@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 2 (Structure, Tables & Evaluation Rigor) - 2026-12-22
+
+### Added
+- **Multi-column reading order & document hierarchy (`structure.py`, `model.py`, `pipeline.py`, `runs.py`, `export.py`):** `Paragraph`, `Region`, `ReadingOrderEntry`, `PageStructure`, gutter-based `detect_columns()`, `analyze_page_structure()`, `order_lines()`, non-mutating `apply_reading_order_override()`, JSON round-trip helpers, and multi-region PAGE XML `<ReadingOrder>` / ALTO XML `<TextBlock>` export (with full single-region backwards compatibility).
+- **Table recognition (`tables.py`, `pipeline.py`, `runs.py`, `export.py`):** `TableCell`, `Table`, `detect_bordered_tables()` (with merged-cell detection and `supported=False` flagging for irregular merges), `detect_borderless_tables()`, `detect_tables()`, non-mutating `associate_lines_to_tables()` and `apply_cell_override()`, CSV/Markdown/JSON exporters, opt-in `RunOptions.detect_tables`, Markdown table appending, and `export.to_tables_csv()`.
+- **Trustworthy evaluation (`evaluation.py`):** `DatasetSample`, `DatasetManifest`, `sha256_file()`, `validate_dataset_splits()`, `box_iou()`, `detection_metrics()`, `reading_order_accuracy()`, `bootstrap_ci()`, `config_hash()`, `hardware_snapshot()`, and `run_controlled_ablation()`.
+- **TypeScript contract (`client/src/api/types.ts`):** Added optional `region_id`/`reading_order` on `Line` and `structure`/`tables` on `Page`.
+
 ## [Unreleased] - Phase 1 (Core OCR) - 2026-12-21
 
 ### Fixed

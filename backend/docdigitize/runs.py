@@ -58,15 +58,25 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
     for p in pages:
         lines = []
         for line in p.lines:
-            lines.append({"id": line.id, "box": list(line.box), "quad": line.quad, "text": line.text,
-                          "conf": line.conf,
-                          "hypotheses": {e: {"text": h.text, "conf": None if h.conf is None else round(h.conf, 3)}
-                                         for e, h in line.hypotheses.items()},
-                          "words": [asdict(w) | {"box": list(w.box) if w.box else None} for w in line.words]})
-        page_dicts.append({"index": p.index, "width": p.width, "height": p.height, "skew_deg": p.skew_deg,
-                           "detector": p.detector, "timings_ms": p.timings_ms,
-                           "images": {s: f"/api/runs/{run_id}/pages/{p.index}/{s}.jpg" for s in STAGES},
-                           "lines": lines})
+            line_dict = {"id": line.id, "box": list(line.box), "quad": line.quad, "text": line.text,
+                         "conf": line.conf,
+                         "hypotheses": {e: {"text": h.text, "conf": None if h.conf is None else round(h.conf, 3)}
+                                        for e, h in line.hypotheses.items()},
+                         "words": [asdict(w) | {"box": list(w.box) if w.box else None} for w in line.words]}
+            if line.region_id is not None:
+                line_dict["region_id"] = line.region_id
+            if line.reading_order is not None:
+                line_dict["reading_order"] = line.reading_order
+            lines.append(line_dict)
+        page_dict = {"index": p.index, "width": p.width, "height": p.height, "skew_deg": p.skew_deg,
+                     "detector": p.detector, "timings_ms": p.timings_ms,
+                     "images": {s: f"/api/runs/{run_id}/pages/{p.index}/{s}.jpg" for s in STAGES},
+                     "lines": lines}
+        if p.structure is not None:
+            page_dict["structure"] = p.structure
+        if p.tables:
+            page_dict["tables"] = p.tables
+        page_dicts.append(page_dict)
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
                   key=lambda e: -opts.weights.get(e, 1.0))

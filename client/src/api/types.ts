@@ -45,6 +45,8 @@ export interface Line {
   id: number; box: Box; quad: number[][]; text: string; conf: number;
   hypotheses: Record<string, { text: string; conf: number | null }>;
   words: Word[];
+  region_id?: string | null;
+  reading_order?: number | null;
 }
 
 export interface Page {
@@ -52,6 +54,8 @@ export interface Page {
   timings_ms: Record<string, number>;        // preprocess, detect, read:<engine>, rover
   images: Record<Stage, string>;             // URLs (JPEG)
   lines: Line[];
+  structure?: Record<string, unknown> | null;
+  tables?: Record<string, unknown>[];
 }
 
 export type DiffOp =
