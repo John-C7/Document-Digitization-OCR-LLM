@@ -73,14 +73,46 @@ def _limit(img: np.ndarray, max_side: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------
-# Preprocessing
+# Preprocessing & Quality Analysis
 # ---------------------------------------------------------------------------------------------
+
+_IMMERKAER_KERNEL = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], dtype=np.float64)
+
+
+@dataclass
+class ImageQualityReport:
+    width: int
+    height: int
+    low_resolution: bool
+    laplacian_var: float
+    is_blurry: bool
+    contrast_score: float
+    low_contrast: bool
+    noise_sigma: float
+    is_noisy: bool
+    bg_std: float
+    bg_range: float
+    bg_median: float
+    uneven_illumination: bool
+    skew_deg: float
+    is_skewed: bool
+    overexposed_pct: float
+    underexposed_pct: float
+    exposure_issue: str  # none | overexposed | underexposed | both
+    perspective_score: float
+    has_perspective_distortion: bool
+
 
 @dataclass
 class PreprocessOptions:
     deskew: bool = True
     normalize_illumination: bool = True
     binarization: str = "sauvola"  # sauvola | otsu
+    adaptive: bool = True
+    clahe: bool = True
+    denoise: bool = False
+    perspective_correct: bool = False
+    multi_view: bool = False
 
 
 @dataclass
@@ -94,6 +126,199 @@ class Prepared:
     binary: np.ndarray
     skew_deg: float = 0.0
     stages: dict[str, np.ndarray] = field(default_factory=dict)
+    applied_stages: list[str] = field(default_factory=list)
+    quality: ImageQualityReport | None = None
+    views: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+def _to_gray(img: np.ndarray) -> np.ndarray:
+    return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
+def _estimate_noise_sigma(gray: np.ndarray) -> float:
+    """Fast noise sigma estimator using Immerkaer's kernel and MAD (robust to sharp text edges)."""
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    resp = cv2.filter2D(gray.astype(np.float64), cv2.CV_64F, _IMMERKAER_KERNEL)
+    inner = resp[1:-1, 1:-1]
+    if inner.size == 0:
+        return 0.0
+    # For N(0, sigma^2), kernel response has std = 6 * sigma; MAD / 0.67449 estimates std robustly.
+    mad = float(np.median(np.abs(inner)))
+    return mad / (6.0 * 0.67448975)
+
+
+def _order_quad_corners(pts: np.ndarray) -> np.ndarray:
+    """Order 4 points as [tl, tr, br, bl] float32."""
+    p = pts.reshape(4, 2).astype(np.float32)
+    s = p.sum(axis=1)
+    d = np.diff(p, axis=1).reshape(-1)
+    return np.array([p[int(np.argmin(s))], p[int(np.argmin(d))],
+                     p[int(np.argmax(s))], p[int(np.argmax(d))]], dtype=np.float32)
+
+
+def detect_page_quad(bgr: np.ndarray) -> np.ndarray | None:
+    """Conservative page-boundary detector returning [tl, tr, br, bl] in original coords, or None."""
+    if bgr.size == 0:
+        return None
+    h, w = bgr.shape[:2]
+    if min(h, w) < 64:
+        return None
+    small = _limit(bgr, 1000)
+    sh, sw = small.shape[:2]
+    gray = _to_gray(small)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    img_area = float(sw * sh)
+    sx, sy = w / sw, h / sh
+    for c in sorted(contours, key=cv2.contourArea, reverse=True)[:10]:
+        area = cv2.contourArea(c)
+        ratio = area / img_area
+        if ratio < 0.25 or ratio > 0.96:
+            continue
+        peri = cv2.arcLength(c, True)
+        approx = cv2.approxPolyDP(c, 0.02 * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            pts = approx.reshape(4, 2).astype(np.float32)
+            pts[:, 0] *= sx
+            pts[:, 1] *= sy
+            return _order_quad_corners(pts)
+    return None
+
+
+def _quad_perspective_score(quad: np.ndarray, w: int, h: int) -> float:
+    """Measure deviation of a quad from an axis-aligned rectangle (0 = rectangular, 1 = severe)."""
+    if w <= 0 or h <= 0:
+        return 0.0
+    tl, tr, br, bl = _order_quad_corners(quad)
+    top = float(np.linalg.norm(tr - tl))
+    bottom = float(np.linalg.norm(br - bl))
+    left = float(np.linalg.norm(bl - tl))
+    right = float(np.linalg.norm(br - tr))
+    h_ratio = abs(top - bottom) / max(top, bottom, 1.0)
+    v_ratio = abs(left - right) / max(left, right, 1.0)
+    pts = [tl, tr, br, bl]
+    max_angle_dev = 0.0
+    for i in range(4):
+        v1 = pts[(i - 1) % 4] - pts[i]
+        v2 = pts[(i + 1) % 4] - pts[i]
+        denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+        if denom > 1e-6:
+            cos_theta = float(np.clip(np.dot(v1, v2) / denom, -1.0, 1.0))
+            max_angle_dev = max(max_angle_dev, abs(cos_theta))
+    return float(np.clip(max(h_ratio, v_ratio, max_angle_dev), 0.0, 1.0))
+
+
+def correct_perspective(bgr: np.ndarray, quad: np.ndarray) -> np.ndarray:
+    """Four-point perspective warp to an upright rectangle."""
+    ordered = _order_quad_corners(quad)
+    tl, tr, br, bl = ordered
+    out_w = max(1, int(round(max(float(np.linalg.norm(tr - tl)), float(np.linalg.norm(br - bl))))))
+    out_h = max(1, int(round(max(float(np.linalg.norm(bl - tl)), float(np.linalg.norm(br - tr))))))
+    dst = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], dtype=np.float32)
+    m = cv2.getPerspectiveTransform(ordered, dst)
+    return cv2.warpPerspective(bgr, m, (out_w, out_h), flags=cv2.INTER_CUBIC,
+                               borderMode=cv2.BORDER_REPLICATE)
+
+
+def denoise_conservative(gray: np.ndarray) -> np.ndarray:
+    """Light bilateral filter that suppresses sensor noise while preserving edges and thin strokes."""
+    if gray.size == 0:
+        return gray.copy()
+    return cv2.bilateralFilter(gray, d=5, sigmaColor=25, sigmaSpace=25)
+
+
+def generate_views(prep: Prepared) -> dict[str, np.ndarray]:
+    """Return the four canonical preprocessing views for multi-view inspection or OCR fallback."""
+    return {
+        "original": prep.original,
+        "normalized": prep.normalized,
+        "enhanced": prep.enhanced,
+        "binary": prep.binary,
+    }
+
+
+def _analyze_image_quality(
+    bgr: np.ndarray,
+    *,
+    gray: np.ndarray | None = None,
+    quad: np.ndarray | None = None,
+    detect_quad: bool = True,
+    skew_deg: float | None = None,
+) -> ImageQualityReport:
+    if bgr.size == 0:
+        return ImageQualityReport(
+            width=0, height=0, low_resolution=True,
+            laplacian_var=0.0, is_blurry=True,
+            contrast_score=0.0, low_contrast=True,
+            noise_sigma=0.0, is_noisy=False,
+            bg_std=0.0, bg_range=0.0, bg_median=0.0, uneven_illumination=False,
+            skew_deg=0.0, is_skewed=False,
+            overexposed_pct=0.0, underexposed_pct=0.0, exposure_issue="underexposed",
+            perspective_score=0.0, has_perspective_distortion=False,
+        )
+    h, w = bgr.shape[:2]
+    gray_full = gray if gray is not None else _to_gray(bgr)
+    small = _limit(gray_full, 1000)
+
+    low_res = min(w, h) < 400 or max(w, h) < 600
+    lap_var = float(cv2.Laplacian(small, cv2.CV_64F).var()) if small.size else 0.0
+    p5, p95 = (float(v) for v in np.percentile(small, [5, 95])) if small.size else (0.0, 0.0)
+    contrast_score = max(0.0, p95 - p5)
+    noise_sigma = _estimate_noise_sigma(small)
+    bg_std, bg_range, bg_median = _background_stats(small)
+    uneven_illum = bg_std >= 8.0 or bg_range >= 25.0
+
+    skew = estimate_skew(small) if skew_deg is None else float(skew_deg)
+
+    over_pct = float(np.mean(small >= 250) * 100.0) if small.size else 0.0
+    under_pct = float(np.mean(small <= 10) * 100.0) if small.size else 0.0
+    is_over = bg_median >= 250.0 and contrast_score < 80.0
+    is_under = bg_median < 120.0 or under_pct > 25.0
+    if is_over and is_under:
+        exposure_issue = "both"
+    elif is_over:
+        exposure_issue = "overexposed"
+    elif is_under:
+        exposure_issue = "underexposed"
+    else:
+        exposure_issue = "none"
+
+    found_quad = detect_page_quad(bgr) if (quad is None and detect_quad) else quad
+    persp_score = _quad_perspective_score(found_quad, w, h) if found_quad is not None else 0.0
+
+    return ImageQualityReport(
+        width=w,
+        height=h,
+        low_resolution=low_res,
+        laplacian_var=round(lap_var, 2),
+        is_blurry=lap_var < 100.0,
+        contrast_score=round(contrast_score, 2),
+        low_contrast=contrast_score < 120.0,
+        noise_sigma=round(noise_sigma, 2),
+        is_noisy=noise_sigma > 8.0,
+        bg_std=round(bg_std, 2),
+        bg_range=round(bg_range, 2),
+        bg_median=round(bg_median, 2),
+        uneven_illumination=uneven_illum,
+        skew_deg=skew,
+        is_skewed=abs(skew) >= 1.0,
+        overexposed_pct=round(over_pct, 2),
+        underexposed_pct=round(under_pct, 2),
+        exposure_issue=exposure_issue,
+        perspective_score=round(persp_score, 3),
+        has_perspective_distortion=persp_score >= 0.08,
+    )
+
+
+def analyze_image_quality(bgr: np.ndarray) -> ImageQualityReport:
+    """Analyze resolution, blur, contrast, noise, illumination, skew, exposure, and perspective."""
+    return _analyze_image_quality(bgr)
 
 
 def estimate_skew(gray: np.ndarray, max_deg: float = 10.0) -> float:
@@ -218,26 +443,74 @@ def sauvola(gray: np.ndarray, window: int = 31, k: float = 0.2) -> np.ndarray:
 
 
 def preprocess(bgr: np.ndarray, opts: PreprocessOptions) -> Prepared:
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    skew = estimate_skew(gray) if opts.deskew else 0.0
+    gray0 = _to_gray(bgr)
+    quad = detect_page_quad(bgr)
+    skew_est = estimate_skew(gray0) if opts.deskew else 0.0
+    quality = _analyze_image_quality(bgr, gray=gray0, quad=quad, detect_quad=False, skew_deg=skew_est)
+    applied_stages: list[str] = []
+
+    working = bgr
+    if opts.perspective_correct and quad is not None and quality.perspective_score >= 0.08:
+        working = correct_perspective(working, quad)
+        applied_stages.append("perspective_correct")
+        if opts.deskew:
+            skew_est = estimate_skew(_to_gray(working))
+
+    skew = skew_est if opts.deskew else 0.0
     # Under 1° the recognisers don't care, and resampling would only soften the strokes.
-    color = rotate(bgr, skew) if abs(skew) >= 1.0 else bgr
-    gray_d = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
-    normalized = normalize_illumination(gray_d) if opts.normalize_illumination else gray_d
-    if _needs_clahe(normalized):
+    if abs(skew) >= 1.0:
+        color = rotate(working, skew)
+        applied_stages.append("deskew")
+    else:
+        color = working
+
+    gray_d = _to_gray(color)
+    if opts.denoise or (opts.adaptive and quality.noise_sigma > 15.0):
+        denoised = denoise_conservative(gray_d)
+        applied_stages.append("denoise")
+    else:
+        denoised = gray_d
+
+    if opts.normalize_illumination:
+        normalized = normalize_illumination(denoised)
+        if not np.array_equal(normalized, denoised):
+            applied_stages.append("normalize_illumination")
+    else:
+        normalized = denoised
+
+    if opts.clahe and (not opts.adaptive or _needs_clahe(normalized)):
         enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(normalized)
+        applied_stages.append("clahe")
     else:
         enhanced = normalized
+
     if opts.binarization == "otsu":
         binary = cv2.threshold(cv2.GaussianBlur(enhanced, (3, 3), 0), 0, 255,
                                cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+        applied_stages.append("binarize:otsu")
     else:
         # Skip medianBlur(3) so 1px punctuation and thin strokes aren't eroded.
         binary = sauvola(enhanced)
+        applied_stages.append("binarize:sauvola")
+
     stages = {"original": bgr, "deskewed": color, "normalized": normalized, "enhanced": enhanced,
               "binary": binary}
-    return Prepared(original=bgr, color=color, gray=gray_d, normalized=normalized, enhanced=enhanced,
-                    binary=binary, skew_deg=skew, stages=stages)
+    prepared = Prepared(
+        original=bgr,
+        color=color,
+        gray=gray_d,
+        normalized=normalized,
+        enhanced=enhanced,
+        binary=binary,
+        skew_deg=skew,
+        stages=stages,
+        applied_stages=applied_stages,
+        quality=quality,
+    )
+    if opts.multi_view:
+        prepared.views = generate_views(prepared)
+        prepared.applied_stages.append("multi_view")
+    return prepared
 
 
 def _paper_median(img: np.ndarray, roi: np.ndarray | None = None) -> float | tuple[float, ...]:

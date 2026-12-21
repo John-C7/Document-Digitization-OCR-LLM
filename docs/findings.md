@@ -88,3 +88,19 @@ for the setup in the papers, but the v2 code with today's dependencies does not 
 - **LLM correction measured on the eval sets** (`run_eval.py --llm`); this needs a key.
 - **Character-level ROVER** inside disagreeing word slots, and a bootstrap confidence interval
   for small differences.
+
+## Phase 1 audit & ablations (2026-12-21)
+
+- **CI fix:** Fixed `ruff` I001 import sorting error in `backend/tests/test_imaging.py`.
+- **Detection & segmentation (`layout.py`):** Hardened `group_lines()` with baseline-center, height-ratio, and inner-50% core-overlap guards; fixed float truncation in `quad_box()`; added `LineDetector` Protocol, `ProjectionFallbackDetector`, `validate_lines()` / `DetectionReport` (merged, missing, boundary-touch, rotated, extreme-height flags), `safe_crop_box()`, and `apply_manual_line_overrides()`. Wired into `pipeline.py` (`detector`, `crop_pad`, `Line.crop_box`, `Line.flags`, `PageResult.detection_report`).
+- **Adaptive preprocessing (`imaging.py`):** Added `ImageQualityReport` / `analyze_image_quality()` (Immerkaer+MAD noise, Laplacian blur, exposure, illumination, skew, perspective heuristic), `denoise_conservative()`, `detect_page_quad()` / `correct_perspective()`, `generate_views()`, and `Prepared.applied_stages` / `quality` / `views`. Preserved clean-scan fast paths.
+- **ROVER & calibration (`rover.py`, `metrics.py`):** Stripped dirty token leading/trailing whitespace in `build_network()`. Added `word_agreement()`, `flag_word_reasons()` (6 reason codes), `word_risk_score()`, `calibrate_confidence()`, `fit_temperature()`, `annotate_word()`, `reliability_diagram()`, `expected_calibration_error()`, `brier_score()`, and `review_metrics()`. Populated new optional fields on `Word`.
+- **Cached ROVER ablation (read-only on `eval/cache/`):**
+  - Baseline `rover.vote()` (`DEFAULT_WEIGHTS`): `samples` (n=3) **3.22% CER / 19.23% WER** (ECE 0.119, Brier 0.1217); `iam` (n=100) **8.19% CER / 30.78% WER** (ECE 0.083, Brier 0.1472).
+  - `correlate_discount()`: neutral on the current 2-engine Paddle+CRNN cache (3.22% / 8.19% CER).
+  - **Negative result — `vote_char_consensus()`:** Worse than word-level ROVER (`samples` **4.58% CER / 24.04% WER**; `iam` **9.00% CER / 34.17% WER**). Kept opt-in for experiments only; default stays word-level ROVER.
+- **CRNN vocabulary audit (`models/reader.json`, SHA-256 of `reader.onnx`: `01ba81a5...`):**
+  - Exact size: **42 symbols** (`0`–`9`: 10, ASCII `A`–`Z`: 26, `ÄÖÜ`: 3, punctuation `'`, `-`, `’`: 3; **0 lowercase**, **0 whitespace**). Training metadata: `cer = 0.0422`, `fake_rnn = false`.
+  - Both `models/reader.json` and `HTRPipeline/htr_pipeline/models/reader.json` are byte-for-byte identical.
+  - Added Unicode NFC normalization, extreme/1px crop guards (`_MAX_TRANSFORM_WIDTH = 2048`), UTF-8 safe `reader.json` loading, optional GPU ONNX Runtime provider selection (`DOCDIGITIZE_USE_GPU` with CPU fallback), `model_sha256` provenance, `vocab_summary()`, and `compare_decoders()`.
+  - Research note: keep CRNN-CTC as the fast offline CPU second-opinion engine; TrOCR / Transformer-CTC are deferred as optional GPU-only experiments due to size/CPU latency.

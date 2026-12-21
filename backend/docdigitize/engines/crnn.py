@@ -9,6 +9,10 @@ Word boxes come from PP-OCRv6's word regions. When Paddle is off, the HTR word d
 """
 from __future__ import annotations
 
+import logging
+import unicodedata
+from pathlib import Path
+
 import numpy as np
 
 from ..config import settings
@@ -16,11 +20,16 @@ from ..imaging import Prepared, crop_quad
 from ..model import Hypothesis, Line, Token
 from .base import Engine
 
+log = logging.getLogger("docdigitize.engines.crnn")
+
+_MAX_ASPECT_RATIO = 20.0
+_MIN_WORD_DIM = 4
+
 
 def _is_punct_only_box(text: str, box: tuple[int, int, int, int]) -> bool:
     """True for detector boxes that are trivially tiny or contain only punctuation."""
     x0, y0, x1, y1 = box
-    if (x1 - x0) <= 4 or (y1 - y0) <= 4:
+    if (x1 - x0) <= _MIN_WORD_DIM or (y1 - y0) <= _MIN_WORD_DIM:
         return True
     stripped = text.strip()
     if stripped and not any(c.isalnum() for c in stripped):
@@ -34,9 +43,19 @@ class CRNNEngine(Engine):
     case_aware = False
     description = "Project CRNN-CTC word reader trained on IAM (best-path decoding)"
 
-    def __init__(self, decoder: str = "best_path") -> None:
+    def __init__(
+        self,
+        decoder: str = "best_path",
+        *,
+        lexicon_path: Path | None = None,
+        use_gpu: bool | None = None,
+    ) -> None:
         super().__init__()
         self.decoder = decoder
+        self.lexicon_path = Path(lexicon_path) if lexicon_path is not None else None
+        self.use_gpu = use_gpu
+        self.model_hash: str | None = None
+        self.providers: list[str] = []
         self._tree = None
         self._read_word = None
         self._default_read = None
@@ -45,22 +64,72 @@ class CRNNEngine(Engine):
         self._transform = None
 
     def _load(self) -> None:
-        from htr_pipeline.reader import _load_model, read, transform
+        import importlib
 
-        self._session, self._chars = _load_model()  # load reader.onnx now, so missing weights switch this engine off here, not mid-run
-        self._transform = transform
-        self._read_word = read
-        self._default_read = read
+        reader_mod = importlib.import_module("htr_pipeline.reader")
+
+        _load_model = reader_mod._load_model
+        try:
+            self._session, self._chars = _load_model(use_gpu=self.use_gpu)
+        except TypeError:
+            self._session, self._chars = _load_model()
+        self._transform = reader_mod.transform
+        self._read_word = reader_mod.read
+        self._default_read = reader_mod.read
+
+        sha_fn = getattr(reader_mod, "model_sha256", None)
+        self.model_hash = sha_fn() if callable(sha_fn) else None
+
+        get_providers = getattr(self._session, "get_providers", None)
+        if callable(get_providers):
+            self.providers = list(get_providers())
+        else:
+            select_fn = getattr(reader_mod, "_select_providers", None)
+            self.providers = list(select_fn(self.use_gpu)) if callable(select_fn) else []
+
         self._tree = None
-        if self.decoder == "word_beam_search" and settings.lexicon_path.exists():
+        lex_path = self.lexicon_path if self.lexicon_path is not None else settings.lexicon_path
+        if self.decoder == "word_beam_search" and lex_path.exists():
             from htr_pipeline.reader.ctc import PrefixTree
 
-            words = settings.lexicon_path.read_text(encoding="utf-8", errors="ignore").split()
+            words = lex_path.read_text(encoding="utf-8", errors="ignore").split()
             self._tree = PrefixTree([w.upper() for w in words if w.isalpha()])
+
         self.version = "htr-pipeline 1.2"
-        self.model = "reader.onnx (IAM words, 42 symbols)"
+        symbol_count = len(self._chars) or 42
+        if self.model_hash:
+            self.model = f"reader.onnx (IAM words, {symbol_count} symbols, sha256:{self.model_hash[:8]})"
+        else:
+            self.model = f"reader.onnx (IAM words, {symbol_count} symbols)"
+
+    def vocab_summary(self) -> dict:
+        """Return structured metadata describing the loaded CRNN alphabet and runtime."""
+        return {
+            "size": len(self._chars),
+            "has_lowercase": any(c.islower() for c in self._chars),
+            "has_uppercase": any(c.isupper() for c in self._chars),
+            "has_digits": any(c.isdigit() for c in self._chars),
+            "punctuation": [c for c in self._chars if not c.isalnum() and not c.isspace()],
+            "symbols": list(self._chars),
+            "model_hash": self.model_hash,
+            "decoder": self.decoder,
+            "providers": list(self.providers),
+        }
+
+    def _valid_word_crop(self, word: np.ndarray | None) -> bool:
+        if word is None or word.size == 0 or word.ndim < 2:
+            return False
+        h, w = word.shape[0], word.shape[1]
+        if h <= _MIN_WORD_DIM or w <= _MIN_WORD_DIM:
+            return False
+        aspect = w / h
+        if aspect > _MAX_ASPECT_RATIO:
+            log.warning("CRNN received ultra-wide word crop (%dx%d, aspect=%.1f); letting guarded transform handle it", w, h, aspect)
+        return True
 
     def _infer_word(self, word: np.ndarray) -> tuple[str, float | None]:
+        if not self._valid_word_crop(word):
+            return "", None
         if self._session is not None and self._transform is not None and self._read_word is self._default_read:
             from htr_pipeline.reader.ctc import ctc_best_path_with_conf, ctc_single_word_beam_search
 
@@ -68,10 +137,29 @@ class CRNNEngine(Engine):
             probs = self._session.run(None, {"input": img})[0]
             if self.decoder == "best_path":
                 text, conf = ctc_best_path_with_conf(probs, self._chars)[0]
-                return text.strip(), conf
+                return unicodedata.normalize("NFC", text.strip()), conf
             text = ctc_single_word_beam_search(probs, self._chars, 25, self._tree)[0]
-            return text.strip(), None
-        return self._read_word(word, self.decoder, self._tree).strip(), None
+            return unicodedata.normalize("NFC", text.strip()), None
+        text = self._read_word(word, self.decoder, self._tree)
+        return unicodedata.normalize("NFC", text.strip()), None
+
+    def compare_decoders(self, word: np.ndarray) -> dict[str, dict]:
+        """Run both greedy best-path and word beam search on a single word crop."""
+        if self._session is None or self._transform is None or not self._valid_word_crop(word):
+            return {
+                "best_path": {"text": None, "conf": None},
+                "word_beam_search": {"text": None, "conf": None},
+            }
+        from htr_pipeline.reader.ctc import ctc_best_path_with_conf, ctc_single_word_beam_search
+
+        img = self._transform(word)[None, None].astype(np.float32)
+        probs = self._session.run(None, {"input": img})[0]
+        bp_text, bp_conf = ctc_best_path_with_conf(probs, self._chars)[0]
+        bs_text = ctc_single_word_beam_search(probs, self._chars, 25, self._tree)[0]
+        return {
+            "best_path": {"text": unicodedata.normalize("NFC", bp_text.strip()), "conf": bp_conf},
+            "word_beam_search": {"text": unicodedata.normalize("NFC", bs_text.strip()), "conf": None},
+        }
 
     def detect_words(self, gray: np.ndarray) -> list[tuple[int, int, int, int]]:
         from htr_pipeline.word_detector import detect
@@ -91,7 +179,7 @@ class CRNNEngine(Engine):
                         continue
                     x0, y0 = max(0, x0 - 3), max(0, y0 - 3)
                     word = page[y0:y1 + 3, x0:x1 + 3]
-                    if word.size and word.shape[0] > 4 and word.shape[1] > 4:
+                    if self._valid_word_crop(word):
                         text, conf = self._infer_word(word)
                         if text:
                             tokens.append(Token(text, conf, (x0, y0, x1, y1)))
@@ -101,7 +189,7 @@ class CRNNEngine(Engine):
                     if _is_punct_only_box("", (x0, y0, x1, y1)):
                         continue
                     word = crop[y0:y1, x0:x1]
-                    if word.size and word.shape[0] > 4 and word.shape[1] > 4:
+                    if self._valid_word_crop(word):
                         text, conf = self._infer_word(word)
                         if text:
                             tokens.append(Token(text, conf))

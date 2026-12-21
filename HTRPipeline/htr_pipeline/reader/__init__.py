@@ -1,23 +1,69 @@
+import hashlib
 import json
 import math
+import os
 from functools import lru_cache
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
-from ..model_files import model_path, providers
+from ..model_files import model_path
 
 from .ctc import ctc_best_path, ctc_single_word_beam_search, PrefixTree
 
+_GPU_PROVIDERS = (
+    'CUDAExecutionProvider',
+    'DmlExecutionProvider',
+    'ROCMExecutionProvider',
+    'CoreMLExecutionProvider',
+)
+_MAX_TRANSFORM_WIDTH = 2048
 
-@lru_cache(maxsize=1)
-def _load_model():
+
+def _select_providers(use_gpu: Optional[bool] = None) -> list[str]:
+    """Select ONNX Runtime execution providers with CPU fallback."""
+    if use_gpu is None:
+        raw = os.environ.get('DOCDIGITIZE_USE_GPU', '').strip().lower()
+        use_gpu = raw in ('1', 'true', 'yes', 'on')
+
+    if not use_gpu:
+        return ['CPUExecutionProvider']
+
+    try:
+        available = list(ort.get_available_providers())
+    except Exception:
+        return ['CPUExecutionProvider']
+
+    selected = [p for p in _GPU_PROVIDERS if p in available]
+    if 'CPUExecutionProvider' not in selected:
+        selected.append('CPUExecutionProvider')
+    return selected
+
+
+def model_sha256(path: Optional[Union[str, Path]] = None) -> Optional[str]:
+    """Return SHA-256 hex digest of a model file, or None if unavailable."""
+    try:
+        target = Path(path) if path is not None else Path(model_path('reader.onnx'))
+        if not target.is_file():
+            return None
+        digest = hashlib.sha256()
+        with target.open('rb') as f:
+            for chunk in iter(lambda: f.read(65536), b''):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=2)
+def _load_model(use_gpu: Optional[bool] = None):
     """Loads model and model metadata on first use (not at import, so the package imports without weights)."""
     ort_session = ort.InferenceSession(str(model_path('reader.onnx')),
-                                       providers=providers())
-    with open(model_path('reader.json')) as f:
+                                       providers=_select_providers(use_gpu=use_gpu))
+    with open(model_path('reader.json'), encoding='utf-8') as f:
         chars = json.load(f)['chars']
     return ort_session, chars
 
@@ -27,23 +73,43 @@ def transform(img: np.ndarray) -> np.ndarray:
     target_height = 48
     padding = 32
 
+    if img is None or img.size == 0 or img.ndim < 2 or img.shape[0] <= 0 or img.shape[1] <= 0:
+        return np.full((target_height, padding), 0.5, dtype=np.float64)
+
+    if img.ndim == 3:
+        if img.shape[2] == 1:
+            img = img[:, :, 0]
+        else:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
     # compute shape of target image
     fh = target_height / img.shape[0]
     f = min(fh, 2)
     h = target_height
-    w = math.ceil(img.shape[1] * f)
-    w = w + (4 - w) % 4
+    w_scaled = math.ceil(img.shape[1] * f)
+    if w_scaled > _MAX_TRANSFORM_WIDTH:
+        f = max(1e-6, _MAX_TRANSFORM_WIDTH / img.shape[1])
+        w_scaled = _MAX_TRANSFORM_WIDTH
+    w = w_scaled + (4 - w_scaled) % 4
     w += padding
 
     # create target image
     res = 255 * np.ones((h, w), dtype=np.uint8)
 
     # copy image into target image
-    img = cv2.resize(img, dsize=None, fx=f, fy=f)
-    th = (res.shape[0] - img.shape[0]) // 2
-    tw = (res.shape[1] - img.shape[1]) // 2
-    res[th:img.shape[0] + th, tw:img.shape[1] + tw] = img
-    res = res
+    if round(img.shape[0] * f) < 1 or round(img.shape[1] * f) < 1:
+        new_w = max(1, min(w, int(round(img.shape[1] * f))))
+        new_h = max(1, min(h, int(round(img.shape[0] * f))))
+        resized = cv2.resize(img, dsize=(new_w, new_h))
+    else:
+        resized = cv2.resize(img, dsize=None, fx=f, fy=f)
+    if resized.shape[0] > h or resized.shape[1] > w:
+        new_h = max(1, min(h, resized.shape[0]))
+        new_w = max(1, min(w, resized.shape[1]))
+        resized = cv2.resize(resized, dsize=(new_w, new_h))
+    th = max(0, (res.shape[0] - resized.shape[0]) // 2)
+    tw = max(0, (res.shape[1] - resized.shape[1]) // 2)
+    res[th:resized.shape[0] + th, tw:resized.shape[1] + tw] = resized
 
     return res / 255 - 0.5
 

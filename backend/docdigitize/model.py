@@ -20,6 +20,8 @@ class Line:
     box: Box
     quad: list[list[float]]               # 4 points of the minimum-area rectangle around the line
     segments: list[dict] = field(default_factory=list)   # detector pieces merged into this line
+    crop_box: Box | None = None
+    flags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -40,6 +42,11 @@ class Word:
     support: list[str]             # engines whose token won
     box: Box | None = None
     flagged: bool = False          # low confidence: the only words constrained correction may change
+    raw_confs: dict[str, float | None] = field(default_factory=dict)
+    agreement: float | None = None
+    calibrated_conf: float | None = None
+    flag_reasons: list[str] = field(default_factory=list)
+    risk_score: float = 0.0
 
 
 @dataclass

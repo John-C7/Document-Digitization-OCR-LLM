@@ -14,8 +14,15 @@ from functools import lru_cache
 from . import engines, rover
 from .config import DEFAULT_WEIGHTS, settings
 from .errors import InputError
-from .imaging import Prepared, PreprocessOptions, preprocess
-from .layout import group_lines, segments_from_boxes
+from .imaging import ImageQualityReport, Prepared, PreprocessOptions, preprocess
+from .layout import (
+    DetectionReport,
+    ProjectionFallbackDetector,
+    group_lines,
+    safe_crop_box,
+    segments_from_boxes,
+    validate_lines,
+)
 from .model import ConsensusLine, Hypothesis, Line
 
 Progress = Callable[[str, str, dict], None]   # (stage, status "start"|"done"|"skip", details)
@@ -27,6 +34,9 @@ class RunOptions:
     engines: list[str] = field(default_factory=lambda: list(DEFAULT_WEIGHTS))
     weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
     run_zero_weight: bool = False  # set True to load/run engines even when their weight is 0.0
+    detector: str = "auto"         # auto | paddle | htr | projection
+    crop_pad: int = 4
+    flag_below: float = rover.FLAG_BELOW
 
 
 @dataclass
@@ -39,6 +49,9 @@ class PageResult:
     lines: list[ConsensusLine]
     timings_ms: dict[str, float]
     prepared: Prepared
+    detection_report: DetectionReport | None = None
+    quality: ImageQualityReport | None = None
+    applied_stages: list[str] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -57,14 +70,24 @@ def _noop(stage: str, status: str, details: dict) -> None:
     pass
 
 
-def detect_lines(prep: Prepared) -> tuple[list[Line], str]:
-    paddle = engines.get("paddle")
-    if paddle and paddle.ensure_loaded():
-        return paddle.detect(prep), paddle.label + " det"
-    crnn = engines.get("crnn")
-    if crnn and crnn.ensure_loaded():  # fallback: the HTR word detector, words clustered into lines
-        return group_lines(segments_from_boxes(crnn.detect_words(prep.enhanced))), "HTR word detector"
-    raise InputError("No text detector is available. Install PaddleOCR (make install) or the CRNN weights (make models).")
+def detect_lines(prep: Prepared, *, detector: str = "auto") -> tuple[list[Line], str]:
+    if detector == "projection":
+        return ProjectionFallbackDetector().detect(prep), "Projection fallback"
+    if detector in ("auto", "paddle"):
+        paddle = engines.get("paddle")
+        if paddle and paddle.ensure_loaded():
+            return paddle.detect(prep), paddle.label + " det"
+        if detector == "paddle":
+            raise InputError("PaddleOCR detector is not available.")
+    if detector in ("auto", "htr"):
+        crnn = engines.get("crnn")
+        if crnn and crnn.ensure_loaded():  # fallback: the HTR word detector, words clustered into lines
+            return group_lines(segments_from_boxes(crnn.detect_words(prep.enhanced))), "HTR word detector"
+        if detector == "htr":
+            raise InputError("HTR word detector is not available.")
+    if detector == "auto":
+        return ProjectionFallbackDetector().detect(prep), "Projection fallback"
+    raise InputError(f"Unknown detector: {detector!r}.")
 
 
 def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
@@ -84,7 +107,19 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
     _check()
     t = time.perf_counter()
     progress("detect", "start", {"page": index})
-    lines, detector = detect_lines(prep)
+    lines, detector = detect_lines(prep) if opts.detector == "auto" else detect_lines(prep, detector=opts.detector)
+    h, w = bgr.shape[:2]
+    all_boxes = [line.box for line in lines]
+    detection_report = validate_lines(lines, w, h, prep.gray)
+    flags_by_line: dict[int, list[str]] = {}
+    for issue in detection_report.issues:
+        if issue.line_id is not None:
+            flags_by_line.setdefault(issue.line_id, [])
+            if issue.kind not in flags_by_line[issue.line_id]:
+                flags_by_line[issue.line_id].append(issue.kind)
+    for line in lines:
+        line.crop_box = safe_crop_box(line.box, all_boxes, w, h, pad=opts.crop_pad)
+        line.flags = flags_by_line.get(line.id, [])
     timings["detect"] = (time.perf_counter() - t) * 1000
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector})
 
@@ -128,13 +163,14 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
     for i, line in enumerate(lines):
         _check()
         per_line = {name: hs[i] for name, hs in hyps.items()}
-        words = rover.vote(per_line, opts.weights, case_aware, lexicon())
+        words = rover.vote(per_line, opts.weights, case_aware, lexicon(), flag_below=opts.flag_below)
         rover.sentence_case_fix(words, case_aware)
         conf = sum(w.conf for w in words) / len(words) if words else 0.0
         result_lines.append(ConsensusLine(id=line.id, box=line.box, quad=line.quad, hypotheses=per_line,
                                           words=words, text=" ".join(w.text for w in words), conf=round(conf, 3)))
     timings["rover"] = (time.perf_counter() - t) * 1000
     progress("rover", "done", {"page": index, "ms": round(timings["rover"])})
-    h, w = bgr.shape[:2]
     return PageResult(index=index, width=w, height=h, skew_deg=prep.skew_deg, detector=detector,
-                      lines=result_lines, timings_ms={k: round(v, 1) for k, v in timings.items()}, prepared=prep)
+                      lines=result_lines, timings_ms={k: round(v, 1) for k, v in timings.items()}, prepared=prep,
+                      detection_report=detection_report, quality=prep.quality,
+                      applied_stages=list(prep.applied_stages))

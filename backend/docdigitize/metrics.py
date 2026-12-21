@@ -65,3 +65,96 @@ def pooled(pairs: list[tuple[str, str]]) -> dict:
 
     return {"cer": rate("c"), "wer": rate("w"), "cer_norm": rate("cn"), "wer_norm": rate("wn"),
             "ref_chars": length["c"], "ref_words": length["w"], "items": len(pairs)}
+
+
+def reliability_diagram(confs: list[float], correct: list[bool], n_bins: int = 10) -> list[dict]:
+    """Compute equal-width confidence bins with average confidence, accuracy, and abs gap."""
+    if len(confs) != len(correct):
+        raise ValueError("confs and correct must have the same length")
+    if n_bins < 1:
+        raise ValueError("n_bins must be >= 1")
+    counts = [0] * n_bins
+    sum_conf = [0.0] * n_bins
+    sum_ok = [0] * n_bins
+    for c, ok in zip(confs, correct):
+        p = max(0.0, min(1.0, float(c)))
+        idx = min(n_bins - 1, int(p * n_bins))
+        counts[idx] += 1
+        sum_conf[idx] += p
+        sum_ok[idx] += int(bool(ok))
+    bins: list[dict] = []
+    for i in range(n_bins):
+        cnt = counts[i]
+        if cnt:
+            avg_c = sum_conf[i] / cnt
+            acc = sum_ok[i] / cnt
+            gap = abs(acc - avg_c)
+        else:
+            avg_c = acc = gap = 0.0
+        bins.append({
+            "bin_low": round(i / n_bins, 4),
+            "bin_high": round((i + 1) / n_bins, 4),
+            "count": cnt,
+            "avg_conf": round(avg_c, 4),
+            "accuracy": round(acc, 4),
+            "gap": round(gap, 4),
+        })
+    return bins
+
+
+def expected_calibration_error(confs: list[float], correct: list[bool], n_bins: int = 10) -> float:
+    """Weighted average |accuracy - avg_conf| across equal-width confidence bins."""
+    if len(confs) != len(correct):
+        raise ValueError("confs and correct must have the same length")
+    if n_bins < 1:
+        raise ValueError("n_bins must be >= 1")
+    if not confs:
+        return 0.0
+    counts = [0] * n_bins
+    sum_conf = [0.0] * n_bins
+    sum_ok = [0] * n_bins
+    for c, ok in zip(confs, correct):
+        p = max(0.0, min(1.0, float(c)))
+        idx = min(n_bins - 1, int(p * n_bins))
+        counts[idx] += 1
+        sum_conf[idx] += p
+        sum_ok[idx] += int(bool(ok))
+    total = len(confs)
+    ece = sum(abs(sum_ok[i] / counts[i] - sum_conf[i] / counts[i]) * counts[i] for i in range(n_bins) if counts[i])
+    return round(ece / total, 4)
+
+
+def brier_score(confs: list[float], correct: list[bool]) -> float:
+    """Mean squared error between predicted confidence in [0, 1] and binary correctness."""
+    if len(confs) != len(correct):
+        raise ValueError("confs and correct must have the same length")
+    if not confs:
+        return 0.0
+    total = sum(
+        (max(0.0, min(1.0, float(c))) - (1.0 if ok else 0.0)) ** 2
+        for c, ok in zip(confs, correct)
+    )
+    return round(total / len(confs), 4)
+
+
+def review_metrics(flagged: list[bool], wrong: list[bool]) -> dict:
+    """Evaluate how effectively flagging captures errors while minimizing review burden."""
+    if len(flagged) != len(wrong):
+        raise ValueError("flagged and wrong must have the same length")
+    total = len(flagged)
+    flagged_count = sum(1 for f in flagged if f)
+    wrong_count = sum(1 for w in wrong if w)
+    caught = sum(1 for f, w in zip(flagged, wrong) if f and w)
+    remaining_errors = wrong_count - caught
+    unflagged_count = total - flagged_count
+    return {
+        "total": total,
+        "flagged_count": flagged_count,
+        "wrong_count": wrong_count,
+        "flagged_pct": round(flagged_count / total, 4) if total else 0.0,
+        "error_recall": round(caught / wrong_count, 4) if wrong_count else 0.0,
+        "error_precision": round(caught / flagged_count, 4) if flagged_count else 0.0,
+        "remaining_errors": remaining_errors,
+        "high_conf_errors": remaining_errors,
+        "high_conf_error_rate": round(remaining_errors / unflagged_count, 4) if unflagged_count else 0.0,
+    }

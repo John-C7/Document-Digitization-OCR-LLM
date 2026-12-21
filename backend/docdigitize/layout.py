@@ -7,15 +7,90 @@ and every engine reads the same crops, so ROVER only ever compares readings of t
 """
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
+
 import cv2
 import numpy as np
 
 from .model import Box, Line
 
+if TYPE_CHECKING:
+    from .imaging import Prepared
+
+
+@dataclass
+class DetectionIssue:
+    """One diagnostic finding produced by validate_lines()."""
+
+    kind: str  # "merged_line" | "missing_line" | "boundary_touch" | "rotated_line" | "extreme_height"
+    severity: str  # "warning" | "info"
+    message: str
+    line_id: int | None = None
+    box: Box | None = None
+
+
+@dataclass
+class DetectionReport:
+    """Summary of line-detection quality checks for a single page."""
+
+    line_count: int
+    issues: list[DetectionIssue]
+    median_height: float
+    median_gap: float
+    flagged_line_ids: list[int]
+    suspicious_merged_count: int
+    suspicious_missing_count: int
+    boundary_touch_count: int
+    rotated_count: int
+
+
+class LineDetector(Protocol):
+    """Protocol for pluggable text-line detectors operating on a Prepared page."""
+
+    name: str
+
+    def detect(self, prep: Prepared) -> list[Line]: ...
+
 
 def quad_box(quad: np.ndarray) -> Box:
-    xs, ys = quad[:, 0], quad[:, 1]
-    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+    arr = np.asarray(quad)
+    xs, ys = arr[:, 0], arr[:, 1]
+    return int(np.floor(xs.min())), int(np.floor(ys.min())), int(np.ceil(xs.max())), int(np.ceil(ys.max()))
+
+
+def quad_angle_deg(quad: list[list[float]] | np.ndarray) -> float:
+    """Return the signed deviation from horizontal (degrees in [-90, 90]) for a line quad.
+
+    Uses the upper of the two longest edges so the result is invariant to cv2.boxPoints()
+    vertex ordering and winding direction.
+    """
+    pts = np.asarray(quad, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+        return 0.0
+    n = pts.shape[0]
+    if n == 2:
+        p1, p2 = pts[0], pts[1]
+    else:
+        edges = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
+        ranked = sorted(
+            edges,
+            key=lambda e: (
+                float(np.hypot(e[1][0] - e[0][0], e[1][1] - e[0][1])),
+                -float((e[0][1] + e[1][1]) / 2.0),
+            ),
+            reverse=True,
+        )
+        # Pick the higher (smaller mean y) edge among the two longest edges.
+        p1, p2 = min(ranked[:2], key=lambda e: float((e[0][1] + e[1][1]) / 2.0))
+    dx = float(p2[0] - p1[0])
+    dy = float(p2[1] - p1[1])
+    if dx == 0.0 and dy == 0.0:
+        return 0.0
+    if dx < 0.0:
+        dx, dy = -dx, -dy
+    return math.degrees(math.atan2(dy, dx))
 
 
 def _v_overlap(a: Box, b: Box) -> float:
@@ -23,22 +98,59 @@ def _v_overlap(a: Box, b: Box) -> float:
     return max(0.0, inter) / max(1, min(a[3] - a[1], b[3] - b[1]))
 
 
+def _core_v_overlap(a: Box, b: Box) -> float:
+    """Vertical overlap between the trimmed inner 50% bands of two boxes."""
+    ha = max(1, a[3] - a[1])
+    hb = max(1, b[3] - b[1])
+    ay0, ay1 = a[1] + 0.25 * ha, a[3] - 0.25 * ha
+    by0, by1 = b[1] + 0.25 * hb, b[3] - 0.25 * hb
+    inter = min(ay1, by1) - max(ay0, by0)
+    min_core = max(0.5, min(ay1 - ay0, by1 - by0))
+    return max(0.0, inter) / min_core
+
+
+def _can_merge_vertical(a: Box, b: Box) -> bool:
+    """Guard against merging closely spaced handwritten lines or mismatched heights."""
+    if _v_overlap(a, b) <= 0.5:
+        return False
+    ha = max(1, a[3] - a[1])
+    hb = max(1, b[3] - b[1])
+    min_h = min(ha, hb)
+    max_h = max(ha, hb)
+    cy_a = (a[1] + a[3]) / 2.0
+    cy_b = (b[1] + b[3]) / 2.0
+    core_ov = _core_v_overlap(a, b)
+    center_ok = abs(cy_a - cy_b) <= 0.55 * min_h
+    ratio_ok = (max_h / min_h) <= 2.5
+    if center_ok and ratio_ok:
+        return core_ov >= 0.35
+    return core_ov >= 0.7
+
+
 def group_lines(segments: list[dict], *, max_gap_heights: float = 4.0) -> list[Line]:
     """Merge segments that sit side by side on one baseline into a line.
 
-    A segment joins a line when they overlap vertically by more than half the smaller height and the
-    horizontal gap is under `max_gap_heights` line heights (a wider gap is a column break).
+    A segment joins a line when they overlap vertically by more than half the smaller height,
+    pass baseline-center / height-ratio / core-band guards against merging closely spaced lines,
+    and the horizontal gap is under `max_gap_heights` line heights (a wider gap is a column break).
     Lines come out top to bottom; segments inside a line left to right.
     """
+    if not segments:
+        return []
     pending = sorted(segments, key=lambda s: ((s["box"][1] + s["box"][3]) / 2, s["box"][0]))
     groups: list[list[dict]] = []
     for seg in pending:
         best, best_ov = None, 0.5
+        height = max(1, seg["box"][3] - seg["box"][1])
         for g in groups:
-            ov = max(_v_overlap(seg["box"], s["box"]) for s in g)
-            height = max(1, seg["box"][3] - seg["box"][1])
             gap = min(max(s["box"][0] - seg["box"][2], seg["box"][0] - s["box"][2]) for s in g)
-            if ov > best_ov and gap < max_gap_heights * height:
+            if gap >= max_gap_heights * height:
+                continue
+            ov = max(
+                (_v_overlap(seg["box"], s["box"]) for s in g if _can_merge_vertical(seg["box"], s["box"])),
+                default=0.0,
+            )
+            if ov > best_ov:
                 best, best_ov = g, ov
         if best is None:
             groups.append([seg])
@@ -59,3 +171,542 @@ def segments_from_boxes(boxes: list[Box]) -> list[dict]:
     """Segments without text (for detectors that only give boxes, e.g. the HTR word detector)."""
     return [{"box": b, "quad": [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]], "text": "",
              "score": None, "words": []} for b in boxes]
+
+
+def _smooth_1d(arr: np.ndarray) -> np.ndarray:
+    if arr.size < 3:
+        return arr.astype(np.float64, copy=True)
+    kernel = np.array([0.2, 0.6, 0.2], dtype=np.float64)
+    return np.convolve(arr.astype(np.float64), kernel, mode="same")
+
+
+def _split_band_at_valleys(
+    row_raw: np.ndarray,
+    row_smooth: np.ndarray,
+    y0: int,
+    y1: int,
+    *,
+    valley_ratio: float,
+    min_sub_height: int,
+) -> list[tuple[int, int]]:
+    """Recursively split a horizontal projection band at deep interior valleys."""
+    length = y1 - y0
+    if length < 2 * min_sub_height + 2:
+        return [(y0, y1)]
+    prof = row_smooth[y0:y1]
+    lo = min_sub_height
+    hi = length - min_sub_height
+    if hi <= lo:
+        return [(y0, y1)]
+    window = prof[lo:hi]
+    min_val = float(window.min())
+    # Tie-break minima closest to the vertical center of the band.
+    candidates = np.flatnonzero(window == min_val)
+    mid_offset = (hi - lo) / 2.0
+    rel = int(candidates[int(np.argmin(np.abs(candidates - mid_offset)))])
+    idx = lo + rel
+    left_peak = float(prof[:idx].max())
+    right_peak = float(prof[idx + 1 :].max())
+    min_peak = min(left_peak, right_peak)
+    if min_peak > 0.0 and min_val <= valley_ratio * min_peak:
+        split_y = y0 + idx
+        left = _split_band_at_valleys(
+            row_raw, row_smooth, y0, split_y, valley_ratio=valley_ratio, min_sub_height=min_sub_height
+        )
+        right = _split_band_at_valleys(
+            row_raw, row_smooth, split_y + 1, y1, valley_ratio=valley_ratio, min_sub_height=min_sub_height
+        )
+        return left + right
+    return [(y0, y1)]
+
+
+def _trim_band_y(row_raw: np.ndarray, y0: int, y1: int) -> tuple[int, int] | None:
+    sub = row_raw[y0:y1]
+    nz = np.flatnonzero(sub > 0)
+    if nz.size == 0:
+        return None
+    return y0 + int(nz[0]), y0 + int(nz[-1]) + 1
+
+
+class ProjectionFallbackDetector:
+    """Classical horizontal-projection + valley-splitting fallback line detector.
+
+    Works on `prep.enhanced` (or `prep.binary` when `use_binary=True`) with no ML weights
+    required. Produces Line objects with valid page-coordinate boxes, quads, and empty-text
+    segments built via `segments_from_boxes`.
+    """
+
+    name = "projection_fallback"
+
+    def __init__(
+        self,
+        *,
+        use_binary: bool = False,
+        min_line_height: int = 6,
+        valley_ratio: float = 0.3,
+        column_gap_heights: float = 4.0,
+    ) -> None:
+        self.use_binary = use_binary
+        self.min_line_height = max(2, min_line_height)
+        self.valley_ratio = valley_ratio
+        self.column_gap_heights = column_gap_heights
+
+    def detect(self, prep: Prepared) -> list[Line]:
+        src = prep.binary if self.use_binary else prep.enhanced
+        if src is None or src.size == 0:
+            return []
+        gray = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY) if src.ndim == 3 else src
+        h, w = gray.shape[:2]
+        if h == 0 or w == 0:
+            return []
+
+        if self.use_binary:
+            ink = (gray < 128).astype(np.uint8)
+        else:
+            if float(gray.std()) < 2.0:
+                return []
+            _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            ink = (mask > 0).astype(np.uint8)
+
+        ink_frac = float(ink.mean())
+        if ink_frac < 1e-4 or ink_frac > 0.95:
+            return []
+
+        row_raw = ink.sum(axis=1).astype(np.float64)
+        row_max = float(row_raw.max())
+        if row_max <= 0.0:
+            return []
+        row_smooth = _smooth_1d(row_raw)
+        row_thresh = max(1.0, 0.002 * w)
+        active = row_raw >= row_thresh
+
+        runs: list[tuple[int, int]] = []
+        start: int | None = None
+        for y, on in enumerate(active):
+            if on and start is None:
+                start = y
+            elif not on and start is not None:
+                runs.append((start, y))
+                start = None
+        if start is not None:
+            runs.append((start, h))
+
+        # Merge only 1px breaks so dotted glyphs stay attached without fusing tight line gaps.
+        merged_runs: list[tuple[int, int]] = []
+        for y0, y1 in runs:
+            if merged_runs and y0 - merged_runs[-1][1] <= 1:
+                merged_runs[-1] = (merged_runs[-1][0], y1)
+            else:
+                merged_runs.append((y0, y1))
+
+        bands: list[tuple[int, int]] = []
+        for y0, y1 in merged_runs:
+            split_bands = _split_band_at_valleys(
+                row_raw,
+                row_smooth,
+                y0,
+                y1,
+                valley_ratio=self.valley_ratio,
+                min_sub_height=self.min_line_height,
+            )
+            for sy0, sy1 in split_bands:
+                trimmed = _trim_band_y(row_raw, sy0, sy1)
+                if trimmed is None:
+                    continue
+                ty0, ty1 = trimmed
+                if ty1 - ty0 < self.min_line_height:
+                    continue
+                if float(row_raw[ty0:ty1].sum()) < max(8.0, 0.005 * w):
+                    continue
+                bands.append((ty0, ty1))
+
+        boxes: list[Box] = []
+        for y0, y1 in bands:
+            band_h = y1 - y0
+            col_raw = ink[y0:y1, :].sum(axis=0)
+            col_on = col_raw > 0
+            x_spans: list[tuple[int, int]] = []
+            xs: int | None = None
+            for x, on in enumerate(col_on):
+                if on and xs is None:
+                    xs = x
+                elif not on and xs is not None:
+                    x_spans.append((xs, x))
+                    xs = None
+            if xs is not None:
+                x_spans.append((xs, w))
+            if not x_spans:
+                continue
+
+            max_gap = max(8, int(self.column_gap_heights * band_h))
+            merged_x: list[tuple[int, int]] = []
+            for sx0, sx1 in x_spans:
+                if merged_x and sx0 - merged_x[-1][1] < max_gap:
+                    merged_x[-1] = (merged_x[-1][0], sx1)
+                else:
+                    merged_x.append((sx0, sx1))
+            for sx0, sx1 in merged_x:
+                if sx1 - sx0 >= 3:
+                    boxes.append((sx0, y0, sx1, y1))
+
+        if not boxes:
+            return []
+        return group_lines(segments_from_boxes(boxes), max_gap_heights=self.column_gap_heights)
+
+
+def _is_bimodal_crop(gray_crop: np.ndarray) -> bool:
+    """True when a line crop's vertical ink projection has two peaks split by a deep valley."""
+    if gray_crop.size == 0 or gray_crop.shape[0] < 24 or float(gray_crop.std()) < 5.0:
+        return False
+    _, mask = cv2.threshold(gray_crop, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    ink = (mask > 0).astype(np.uint8)
+    if float(ink.mean()) < 0.005:
+        return False
+    prof = _smooth_1d(ink.sum(axis=1))
+    h, w = gray_crop.shape[:2]
+    pad = max(4, h // 8)
+    if h <= 2 * pad + 1:
+        return False
+    window = prof[pad : h - pad]
+    min_idx = pad + int(np.argmin(window))
+    valley = float(prof[min_idx])
+    left_peak = float(prof[:min_idx].max())
+    right_peak = float(prof[min_idx + 1 :].max())
+    min_peak = min(left_peak, right_peak)
+    if min_peak < max(2.0, 0.01 * w):
+        return False
+    return valley < 0.3 * min_peak
+
+
+def _gap_has_ink(gray: np.ndarray, page_bg: float, y0: int, y1: int) -> bool:
+    gh, gw = gray.shape[:2]
+    cy0, cy1 = max(0, y0), min(gh, y1)
+    if cy1 - cy0 < 4 or gw == 0:
+        return False
+    crop = gray[cy0:cy1, :]
+    if float(crop.std()) < 5.0:
+        return False
+    ink = crop < (page_bg - 40.0)
+    return float(ink.mean()) > 0.005
+
+
+def validate_lines(
+    lines: list[Line],
+    page_width: int,
+    page_height: int,
+    gray: np.ndarray | None = None,
+    *,
+    margin_px: int = 2,
+    rotate_deg_threshold: float = 5.0,
+) -> DetectionReport:
+    """Inspect detected lines and return structured quality diagnostics."""
+    if not lines:
+        return DetectionReport(
+            line_count=0,
+            issues=[],
+            median_height=0.0,
+            median_gap=0.0,
+            flagged_line_ids=[],
+            suspicious_merged_count=0,
+            suspicious_missing_count=0,
+            boundary_touch_count=0,
+            rotated_count=0,
+        )
+
+    ordered = sorted(lines, key=lambda ln: ((ln.box[1] + ln.box[3]) / 2.0, ln.box[0], ln.id))
+    heights = [max(1, ln.box[3] - ln.box[1]) for ln in ordered]
+    median_height = float(np.median(heights))
+
+    gaps = [curr.box[1] - prev.box[3] for prev, curr in zip(ordered, ordered[1:])]
+    pos_gaps = [g for g in gaps if g > 0]
+    median_gap = float(np.median(pos_gaps)) if pos_gaps else 0.0
+
+    gray_2d: np.ndarray | None = None
+    page_bg = 255.0
+    if gray is not None and gray.size > 0:
+        gray_2d = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY) if gray.ndim == 3 else gray
+        page_bg = float(np.percentile(gray_2d, 90))
+
+    issues: list[DetectionIssue] = []
+    suspicious_merged_count = 0
+    suspicious_missing_count = 0
+    boundary_touch_count = 0
+    rotated_count = 0
+
+    for ln, h in zip(ordered, heights):
+        x0, y0, x1, y1 = ln.box
+
+        # Merged-line check (tall height relative to page median and/or bimodal ink projection).
+        tall_merged = len(ordered) >= 3 and h > 2.2 * median_height
+        bimodal = False
+        if gray_2d is not None and h >= 24:
+            gh, gw = gray_2d.shape[:2]
+            cx0, cy0 = max(0, x0), max(0, y0)
+            cx1, cy1 = min(gw, x1), min(gh, y1)
+            if cx1 > cx0 and cy1 > cy0:
+                bimodal = _is_bimodal_crop(gray_2d[cy0:cy1, cx0:cx1])
+        if tall_merged or bimodal:
+            reasons = []
+            if tall_merged:
+                reasons.append(f"height {h}px > 2.2x median ({median_height:.1f}px)")
+            if bimodal:
+                reasons.append("bimodal vertical ink projection")
+            issues.append(
+                DetectionIssue(
+                    kind="merged_line",
+                    severity="warning",
+                    message=f"Line {ln.id} may be merged ({', '.join(reasons)})",
+                    line_id=ln.id,
+                    box=ln.box,
+                )
+            )
+            suspicious_merged_count += 1
+
+        # Boundary-touch check.
+        if x0 <= margin_px or y0 <= margin_px or x1 >= page_width - margin_px or y1 >= page_height - margin_px:
+            issues.append(
+                DetectionIssue(
+                    kind="boundary_touch",
+                    severity="warning",
+                    message=f"Line {ln.id} touches or lies within {margin_px}px of a page edge",
+                    line_id=ln.id,
+                    box=ln.box,
+                )
+            )
+            boundary_touch_count += 1
+
+        # Rotated-line check.
+        if ln.quad and len(ln.quad) >= 2:
+            angle = quad_angle_deg(ln.quad)
+            if abs(angle) > rotate_deg_threshold:
+                issues.append(
+                    DetectionIssue(
+                        kind="rotated_line",
+                        severity="warning",
+                        message=f"Line {ln.id} is rotated {angle:.1f} deg (threshold {rotate_deg_threshold:.1f} deg)",
+                        line_id=ln.id,
+                        box=ln.box,
+                    )
+                )
+                rotated_count += 1
+
+        # Extreme-height check.
+        if len(ordered) >= 3 and (h > 2.5 * median_height or h < 0.4 * median_height):
+            kind_desc = "unusually large" if h > 2.5 * median_height else "unusually small"
+            issues.append(
+                DetectionIssue(
+                    kind="extreme_height",
+                    severity="info",
+                    message=f"Line {ln.id} has {kind_desc} height ({h}px vs median {median_height:.1f}px)",
+                    line_id=ln.id,
+                    box=ln.box,
+                )
+            )
+
+    # Missing-line check across consecutive sorted lines.
+    for prev, curr, gap in zip(ordered, ordered[1:], gaps):
+        if gap <= 0:
+            continue
+        if len(ordered) == 2:
+            is_large = gap > 2.0 * median_height
+            is_very_large = gap > 3.5 * median_height
+            ref_desc = f"2.0x median height ({median_height:.1f}px)"
+        elif median_gap > 0.0:
+            is_large = gap > 2.5 * median_gap
+            is_very_large = gap > 3.5 * median_gap
+            ref_desc = f"2.5x median gap ({median_gap:.1f}px)"
+        else:
+            is_large = gap > 2.0 * median_height
+            is_very_large = gap > 3.5 * median_height
+            ref_desc = f"2.0x median height ({median_height:.1f}px)"
+
+        if not is_large:
+            continue
+        flagged = False
+        if gray_2d is not None:
+            if _gap_has_ink(gray_2d, page_bg, prev.box[3], curr.box[1]):
+                flagged = True
+                reason = f"gap {gap}px > {ref_desc} contains ink"
+        elif is_very_large:
+            flagged = True
+            reason = f"gap {gap}px > 3.5x reference"
+        if flagged:
+            gap_box: Box = (
+                max(0, min(prev.box[0], curr.box[0])),
+                max(0, prev.box[3]),
+                min(page_width, max(prev.box[2], curr.box[2])),
+                min(page_height, curr.box[1]),
+            )
+            issues.append(
+                DetectionIssue(
+                    kind="missing_line",
+                    severity="warning",
+                    message=f"Possible missing line between {prev.id} and {curr.id} ({reason})",
+                    line_id=None,
+                    box=gap_box,
+                )
+            )
+            suspicious_missing_count += 1
+
+    flagged_line_ids = sorted({issue.line_id for issue in issues if issue.line_id is not None})
+    return DetectionReport(
+        line_count=len(ordered),
+        issues=issues,
+        median_height=round(median_height, 2),
+        median_gap=round(median_gap, 2),
+        flagged_line_ids=flagged_line_ids,
+        suspicious_merged_count=suspicious_merged_count,
+        suspicious_missing_count=suspicious_missing_count,
+        boundary_touch_count=boundary_touch_count,
+        rotated_count=rotated_count,
+    )
+
+
+def safe_crop_box(box: Box, all_boxes: list[Box], page_w: int, page_h: int, pad: int = 4) -> Box:
+    """Expand `box` by `pad` px while clamping to page bounds and neighbor midpoints.
+
+    Never shrinks the core `box` itself (except to fit within `[0, page_w]` / `[0, page_h]`).
+    """
+    bx0, by0, bx1, by1 = box
+    cx0 = max(0, min(page_w, bx0))
+    cy0 = max(0, min(page_h, by0))
+    cx1 = max(0, min(page_w, bx1))
+    cy1 = max(0, min(page_h, by1))
+
+    x0 = max(0, cx0 - pad)
+    y0 = max(0, cy0 - pad)
+    x1 = min(page_w, cx1 + pad)
+    y1 = min(page_h, cy1 + pad)
+
+    for other in all_boxes:
+        if other == box:
+            continue
+        ox0, oy0, ox1, oy1 = other
+        # Horizontally overlapping neighbors limit vertical padding at the midpoint.
+        if ox0 < bx1 and ox1 > bx0:
+            if oy1 <= by0:
+                limit_y0 = (oy1 + by0 + 1) // 2
+                y0 = max(y0, min(cy0, limit_y0))
+            elif oy0 >= by1:
+                limit_y1 = (by1 + oy0) // 2
+                y1 = min(y1, max(cy1, limit_y1))
+        # Vertically overlapping neighbors limit horizontal padding at the midpoint.
+        if oy0 < by1 and oy1 > by0:
+            if ox1 <= bx0:
+                limit_x0 = (ox1 + bx0 + 1) // 2
+                x0 = max(x0, min(cx0, limit_x0))
+            elif ox0 >= bx1:
+                limit_x1 = (bx1 + ox0) // 2
+                x1 = min(x1, max(cx1, limit_x1))
+
+    if page_w > 0 and x1 <= x0:
+        if x0 < page_w:
+            x1 = x0 + 1
+        else:
+            x0, x1 = page_w - 1, page_w
+    if page_h > 0 and y1 <= y0:
+        if y0 < page_h:
+            y1 = y0 + 1
+        else:
+            y0, y1 = page_h - 1, page_h
+    return int(x0), int(y0), int(x1), int(y1)
+
+
+def _axis_quad(box: Box) -> list[list[float]]:
+    x0, y0, x1, y1 = box
+    return [[float(x0), float(y0)], [float(x1), float(y0)], [float(x1), float(y1)], [float(x0), float(y1)]]
+
+
+def _clamp_box(raw_box, page_w: int | None, page_h: int | None) -> Box:
+    x0, y0, x1, y1 = (int(round(v)) for v in raw_box)
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+    if page_w is not None:
+        x0 = max(0, min(page_w, x0))
+        x1 = max(0, min(page_w, x1))
+        if page_w > 0 and x1 <= x0:
+            if x0 < page_w:
+                x1 = x0 + 1
+            else:
+                x0, x1 = page_w - 1, page_w
+    if page_h is not None:
+        y0 = max(0, min(page_h, y0))
+        y1 = max(0, min(page_h, y1))
+        if page_h > 0 and y1 <= y0:
+            if y0 < page_h:
+                y1 = y0 + 1
+            else:
+                y0, y1 = page_h - 1, page_h
+    return x0, y0, x1, y1
+
+
+def _clamp_quad(raw_quad, page_w: int | None, page_h: int | None) -> list[list[float]]:
+    out: list[list[float]] = []
+    for pt in raw_quad:
+        px, py = float(pt[0]), float(pt[1])
+        if page_w is not None:
+            px = max(0.0, min(float(page_w), px))
+        if page_h is not None:
+            py = max(0.0, min(float(page_h), py))
+        out.append([px, py])
+    return out
+
+
+def apply_manual_line_overrides(
+    lines: list[Line],
+    overrides: list[dict],
+    *,
+    page_w: int | None = None,
+    page_h: int | None = None,
+) -> list[Line]:
+    """Apply user line-boundary edits (update / add / delete) while preserving IDs and reading order."""
+    by_id: dict[int, Line] = {
+        ln.id: Line(id=ln.id, box=ln.box, quad=[list(pt) for pt in ln.quad], segments=list(ln.segments))
+        for ln in lines
+    }
+    next_id = max(by_id, default=-1) + 1
+
+    for ov in overrides:
+        action = ov.get("action")
+        if action == "delete":
+            if "id" not in ov:
+                raise ValueError("Line override 'delete' requires 'id'.")
+            by_id.pop(int(ov["id"]), None)
+        elif action == "update":
+            if "id" not in ov:
+                raise ValueError("Line override 'update' requires 'id'.")
+            line_id = int(ov["id"])
+            if line_id not in by_id:
+                continue
+            existing = by_id[line_id]
+            box = _clamp_box(ov["box"], page_w, page_h) if "box" in ov else existing.box
+            if "quad" in ov and ov["quad"] is not None:
+                quad = _clamp_quad(ov["quad"], page_w, page_h)
+            elif "box" in ov:
+                quad = _axis_quad(box)
+            else:
+                quad = existing.quad
+            segments = list(ov["segments"]) if "segments" in ov and ov["segments"] is not None else existing.segments
+            by_id[line_id] = Line(id=line_id, box=box, quad=quad, segments=segments)
+        elif action == "add":
+            if "box" not in ov:
+                raise ValueError("Line override 'add' requires 'box'.")
+            box = _clamp_box(ov["box"], page_w, page_h)
+            if "quad" in ov and ov["quad"] is not None:
+                quad = _clamp_quad(ov["quad"], page_w, page_h)
+            else:
+                quad = _axis_quad(box)
+            segments = list(ov["segments"]) if ov.get("segments") is not None else []
+            if "id" in ov and ov["id"] is not None:
+                line_id = int(ov["id"])
+                next_id = max(next_id, line_id + 1)
+            else:
+                line_id = next_id
+                next_id += 1
+            by_id[line_id] = Line(id=line_id, box=box, quad=quad, segments=segments)
+        else:
+            raise ValueError(f"Unknown line override action: {action!r}")
+
+    return sorted(by_id.values(), key=lambda ln: ((ln.box[1] + ln.box[3]) / 2.0, ln.box[0], ln.id))
