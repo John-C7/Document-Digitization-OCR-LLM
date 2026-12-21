@@ -77,7 +77,7 @@ function WerBars({ rows, title }: { rows: BarRow[]; title: string }) {
               </text>
               <rect x={labelW} y={y + 2} width={Math.max(1.5, x(r.value) - labelW)} height={16} className="bar" rx={2} />
               <text x={width - 2} y={y + 13} className={`value${r.strong ? ' strong' : ''}`} textAnchor="end">
-                {pct(r.value)}%
+                {pct(r.value)}
               </text>
             </g>
           );
@@ -269,7 +269,7 @@ export function AnalyticsTab({ run, labels }: Props) {
               <CerBars title="Active run CER per system" rows={metricRows} />
             </div>
             <div className="analytics-chart-card">
-              <p className="analytics-sub">Word Error Rate (lower is better)</p>
+              <p className="analytics-sub">Word Error Rate (%, lower is better)</p>
               <WerBars title="Active run WER per system" rows={werRows} />
             </div>
           </>
@@ -589,7 +589,7 @@ export function AnalyticsTab({ run, labels }: Props) {
                     const rover = ds.systems.rover;
                     return (
                       <tr key={name}>
-                        <th scope="row">{name}</th>
+                        <th scope="row">{datasetLabel(name, ds)}</th>
                         <td className="n">{ds.items}</td>
                         <td>{best ? resolveSystemLabel(evalData, best.name) : '—'}</td>
                         <td className="n">{best ? `${pct(best.score.cer)}%` : '—'}</td>
@@ -638,7 +638,7 @@ export function AnalyticsTab({ run, labels }: Props) {
 
         <div className="table-wrap">
           <table className="booktabs">
-            <caption>Named Experiment Comparison{activeDataset ? ` (${activeDataset})` : ''}</caption>
+            <caption>Named Experiment Comparison{activeDataset && d ? ` (${datasetLabel(activeDataset, d)})` : ''}</caption>
             <thead>
               <tr>
                 <th scope="col">Experiment</th>

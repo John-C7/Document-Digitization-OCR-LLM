@@ -111,7 +111,8 @@ export function confidenceHistogram(run: Run, binCount = 10): ConfidenceBin[] {
   for (const page of run.pages) {
     for (const line of page.lines) {
       for (const word of line.words) {
-        const clamped = Math.min(1, Math.max(0, Number.isFinite(word.conf) ? word.conf : 0));
+        if (!Number.isFinite(word.conf)) continue;
+        const clamped = Math.min(1, Math.max(0, word.conf));
         const idx = Math.min(n - 1, Math.floor(clamped * n));
         bins[idx].count += 1;
         if (word.flagged) bins[idx].flaggedCount += 1;
@@ -330,12 +331,16 @@ export function perPageAnalysis(run: Run): PageAnalyticsRow[] {
     let words = 0;
     let flagged = 0;
     let confSum = 0;
+    let confCount = 0;
 
     for (const line of page.lines) {
       for (const word of line.words) {
         words += 1;
         if (word.flagged) flagged += 1;
-        if (Number.isFinite(word.conf)) confSum += word.conf;
+        if (Number.isFinite(word.conf)) {
+          confSum += word.conf;
+          confCount += 1;
+        }
       }
     }
 
@@ -357,7 +362,7 @@ export function perPageAnalysis(run: Run): PageAnalyticsRow[] {
       words,
       flagged,
       flaggedRate: words > 0 ? flagged / words : 0,
-      meanConf: words > 0 ? confSum / words : null,
+      meanConf: confCount > 0 ? confSum / confCount : null,
       totalMs,
       peakMemKb,
       tableCount: page.tables?.length ?? 0,
@@ -463,7 +468,10 @@ export function buildNamedExperiments(evalData: EvalResults | null, dataset: str
   }
 
   for (const cfg of UNMEASURED_RESEARCH_CONFIGS) {
-    if (!isConfigRecorded(d, cfg.keys)) {
+    const matchedSystemKey = d ? cfg.keys.find((k) => k in d.systems) : undefined;
+    if (d && matchedSystemKey) {
+      rows.push(measuredRow(cfg.id, cfg.name, 'research', d.systems[matchedSystemKey], d.items));
+    } else if (!isConfigRecorded(d, cfg.keys)) {
       rows.push({
         id: cfg.id,
         name: cfg.name,

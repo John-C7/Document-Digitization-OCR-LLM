@@ -21,25 +21,30 @@ const COLS: { key: keyof Score; label: string }[] = [
 
 function ScoreForm({ run, onRun, initial, label }: Props & { initial: string; label: string }) {
   const [text, setText] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [busyFor, setBusyFor] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ runId: string; message: string } | null>(null);
   const runIdRef = useRef(run.id);
   useEffect(() => {
     runIdRef.current = run.id;
   }, [run.id]);
+  const busy = busyFor === run.id;
+  const error = errorState?.runId === run.id ? errorState.message : null;
   const submit = async () => {
     const targetId = run.id;
-    setBusy(true);
-    setError(null);
+    setBusyFor(targetId);
+    setErrorState((prev) => (prev?.runId === targetId ? null : prev));
     try {
       const updated = await api.score(targetId, text);
       if (runIdRef.current === targetId) onRun(updated);
     } catch (ex) {
       if (runIdRef.current === targetId) {
-        setError(ex instanceof ApiError ? ex.message : ex instanceof Error ? ex.message : String(ex));
+        setErrorState({
+          runId: targetId,
+          message: ex instanceof ApiError ? ex.message : ex instanceof Error ? ex.message : String(ex),
+        });
       }
     } finally {
-      if (runIdRef.current === targetId) setBusy(false);
+      setBusyFor((prev) => (prev === targetId ? null : prev));
     }
   };
   return (

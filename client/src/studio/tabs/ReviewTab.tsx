@@ -25,10 +25,11 @@ interface Props {
   focus: WordAddr | null;
   onFocus: (a: WordAddr | null) => void;
   labels: (e: string) => string;
-  /** Phase 4 optional controlled draft map & unified history callback. */
+  /** Phase 4 optional controlled draft map, unified history callback, and shared review queue. */
   drafts?: Record<string, string>;
   onDraftChange?: (key: string, text: string | null) => void;
   onPushHistory?: (entry: EditHistoryEntry) => void;
+  onQueueReview?: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 const KEYS: [string, string][] = [
@@ -41,10 +42,10 @@ const KEYS: [string, string][] = [
   ['U', 'undo'],
 ];
 
-// keys meant for something else: a text field, the viewer (arrows pan), the tab list (arrows switch), a dialog
+// keys meant for something else: a text field, the viewer (arrows pan and toolbar buttons), the tab list (arrows switch), a dialog
 const typing = (t: EventTarget | null) =>
   t instanceof HTMLElement &&
-  (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || !!t.closest('.viewport, dialog, [role="tablist"]'));
+  (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || !!t.closest('.viewer, dialog, [role="tablist"]'));
 
 export function ReviewTab({
   run,
@@ -56,6 +57,7 @@ export function ReviewTab({
   drafts: controlledDrafts,
   onDraftChange,
   onPushHistory,
+  onQueueReview,
 }: Props) {
   const [all, setAll] = useState(false);
   const queue = useMemo(() => reviewQueue(run, all), [run, all]);
@@ -74,12 +76,17 @@ export function ReviewTab({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const runIdRef = useRef(run.id);
+  const decisionsRef = useRef(decisions);
   const saveChain = useRef<Promise<void>>(Promise.resolve());
   const p = progress(run);
 
   useEffect(() => {
     runIdRef.current = run.id;
   }, [run.id]);
+
+  useEffect(() => {
+    decisionsRef.current = decisions;
+  }, [decisions]);
 
   // open on the first word not yet checked
   useEffect(() => {
@@ -140,53 +147,62 @@ export function ReviewTab({
   );
 
   const save = useCallback(
-    async (op: Omit<ReviewOp, 'page' | 'line' | 'word'>, advance = true) => {
+    async (op: Omit<ReviewOp, 'page' | 'line' | 'word'>, advance = true, clearDraftKey?: string) => {
       if (!cur) return;
       const targetRunId = run.id;
       const at = cur;
       const key = addrKey(at);
       const savedWord = finalWord(run, at);
-      const prevDecision = decisions[key];
       const fullOp: ReviewOp = { page: at.page, line: at.line, word: at.word, ...op };
-      const inverse: ReviewOp = prevDecision
-        ? {
-            page: at.page,
-            line: at.line,
-            word: at.word,
-            action: prevDecision.action,
-            ...(prevDecision.action === 'edit' ? { text: prevDecision.text } : {}),
-          }
-        : { page: at.page, line: at.line, word: at.word, action: 'clear' };
 
       setError(null);
       if (advance) {
         // move on at once; the decision is saved behind the scenes and undone in the panel if it fails
-        const pending = { ...decisions, [key]: { action: 'accept' as const, text: '', at: '' } };
+        const pending = { ...decisionsRef.current, [key]: { action: 'accept' as const, text: '', at: '' } };
         const next = nextUndecided(queue, pending, index);
         if (next >= 0) onFocus(queue[next]);
       }
 
       setSaving((n) => n + 1);
-      const task = saveChain.current.then(async () => {
-        if (runIdRef.current !== targetRunId) {
-          setSaving((n) => Math.max(0, n - 1));
-          return;
-        }
+      const execute = async () => {
+        if (runIdRef.current !== targetRunId) return;
+        const prevDecision = decisionsRef.current[key];
+        const inverse: ReviewOp = prevDecision
+          ? {
+              page: at.page,
+              line: at.line,
+              word: at.word,
+              action: prevDecision.action,
+              ...(prevDecision.action === 'edit' ? { text: prevDecision.text } : {}),
+            }
+          : { page: at.page, line: at.line, word: at.word, action: 'clear' };
+        const updated = await api.review(targetRunId, [fullOp]);
+        if (runIdRef.current !== targetRunId) return;
+        decisionsRef.current = updated.review?.decisions ?? {};
+        if (clearDraftKey) removeDraft(clearDraftKey);
+        onRun(updated);
+        const label =
+          op.action === 'clear'
+            ? `Undo “${savedWord || '(removed)'}”`
+            : op.action === 'accept'
+              ? `Confirm “${savedWord || '(removed)'}”`
+              : op.text === ''
+                ? `Remove “${savedWord || '(removed)'}”`
+                : `Edit “${savedWord || '(removed)'}” → “${op.text}”`;
+        onPushHistory?.({ op: fullOp, inverse, label, at: new Date().toISOString() });
+        const said = describe(updated, at);
+        setStatus(`${said === 'Not checked yet' ? 'Undone' : said}. ${progress(updated).checked} of ${progress(updated).flagged} flagged words checked.`);
+      };
+
+      const runTask = async () => {
         try {
-          const updated = await api.review(targetRunId, [fullOp]);
-          if (runIdRef.current !== targetRunId) return;
-          onRun(updated);
-          const label =
-            op.action === 'clear'
-              ? `Undo “${savedWord || '(removed)'}”`
-              : op.action === 'accept'
-                ? `Confirm “${savedWord || '(removed)'}”`
-                : op.text === ''
-                  ? `Remove “${savedWord || '(removed)'}”`
-                  : `Edit “${savedWord || '(removed)'}” → “${op.text}”`;
-          onPushHistory?.({ op: fullOp, inverse, label, at: new Date().toISOString() });
-          const said = describe(updated, at);
-          setStatus(`${said === 'Not checked yet' ? 'Undone' : said}. ${progress(updated).checked} of ${progress(updated).flagged} flagged words checked.`);
+          if (onQueueReview) {
+            await onQueueReview(targetRunId, execute);
+          } else {
+            const next = saveChain.current.then(execute);
+            saveChain.current = next.catch(() => {});
+            await next;
+          }
         } catch (ex) {
           if (runIdRef.current !== targetRunId) return;
           setError(`Couldn't save the decision on “${savedWord || '(removed)'}”: ${ex instanceof ApiError || ex instanceof Error ? ex.message : String(ex)}`);
@@ -194,21 +210,20 @@ export function ReviewTab({
         } finally {
           setSaving((n) => Math.max(0, n - 1));
         }
-      });
-      saveChain.current = task.catch(() => {});
-      await task;
+      };
+
+      await runTask();
     },
-    [cur, decisions, queue, index, onFocus, run, onRun, onPushHistory],
+    [cur, queue, index, onFocus, run, onRun, onPushHistory, onQueueReview, removeDraft],
   );
 
   const choose = useCallback(
     (text: string) => {
       if (!cur) return;
       const t = text.trim().replace(/\s+/g, ' ');
-      removeDraft(curKey);
-      void save(t === current ? { action: 'accept' } : { action: 'edit', text: t });
+      void save(t === current ? { action: 'accept' } : { action: 'edit', text: t }, true, curKey);
     },
-    [cur, curKey, current, removeDraft, save],
+    [cur, curKey, current, save],
   );
 
   const options = useMemo(
@@ -249,8 +264,10 @@ export function ReviewTab({
   const discard = async () => {
     const targetRunId = run.id;
     try {
-      const updated = await api.clearReview(targetRunId);
+      const exec = () => api.clearReview(targetRunId);
+      const updated = onQueueReview ? await onQueueReview(targetRunId, exec) : await exec();
       if (runIdRef.current !== targetRunId) return;
+      decisionsRef.current = updated.review?.decisions ?? {};
       onRun(updated);
       setConfirmDiscard(false);
       setStatus('Review discarded.');

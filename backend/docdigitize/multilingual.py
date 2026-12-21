@@ -125,7 +125,13 @@ def _classify_char(ch: str) -> str | None:
     # Ignore ASCII digits
     if 0x30 <= cp <= 0x39:
         return None
-    # Script-specific Unicode blocks (checked before category filter so Indic matras/viramas count accurately)
+    cat = unicodedata.category(ch)
+    # Filter punctuation, symbols, separators, controls, and numbers before script blocks
+    # so e.g. ×, ÷, Devanagari danda ।, and Arabic comma ، are not counted as script chars,
+    # while Indic matras/viramas (category M) still count accurately.
+    if cat.startswith(("P", "S", "Z", "C", "N")):
+        return None
+    # Script-specific Unicode blocks
     if 0x0C80 <= cp <= 0x0CFF:
         return "Kannada"
     if 0x0900 <= cp <= 0x097F:
@@ -153,9 +159,6 @@ def _classify_char(ch: str) -> str | None:
     if (0x41 <= cp <= 0x5A) or (0x61 <= cp <= 0x7A) or (0x00C0 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF):
         return "Latin"
 
-    cat = unicodedata.category(ch)
-    if cat.startswith(("P", "S", "Z", "C", "N", "M")):
-        return None
     if cat.startswith("L"):
         return "Other"
     return None
@@ -164,7 +167,7 @@ def _classify_char(ch: str) -> str | None:
 def _has_accented_latin(text: str) -> bool:
     for ch in text:
         cp = ord(ch)
-        if 0x00C0 <= cp <= 0x024F or 0x1E00 <= cp <= 0x1EFF:
+        if (0x00C0 <= cp <= 0x024F or 0x1E00 <= cp <= 0x1EFF) and unicodedata.category(ch).startswith("L"):
             return True
     return False
 
@@ -283,16 +286,21 @@ def route_engines_for_script(
 def evaluate_multilingual_readiness(
     pages: list[dict],
     available_engines: list[str] | None = None,
+    *,
+    final_text: str | None = None,
 ) -> dict:
-    """Assess scripts across page lines and return experimental readiness guidance."""
+    """Assess scripts across page lines (or finalized text) and return experimental readiness guidance."""
     engines = list(available_engines) if available_engines is not None else ["paddle", "crnn", "tesseract", "easyocr"]
-    chunks: list[str] = []
-    for p in pages or []:
-        for line in p.get("lines") or []:
-            txt = line.get("text")
-            if isinstance(txt, str) and txt.strip():
-                chunks.append(txt)
-    full_text = "\n".join(chunks)
+    if final_text is not None:
+        full_text = normalize_unicode(final_text)
+    else:
+        chunks: list[str] = []
+        for p in pages or []:
+            for line in p.get("lines") or []:
+                txt = line.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    chunks.append(txt)
+        full_text = normalize_unicode("\n".join(chunks))
     detection = detect_scripts(full_text)
     accented = _has_accented_latin(full_text)
     scripts = set(detection["scripts"].keys())

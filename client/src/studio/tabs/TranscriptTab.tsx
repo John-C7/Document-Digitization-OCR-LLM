@@ -54,6 +54,7 @@ interface Props {
   onPushHistory?: (entry: EditHistoryEntry) => void;
   onUndo?: () => void;
   onRedo?: () => void;
+  onQueueReview?: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 export function Summary({ run }: { run: Run }) {
@@ -85,7 +86,7 @@ export function Summary({ run }: { run: Run }) {
 }
 
 export function TranscriptTab(props: Props) {
-  const { run, pageIndex, selectedLine, onSelectLine, hot, onRun, onPushHistory, onSelectWord } = props;
+  const { run, pageIndex, selectedLine, onSelectLine, hot, onRun, onPushHistory, onSelectWord, onQueueReview } = props;
   const page = run.pages[pageIndex];
   // "Final" is what every export writes: the review, then the correction, then the consensus (008)
   const hasFinal = run.correction != null || run.review != null;
@@ -153,17 +154,25 @@ export function TranscriptTab(props: Props) {
   const handleSaveWord = useCallback(
     async (op: ReviewOp, label: string, inverse: ReviewOp) => {
       const targetRunId = run.id;
-      const updated = await api.review(targetRunId, [op]);
-      if (runIdRef.current !== targetRunId) return;
-      onRun?.(updated);
-      onPushHistory?.({
-        op,
-        inverse,
-        label,
-        at: new Date().toISOString(),
-      });
+      const exec = async () => {
+        if (runIdRef.current !== targetRunId) return;
+        const updated = await api.review(targetRunId, [op]);
+        if (runIdRef.current !== targetRunId) return;
+        onRun?.(updated);
+        onPushHistory?.({
+          op,
+          inverse,
+          label,
+          at: new Date().toISOString(),
+        });
+      };
+      if (onQueueReview) {
+        await onQueueReview(targetRunId, exec);
+      } else {
+        await exec();
+      }
     },
-    [run.id, onRun, onPushHistory],
+    [run.id, onRun, onPushHistory, onQueueReview],
   );
 
   const activeWordExists =

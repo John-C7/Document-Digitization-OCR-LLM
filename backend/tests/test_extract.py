@@ -131,11 +131,17 @@ def test_builtin_extractors_and_metadata() -> None:
     # Custom regex
     assert any(f["label"] == "Ticket" and f["value"] == "TKT-5512" for f in by_type["custom"])
 
-    # Uncertainty matches 1 - confidence
+    # Uncertainty matches 1 - confidence; source_text always populated
     for f in fields:
         assert f["uncertainty"] == pytest.approx(round(1.0 - f["confidence"], 3))
         assert f["field_id"].startswith("f_")
         assert len(f["field_id"]) == 14
+        assert isinstance(f["source_text"], str) and f["source_text"]
+    assert tbl["source_text"] == tbl["value"]
+    assert any(
+        f["value"] == "INV-2026-0042" and f["source_text"].startswith("Invoice INV-2026-0042")
+        for f in by_type["reference_number"]
+    )
 
     assert res["summary"]["total"] == len(fields)
     assert res["summary"]["unverified"] == len(fields)
@@ -192,8 +198,24 @@ def test_custom_regex_validation_and_redos_rejection() -> None:
     with pytest.raises(InputError):
         extract.extract_run(run, custom_fields=[{"label": "Bad", "pattern": "[unclosed"}])
 
-    # ReDoS patterns
-    for bad in (r"(\w+)+", r"(a+)+", r"(.*)*", r"([^x]+)+", r"(a|aa)+", r"((a+)b)+"):
+    # ReDoS patterns (including bypass regressions)
+    for bad in (
+        r"(\w+)+",
+        r"(a+)+",
+        r"(.*)*",
+        r"([^x]+)+",
+        r"(a|aa)+",
+        r"((a+)b)+",
+        r"(a|\S\S)+z",
+        r"(?i)(a|AA)+z",
+        r"(?i:a|AA)+z",
+        r"(a|b|\x61\x61)+z",
+        r"a+a+a+a+a+a+a+a+a+a+z",
+        r"(a+)(?:b|\1)+z",
+        r"(a+)\1+z",
+        r"(?P<g>a+)(?P=g)+z",
+        r"\w+\w+",
+    ):
         with pytest.raises(InputError):
             extract.extract_run(run, custom_fields=[{"label": "Slow", "pattern": bad}])
 
@@ -222,3 +244,39 @@ def test_verify_field_validation_errors() -> None:
         extract.verify_field(run, fid, "edited", "x" * 501)
     with pytest.raises(InputError):
         extract.verify_field(run, "f_nonexistent0", "rejected")
+
+
+def test_reading_order_none_and_non_dict_region() -> None:
+    run = _sample_run()
+    run["pages"][0]["structure"]["regions"] = [
+        "bad-region",
+        {"id": "r0", "region_type": "heading", "reading_order": None, "line_ids": [0]},
+        {"id": "r1", "region_type": "paragraph", "reading_order": 1, "line_ids": [1]},
+    ]
+    res = extract.extract_run(run)
+    titles = [f for f in res["fields"] if f["field_type"] == "title"]
+    assert len(titles) == 1
+    assert titles[0]["value"] == "Quarterly Service Agreement"
+    assert titles[0]["source_text"] == "Quarterly Service Agreement"
+
+
+def test_custom_match_and_line_char_caps() -> None:
+    run = _sample_run()
+    many_tokens = " ".join(f"X{i}" for i in range(40))
+    long_line = ("a" * (extract.MAX_CUSTOM_LINE_CHARS + 50)) + " ENDMARKER"
+    run["pages"][0]["lines"] = [
+        _make_line(0, many_tokens, 10),
+        _make_line(1, long_line, 40),
+    ]
+    review.refresh(run)
+    res = extract.extract_run(
+        run,
+        custom_fields=[
+            {"label": "Tok", "pattern": r"\bX\d+\b"},
+            {"label": "End", "pattern": r"ENDMARKER"},
+        ],
+    )
+    tok_fields = [f for f in res["fields"] if f["label"] == "Tok"]
+    end_fields = [f for f in res["fields"] if f["label"] == "End"]
+    assert len(tok_fields) == extract.MAX_CUSTOM_MATCHES_PER_PAGE
+    assert end_fields == []

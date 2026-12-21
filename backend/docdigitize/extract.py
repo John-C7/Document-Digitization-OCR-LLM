@@ -23,6 +23,7 @@ MAX_CUSTOM_SPECS = 20
 MAX_LABEL_LEN = 80
 MAX_PATTERN_LEN = 200
 MAX_CUSTOM_MATCHES_PER_PAGE = 25
+MAX_CUSTOM_LINE_CHARS = 2000
 MAX_VERIFIED_VALUE_LEN = 500
 
 _MONTHS = (
@@ -67,26 +68,42 @@ _SKIP_KV_LABELS = frozenset({"http", "https", "ftp", "mailto", "tel"})
 _QUANT_CHARS = frozenset({"+", "*"})
 
 
-def _is_quantified_at(pattern: str, idx: int) -> bool:
-    """Return True if a repeat quantifier (+, *, or {m,n} with max >= 2 / unbounded) starts at idx."""
+def _quantifier_info(pattern: str, idx: int) -> tuple[bool, bool, int]:
+    """Inspect a quantifier starting at idx.
+
+    Returns ``(is_multi_repeat, is_unbounded, end_idx)`` where ``end_idx`` is the
+    first index after the quantifier (and an optional lazy ``?`` modifier).
+    """
     n = len(pattern)
     if idx >= n:
-        return False
+        return False, False, idx
     ch = pattern[idx]
     if ch in _QUANT_CHARS:
-        return True
+        end = idx + 1
+        if end < n and pattern[end] == "?":
+            end += 1
+        return True, True, end
     if ch == "{":
         m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[idx:])
         if m:
             lo = int(m.group(1))
             has_comma = "," in m.group(0)
             hi_raw = m.group(2)
+            end = idx + m.end()
+            if end < n and pattern[end] == "?":
+                end += 1
             if not has_comma:
-                return lo >= 2
+                return lo >= 2, False, end
             if hi_raw == "":
-                return True
-            return int(hi_raw) >= 2
-    return False
+                return True, True, end
+            return int(hi_raw) >= 2, False, end
+    return False, False, idx
+
+
+def _is_quantified_at(pattern: str, idx: int) -> bool:
+    """Return True if a repeat quantifier (+, *, or {m,n} with max >= 2 / unbounded) starts at idx."""
+    is_multi, _, _ = _quantifier_info(pattern, idx)
+    return is_multi
 
 
 def _split_top_level_alternations(body: str) -> list[str]:
@@ -137,40 +154,87 @@ def _branches_overlap(branches: list[str]) -> bool:
         stripped = br.strip()
         if not stripped:
             return True
-        if any(tok in stripped for tok in (".", "+", "*", "?", "{", "\\w", "\\d", "\\s", "[")):
+        if any(tok in stripped for tok in (".", "+", "*", "?", "{", "\\", "[")):
             return True
-        first_tokens.append(stripped[0])
+        first_tokens.append(stripped[0].casefold())
     # Common starting character (e.g. (a|aa)+, (a|ab)+) indicates prefix overlap
     return len(set(first_tokens)) < len(first_tokens)
 
 
 def _check_redos(pattern: str) -> None:
     """Reject regex patterns with obvious catastrophic-backtracking structures."""
-    stack: list[dict] = []  # each frame: {"start": int, "has_quant": bool, "has_alt": bool}
+    stack: list[dict] = []  # each frame: {"start": int, "has_quant": bool, "has_alt": bool, "has_backref": bool, "open": int}
     in_class = False
+    class_start = -1
+    unbounded_count = 0
+    prev_quant_end = -1
     i = 0
     n = len(pattern)
+
+    def _record_quant(atom_start: int, quant_idx: int) -> int:
+        nonlocal unbounded_count, prev_quant_end
+        is_multi, is_unbounded, q_end = _quantifier_info(pattern, quant_idx)
+        if not is_multi:
+            return quant_idx
+        if is_unbounded:
+            unbounded_count += 1
+            if unbounded_count > 3:
+                raise InputError("Custom regex pattern rejected: too many unbounded quantifiers.")
+        if atom_start == prev_quant_end:
+            raise InputError("Custom regex pattern rejected: adjacent quantifiers may cause catastrophic backtracking.")
+        prev_quant_end = q_end
+        if stack:
+            stack[-1]["has_quant"] = True
+        return q_end
+
     while i < n:
         ch = pattern[i]
         if ch == "\\" and i + 1 < n:
+            if not in_class:
+                nxt = pattern[i + 1]
+                atom_start = i
+                if "1" <= nxt <= "9":
+                    if _is_quantified_at(pattern, i + 2):
+                        raise InputError("Custom regex pattern rejected: quantified backreference may cause catastrophic backtracking.")
+                    if stack:
+                        stack[-1]["has_backref"] = True
+                q_end = _record_quant(atom_start, i + 2)
+                if q_end > i + 2:
+                    i = q_end
+                    continue
             i += 2
             continue
         if in_class:
             if ch == "]":
                 in_class = False
+                q_end = _record_quant(class_start, i + 1)
+                if q_end > i + 1:
+                    i = q_end
+                    continue
             i += 1
             continue
         if ch == "[":
             in_class = True
+            class_start = i
             i += 1
             continue
         if ch == "(":
-            # Skip group header prefix (?:, (?P<name>, etc.)
+            # Named backreference (?P=name)
+            if i + 3 < n and pattern[i + 1] == "?" and pattern[i + 2] == "P" and pattern[i + 3] == "=":
+                close = pattern.find(")", i + 4)
+                if close >= 0:
+                    if _is_quantified_at(pattern, close + 1):
+                        raise InputError("Custom regex pattern rejected: quantified backreference may cause catastrophic backtracking.")
+                    if stack:
+                        stack[-1]["has_backref"] = True
+                    i = close + 1
+                    continue
+            # Skip group header prefix (?:, (?P<name>, (?i:, etc.)
             start = i + 1
             if i + 2 < n and pattern[i + 1] == "?":
                 if pattern[i + 2] == ":":
                     start = i + 3
-                elif pattern[i + 2] in ("=", "!") and i + 2 < n:
+                elif pattern[i + 2] in ("=", "!"):
                     start = i + 3
                 elif pattern[i + 2] == "<" and i + 3 < n and pattern[i + 3] in ("=", "!"):
                     start = i + 4
@@ -178,36 +242,56 @@ def _check_redos(pattern: str) -> None:
                     gt = pattern.find(">", i + 4)
                     if gt >= 0:
                         start = gt + 1
-            stack.append({"start": start, "has_quant": False, "has_alt": False})
+                elif pattern[i + 2] in "aiLmsux-":
+                    colon = pattern.find(":", i + 2)
+                    paren = pattern.find(")", i + 2)
+                    if colon >= 0 and (paren < 0 or colon < paren):
+                        if re.match(r"^[aiLmsux-]+$", pattern[i + 2:colon]):
+                            start = colon + 1
+            stack.append({"start": start, "has_quant": False, "has_alt": False, "has_backref": False, "open": i})
             i = start
             continue
         if ch == ")":
             if stack:
                 frame = stack.pop()
                 body = pattern[frame["start"]:i]
-                outer_quant = _is_quantified_at(pattern, i + 1)
-                if outer_quant:
+                outer_is_multi, outer_is_unbounded, q_end = _quantifier_info(pattern, i + 1)
+                if outer_is_multi:
+                    if frame["has_backref"]:
+                        raise InputError("Custom regex pattern rejected: backreference inside quantified group may cause catastrophic backtracking.")
                     if frame["has_quant"]:
                         raise InputError("Custom regex pattern rejected: nested quantifiers may cause catastrophic backtracking.")
                     if frame["has_alt"]:
                         branches = _split_top_level_alternations(body)
                         if _branches_overlap(branches):
                             raise InputError("Custom regex pattern rejected: quantified overlapping alternation may cause catastrophic backtracking.")
-                if stack and (outer_quant or frame["has_quant"]):
-                    stack[-1]["has_quant"] = True
+                    if outer_is_unbounded:
+                        unbounded_count += 1
+                        if unbounded_count > 3:
+                            raise InputError("Custom regex pattern rejected: too many unbounded quantifiers.")
+                    if frame["open"] == prev_quant_end:
+                        raise InputError("Custom regex pattern rejected: adjacent quantifiers may cause catastrophic backtracking.")
+                    prev_quant_end = q_end
+                    if stack:
+                        stack[-1]["has_quant"] = True
+                    i = q_end
+                    continue
+                if stack:
+                    if frame["has_quant"]:
+                        stack[-1]["has_quant"] = True
+                    if frame["has_backref"]:
+                        stack[-1]["has_backref"] = True
             i += 1
             continue
         if ch == "|" and stack:
             stack[-1]["has_alt"] = True
             i += 1
             continue
-        if _is_quantified_at(pattern, i):
-            if stack:
-                stack[-1]["has_quant"] = True
-            if ch == "{":
-                end_brace = pattern.find("}", i)
-                i = end_brace + 1 if end_brace >= 0 else i + 1
-                continue
+        # Ordinary single-character atom: check if followed by a quantifier
+        q_end = _record_quant(i, i + 1)
+        if q_end > i + 1:
+            i = q_end
+            continue
         i += 1
 
 
@@ -336,6 +420,7 @@ def _make_field(
     box: list[float] | None,
     conf: float,
     extraction_method: str,
+    source_text: str = "",
 ) -> dict:
     conf = _clamp_conf(conf)
     uncertainty = round(1.0 - conf, 3)
@@ -348,6 +433,7 @@ def _make_field(
         "confidence": conf,
         "uncertainty": uncertainty,
         "extraction_method": extraction_method,
+        "source_text": source_text,
         "source_location": {
             "page": page,
             "line_id": line_id,
@@ -393,8 +479,8 @@ def _heading_line_ids(page: dict) -> list[int]:
     struct = page.get("structure")
     if not isinstance(struct, dict):
         return []
-    regions = struct.get("regions") or []
-    ordered = sorted(regions, key=lambda r: r.get("reading_order", 0))
+    regions = [r for r in (struct.get("regions") or []) if isinstance(r, dict)]
+    ordered = sorted(regions, key=lambda r: 0 if r.get("reading_order") is None else r["reading_order"])
     out: list[int] = []
     for r in ordered:
         if r.get("region_type") == "heading":
@@ -426,7 +512,7 @@ def _add_regex_matches(
                 continue
             taken.append((s0, s1))
             wi, box, conf, _ = _span_location(ldata, s0, s1)
-            out.append(_make_field(field_type, label, val, ldata["page"], ldata["line_id"], wi, box, conf, method))
+            out.append(_make_field(field_type, label, val, ldata["page"], ldata["line_id"], wi, box, conf, method, ldata["text"]))
 
 
 def extract_run(
@@ -451,10 +537,13 @@ def extract_run(
     fields: list[dict] = []
     pages = run.get("pages") or []
     found_heading_title = False
+    p0_lines: list[dict] = []
 
-    for page in pages:
+    for p_pos, page in enumerate(pages):
         p_idx = page.get("index", 0)
         line_items = _build_line_data(run, page)
+        if p_pos == 0:
+            p0_lines = line_items
         by_lid = {item["line_id"]: item for item in line_items if item["line_id"] is not None}
 
         # Title: first heading region line on page
@@ -463,7 +552,7 @@ def extract_run(
                 if lid in by_lid:
                     ld = by_lid[lid]
                     wi, box, conf, _ = _span_location(ld, 0, len(ld["text"]))
-                    fields.append(_make_field("title", "Title", ld["text"], p_idx, ld["line_id"], wi, box, conf, "structure_heading"))
+                    fields.append(_make_field("title", "Title", ld["text"], p_idx, ld["line_id"], wi, box, conf, "structure_heading", ld["text"]))
                     found_heading_title = True
                     break
 
@@ -487,7 +576,7 @@ def extract_run(
                 s0, s1 = m.span()
                 taken_name_spans.append((s0, s1))
                 wi, box, conf, _ = _span_location(ld, s0, s1)
-                fields.append(_make_field("name", "Name", m.group(0).strip(), p_idx, ld["line_id"], wi, box, conf, "regex_honorific"))
+                fields.append(_make_field("name", "Name", m.group(0).strip(), p_idx, ld["line_id"], wi, box, conf, "regex_honorific", text))
             for m in _LABELED_NAME_RE.finditer(text):
                 s0, s1 = m.span(1)
                 if any(not (s1 <= a or s0 >= b) for a, b in taken_name_spans):
@@ -497,7 +586,7 @@ def extract_run(
                     continue
                 taken_name_spans.append((s0, s1))
                 wi, box, conf, _ = _span_location(ld, s0, s1)
-                fields.append(_make_field("name", "Name", val, p_idx, ld["line_id"], wi, box, conf, "regex_label"))
+                fields.append(_make_field("name", "Name", val, p_idx, ld["line_id"], wi, box, conf, "regex_label", text))
 
             # Key-value pairs
             kv_match = _KV_RE.match(text)
@@ -511,13 +600,14 @@ def extract_run(
                     and raw_label.lower() not in _SKIP_KV_LABELS
                 ):
                     wi, box, conf, _ = _span_location(ld, 0, len(text))
-                    fields.append(_make_field("key_value", raw_label, raw_val, p_idx, ld["line_id"], wi, box, conf, "key_value_line"))
+                    fields.append(_make_field("key_value", raw_label, raw_val, p_idx, ld["line_id"], wi, box, conf, "key_value_line", text))
 
             # Custom regex specs
+            custom_text = text[:MAX_CUSTOM_LINE_CHARS]
             for s_idx, (spec, compiled) in enumerate(compiled_specs):
                 if custom_counts[s_idx] >= MAX_CUSTOM_MATCHES_PER_PAGE:
                     continue
-                for m in compiled.finditer(text):
+                for m in compiled.finditer(custom_text):
                     if custom_counts[s_idx] >= MAX_CUSTOM_MATCHES_PER_PAGE:
                         break
                     s0, s1 = m.span()
@@ -537,6 +627,7 @@ def extract_run(
                         box,
                         conf,
                         "custom_regex",
+                        text,
                     ))
                     custom_counts[s_idx] += 1
 
@@ -560,16 +651,15 @@ def extract_run(
                 box = list(raw_box) if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4 else None
                 raw_conf = tbl.get("conf")
                 conf = float(raw_conf) if isinstance(raw_conf, (int, float)) else (0.8 if tbl.get("supported", True) else 0.5)
-                fields.append(_make_field("table", f"Table {t_idx + 1}", val, p_idx, None, [], box, conf, "table_detector"))
+                fields.append(_make_field("table", f"Table {t_idx + 1}", val, p_idx, None, [], box, conf, "table_detector", val))
 
     # Fallback title on page 0 when no heading region was found
     if not found_heading_title and pages:
-        p0_lines = _build_line_data(run, pages[0])
         for ld in p0_lines:
             wc = len(ld["text"].split())
             if 2 <= wc <= 12 and not _looks_like_date(ld["text"]) and not _looks_like_kv(ld["text"]):
                 wi, box, conf, _ = _span_location(ld, 0, len(ld["text"]))
-                fields.insert(0, _make_field("title", "Title", ld["text"], pages[0].get("index", 0), ld["line_id"], wi, box, conf, "top_line_heuristic"))
+                fields.insert(0, _make_field("title", "Title", ld["text"], pages[0].get("index", 0), ld["line_id"], wi, box, conf, "top_line_heuristic", ld["text"]))
                 break
 
     # Deduplicate by field_id and restore human verification status

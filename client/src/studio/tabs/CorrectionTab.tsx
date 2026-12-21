@@ -71,13 +71,16 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
   const [vision, setVision] = useState(false);
   // Kept in component state only: never written to localStorage, the URL or the run.
   const [key, setKey] = useState('');
-  const [busy, setBusy] = useState<'correct' | 'clear' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [busyState, setBusyState] = useState<{ runId: string; action: 'correct' | 'clear' } | null>(null);
+  const [errorState, setErrorState] = useState<{ runId: string; message: string } | null>(null);
   const runIdRef = useRef(run.id);
 
   useEffect(() => {
     runIdRef.current = run.id;
   }, [run.id]);
+
+  const busy = busyState?.runId === run.id ? busyState.action : null;
+  const error = errorState?.runId === run.id ? errorState.message : null;
 
   const defaultModel = provider === 'gemini' ? llm?.gemini_model ?? '' : llm?.openai_model ?? '';
   const modelValue = model ?? defaultModel;
@@ -86,8 +89,8 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
 
   const submit = async () => {
     const targetRunId = run.id;
-    setBusy('correct');
-    setError(null);
+    setBusyState({ runId: targetRunId, action: 'correct' });
+    setErrorState((prev) => (prev?.runId === targetRunId ? null : prev));
     try {
       const next = await api.correct(
         targetRunId,
@@ -98,25 +101,28 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
       onRun(next);
     } catch (ex) {
       if (runIdRef.current !== targetRunId) return;
-      setError(ex instanceof BackendDown ? "Can't reach the backend." : ex instanceof ApiError ? ex.message : String(ex));
+      setErrorState({
+        runId: targetRunId,
+        message: ex instanceof BackendDown ? "Can't reach the backend." : ex instanceof ApiError ? ex.message : String(ex),
+      });
     } finally {
-      if (runIdRef.current === targetRunId) setBusy(null);
+      setBusyState((prev) => (prev?.runId === targetRunId ? null : prev));
     }
   };
 
   const clear = async () => {
     const targetRunId = run.id;
-    setBusy('clear');
-    setError(null);
+    setBusyState({ runId: targetRunId, action: 'clear' });
+    setErrorState((prev) => (prev?.runId === targetRunId ? null : prev));
     try {
       const next = await api.clearCorrection(targetRunId);
       if (runIdRef.current !== targetRunId) return;
       onRun(next);
     } catch (ex) {
       if (runIdRef.current !== targetRunId) return;
-      setError(ex instanceof Error ? ex.message : String(ex));
+      setErrorState({ runId: targetRunId, message: ex instanceof Error ? ex.message : String(ex) });
     } finally {
-      if (runIdRef.current === targetRunId) setBusy(null);
+      setBusyState((prev) => (prev?.runId === targetRunId ? null : prev));
     }
   };
 

@@ -149,7 +149,7 @@
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: 0.01em;
-  color: var(--conf-mid);
+  color: color-mix(in srgb, var(--conf-mid) 68%, var(--ink));
   background: color-mix(in srgb, var(--conf-mid) 16%, var(--surface));
   border: 1px solid color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
   white-space: nowrap;
@@ -514,7 +514,7 @@
 }
 
 .audit-status.s-pending_review {
-  color: var(--conf-mid);
+  color: color-mix(in srgb, var(--conf-mid) 68%, var(--ink));
   border-color: color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
   background: color-mix(in srgb, var(--conf-mid) 14%, var(--surface));
 }

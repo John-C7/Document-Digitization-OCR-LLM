@@ -652,7 +652,16 @@ def verify_extracted_field(run_id: str, body: VerifyFieldBody) -> dict:
 @app.get("/api/runs/{run_id}/scripts")
 def run_scripts(run_id: str) -> dict:
     run = runs.load(run_id)
-    return multilingual.evaluate_multilingual_readiness(run["pages"], list(engines.REGISTRY))
+    lines: list[str] = []
+    for p in run.get("pages") or []:
+        for txt in review.final_lines(run, p):
+            if isinstance(txt, str) and txt.strip():
+                lines.append(txt)
+    return multilingual.evaluate_multilingual_readiness(
+        run["pages"],
+        list(engines.REGISTRY),
+        final_text="\n".join(lines),
+    )
 
 
 def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check) -> str:

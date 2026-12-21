@@ -1,4 +1,4 @@
-import { CircleAlert, History, Keyboard, LoaderCircle, TriangleAlert } from 'lucide-react';
+import { CircleAlert, History, Keyboard, LoaderCircle, TriangleAlert, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useMatch, useNavigate, useSearchParams } from 'react-router';
 import { api, ApiError, BackendDown, RunCancelled, streamRun } from '../api/client';
@@ -14,7 +14,6 @@ import {
   hasUnsavedDrafts,
   pushHistory,
   redoHistory,
-  setDraft as setDraftEntry,
   undoHistory,
   type EditHistoryEntry,
   type HistoryStack,
@@ -115,6 +114,9 @@ export default function Studio() {
   const [selectedWord, setSelectedWord] = useState<WordRef | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [editHistory, setEditHistory] = useState<HistoryStack<EditHistoryEntry>>(() => createHistory(50));
+  const editHistoryRef = useRef<HistoryStack<EditHistoryEntry>>(editHistory);
+  const reviewChainRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const [historyError, setHistoryError] = useState<{ runId: string; message: string } | null>(null);
   const pendingJumpRef = useRef<{ runId: string; page: number; lineId: number | null; wordIndex: number | null } | null>(null);
   const [hot, setHot] = useState<{ ref: WordRef; from: HotFrom } | null>(null);
   const [tab, setTab] = useState<TabKey>('transcript');
@@ -211,16 +213,20 @@ export default function Studio() {
         setPageIndex(targetPage);
         setSelectedLine(targetLineId);
         setSelectedWord(
-          pending && targetLineId != null && pending.wordIndex != null
+          pending && pending.lineId != null && targetLineId === pending.lineId && pending.wordIndex != null
             ? { line: targetLineId, word: pending.wordIndex }
             : null,
         );
         if (pending) {
           setFocusToken((n) => n + 1);
+          setRevealInViewer((n) => n + 1);
           setRevealInPanel((n) => n + 1);
         }
         setDrafts({});
-        setEditHistory(createHistory(50));
+        const freshHistory = createHistory<EditHistoryEntry>(50);
+        editHistoryRef.current = freshHistory;
+        setEditHistory(freshHistory);
+        setHistoryError(null);
         setHot(null);
         setReviewFocus(null);
         setFindIdx(-1);
@@ -246,6 +252,7 @@ export default function Studio() {
       .catch((ex) => {
         if (ex instanceof DOMException && ex.name === 'AbortError') return;
         if (ex instanceof BackendDown) setDown(true);
+        if (pendingJumpRef.current?.runId === runId) pendingJumpRef.current = null;
         setLoadError({ id: runId, message: ex instanceof Error ? ex.message : String(ex) });
       });
     return () => ac.abort();
@@ -492,40 +499,91 @@ export default function Studio() {
   };
 
   const handleDraftChange = useCallback((key: string, text: string | null) => {
-    setDrafts((cur) => (text == null ? clearDraft(cur, key) : setDraftEntry(cur, key, text, '')));
+    setDrafts((cur) => (text == null ? clearDraft(cur, key) : cur[key] === text ? cur : { ...cur, [key]: text }));
+  }, []);
+
+  const queueReview = useCallback(<T,>(targetRunId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = reviewChainRef.current.get(targetRunId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    reviewChainRef.current.set(targetRunId, settled);
+    void settled.finally(() => {
+      if (reviewChainRef.current.get(targetRunId) === settled) {
+        reviewChainRef.current.delete(targetRunId);
+      }
+    });
+    return next;
   }, []);
 
   const handlePushHistory = useCallback((entry: EditHistoryEntry) => {
-    setEditHistory((cur) => pushHistory(cur, entry));
+    const next = pushHistory(editHistoryRef.current, entry);
+    editHistoryRef.current = next;
+    setEditHistory(next);
+    setHistoryError(null);
   }, []);
 
   const handleUndo = useCallback(async () => {
     const active = runRef.current;
     if (!active) return;
-    const { stack, item } = undoHistory(editHistory);
-    if (!item) return;
-    setEditHistory(stack);
-    try {
-      const updated = await api.review(active.id, [item.inverse]);
-      if (runRef.current?.id === active.id) adopt(updated, false);
-    } catch {
-      if (runRef.current?.id === active.id) setEditHistory((s) => pushHistory(s, item));
-    }
-  }, [editHistory, adopt]);
+    const targetRunId = active.id;
+    await queueReview(targetRunId, async () => {
+      if (runRef.current?.id !== targetRunId) return;
+      const prevStack = editHistoryRef.current;
+      const { stack, item } = undoHistory(prevStack);
+      if (!item) return;
+      editHistoryRef.current = stack;
+      setEditHistory(stack);
+      setHistoryError((prev) => (prev?.runId === targetRunId ? null : prev));
+      try {
+        const updated = await api.review(targetRunId, [item.inverse]);
+        if (runRef.current?.id === targetRunId) adopt(updated, false);
+      } catch (ex) {
+        if (runRef.current?.id === targetRunId) {
+          if (editHistoryRef.current === stack) {
+            editHistoryRef.current = prevStack;
+            setEditHistory(prevStack);
+          }
+          setHistoryError({
+            runId: targetRunId,
+            message: `Couldn't undo “${item.label}”: ${ex instanceof ApiError || ex instanceof Error ? ex.message : String(ex)}`,
+          });
+        }
+      }
+    });
+  }, [queueReview, adopt]);
 
   const handleRedo = useCallback(async () => {
     const active = runRef.current;
     if (!active) return;
-    const { stack, item } = redoHistory(editHistory);
-    if (!item) return;
-    setEditHistory(stack);
-    try {
-      const updated = await api.review(active.id, [item.op]);
-      if (runRef.current?.id === active.id) adopt(updated, false);
-    } catch {
-      // keep stack state safely if server rejected
-    }
-  }, [editHistory, adopt]);
+    const targetRunId = active.id;
+    await queueReview(targetRunId, async () => {
+      if (runRef.current?.id !== targetRunId) return;
+      const prevStack = editHistoryRef.current;
+      const { stack, item } = redoHistory(prevStack);
+      if (!item) return;
+      editHistoryRef.current = stack;
+      setEditHistory(stack);
+      setHistoryError((prev) => (prev?.runId === targetRunId ? null : prev));
+      try {
+        const updated = await api.review(targetRunId, [item.op]);
+        if (runRef.current?.id === targetRunId) adopt(updated, false);
+      } catch (ex) {
+        if (runRef.current?.id === targetRunId) {
+          if (editHistoryRef.current === stack) {
+            editHistoryRef.current = prevStack;
+            setEditHistory(prevStack);
+          }
+          setHistoryError({
+            runId: targetRunId,
+            message: `Couldn't redo “${item.label}”: ${ex instanceof ApiError || ex instanceof Error ? ex.message : String(ex)}`,
+          });
+        }
+      }
+    });
+  }, [queueReview, adopt]);
 
   const confirmLeaveDirty = useCallback(
     () => !hasUnsavedDrafts(drafts) || window.confirm(`You have ${dirtyCount(drafts)} unsaved draft edit(s). Switch runs and discard them?`),
@@ -550,19 +608,29 @@ export default function Studio() {
   );
 
   const openSearchLocation = useCallback(
-    (targetRunId: string, loc: SearchMatchLocation) => {
+    (targetRunId: string, loc: SearchMatchLocation): boolean => {
       if (shown && shown.id === targetRunId) {
-        setPageIndex(loc.page);
-        setSelectedLine(loc.line_id);
-        setSelectedWord({ line: loc.line_id, word: loc.word_index });
+        const targetPage = shown.pages[loc.page] ? loc.page : 0;
+        const pageLines = shown.pages[targetPage]?.lines ?? [];
+        const targetLineId =
+          loc.line_id != null && pageLines.some((l) => l.id === loc.line_id)
+            ? loc.line_id
+            : lowest(pageLines)?.id ?? null;
+        setPageIndex(targetPage);
+        setSelectedLine(targetLineId);
+        setSelectedWord(
+          loc.line_id != null && targetLineId === loc.line_id && loc.word_index != null
+            ? { line: targetLineId, word: loc.word_index }
+            : null,
+        );
         setHot(null);
         setFocusToken((n) => n + 1);
         setRevealInViewer((n) => n + 1);
         setRevealInPanel((n) => n + 1);
         setTab('transcript');
-        return;
+        return true;
       }
-      if (!confirmLeaveDirty()) return;
+      if (!confirmLeaveDirty()) return false;
       pendingJumpRef.current = {
         runId: targetRunId,
         page: loc.page,
@@ -571,6 +639,7 @@ export default function Studio() {
       };
       setTab('transcript');
       navigate(`/studio/runs/${targetRunId}`);
+      return true;
     },
     [shown, confirmLeaveDirty, navigate],
   );
@@ -740,6 +809,21 @@ export default function Studio() {
         </div>
       )}
 
+      {historyError && historyError.runId === shown?.id && (
+        <div className="banner" role="alert">
+          <CircleAlert aria-hidden />
+          <p>{historyError.message}</p>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Dismiss error"
+            onClick={() => setHistoryError(null)}
+          >
+            <X aria-hidden />
+          </button>
+        </div>
+      )}
+
       <div className="studio-grid">
         <aside className="panel panel-left" aria-label="Input and pipeline settings">
           <InputPanel
@@ -797,7 +881,7 @@ export default function Studio() {
           id="studio-main"
           className="panel panel-center"
           aria-label="Document viewer"
-          style={page ? ({ '--doc-aspect': (page.height / page.width).toFixed(3) } as React.CSSProperties) : undefined}
+          style={page && page.width > 0 ? ({ '--doc-aspect': (page.height / page.width).toFixed(3) } as React.CSSProperties) : undefined}
         >
           <Viewer
             page={page}
@@ -913,6 +997,7 @@ export default function Studio() {
                         onPushHistory={handlePushHistory}
                         onUndo={() => void handleUndo()}
                         onRedo={() => void handleRedo()}
+                        onQueueReview={queueReview}
                       />
                     )}
                     {tab === 'review' && (
@@ -926,6 +1011,7 @@ export default function Studio() {
                         drafts={drafts}
                         onDraftChange={handleDraftChange}
                         onPushHistory={handlePushHistory}
+                        onQueueReview={queueReview}
                       />
                     )}
                     {tab === 'engines' && (
@@ -994,7 +1080,14 @@ export default function Studio() {
         onClose={() => setHistoryOpen(false)}
         currentId={shown?.id ?? null}
         onOpenRun={(id) => {
-          if (id === shown?.id || confirmLeaveDirty()) navigate(`/studio/runs/${id}`);
+          if (id === shown?.id) {
+            pendingJumpRef.current = null;
+            return true;
+          }
+          if (!confirmLeaveDirty()) return false;
+          pendingJumpRef.current = null;
+          navigate(`/studio/runs/${id}`);
+          return true;
         }}
         onOpenLocation={openSearchLocation}
         onDeleted={(id) => {

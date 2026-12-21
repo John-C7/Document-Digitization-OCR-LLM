@@ -32,13 +32,16 @@ export function WordInspector({
   onClose,
 }: WordInspectorProps) {
   const [localDrafts, setLocalDrafts] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [savingFor, setSavingFor] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ runId: string; message: string } | null>(null);
   const runIdRef = useRef(run.id);
 
   useEffect(() => {
     runIdRef.current = run.id;
   }, [run.id]);
+
+  const saving = savingFor === run.id;
+  const error = errorState?.runId === run.id ? errorState.message : null;
 
   const page = run.pages[pageIndex];
   const li = page ? page.lines.findIndex((l) => l.id === lineId) : -1;
@@ -105,17 +108,17 @@ export function WordInspector({
   const runSave = async (op: ReviewOp, label: string, clearDraftOnSuccess = true) => {
     if (!onSaveWord || saving) return;
     const targetRunId = run.id;
-    setSaving(true);
-    setError(null);
+    setSavingFor(targetRunId);
+    setErrorState((prev) => (prev?.runId === targetRunId ? null : prev));
     try {
       await onSaveWord(op, label, inverseOp);
       if (runIdRef.current !== targetRunId) return;
       if (clearDraftOnSuccess) setDraftValue(null);
     } catch (ex) {
       if (runIdRef.current !== targetRunId) return;
-      setError(ex instanceof Error ? ex.message : String(ex));
+      setErrorState({ runId: targetRunId, message: ex instanceof Error ? ex.message : String(ex) });
     } finally {
-      if (runIdRef.current === targetRunId) setSaving(false);
+      setSavingFor((prev) => (prev === targetRunId ? null : prev));
     }
   };
 

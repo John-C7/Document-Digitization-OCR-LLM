@@ -9,6 +9,7 @@ const GROUPS: { title: string; keys: [string, string][] }[] = [
       ['Ctrl/⌘ Shift F', 'find in this document'],
       ['Ctrl/⌘ Z', 'undo last edit'],
       ['Ctrl/⌘ Shift Z', 'redo last edit'],
+      ['Ctrl/⌘ Y', 'redo last edit'],
       ['?', 'this list'],
     ],
   },

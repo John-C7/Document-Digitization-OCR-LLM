@@ -106,6 +106,27 @@ def test_evaluate_multilingual_readiness() -> None:
     assert r_kn["experimental"] is True
     assert "crnn" not in r_kn["recommended_engines"]
 
+    # NFD decomposed accented Latin ("cafe\u0301") must normalize to NFC and exclude crnn
+    pages_nfd = [{"lines": [{"text": "cafe\u0301"}]}]
+    r_nfd = multilingual.evaluate_multilingual_readiness(pages_nfd)
+    assert r_nfd["experimental"] is True
+    assert "crnn" not in r_nfd["recommended_engines"]
+
+    # Math symbols × (U+00D7) and ÷ (U+00F7) stay non-experimental and are not counted as script chars
+    for text, expected_script in (("Page 2116 × 2016 px", "Latin"), ("10 ÷ 2 = 5", "Unknown")):
+        r_math = multilingual.evaluate_multilingual_readiness([{"lines": [{"text": text}]}])
+        assert r_math["primary_script"] == expected_script
+        assert r_math["experimental"] is False
+        assert "crnn" in r_math["recommended_engines"]
+    det_mul = multilingual.detect_scripts("× ÷")
+    assert det_mul["total_script_chars"] == 0
+    assert det_mul["primary_script"] == "Unknown"
+
+    # Devanagari danda । and Arabic comma ، are punctuation and not counted as script chars
+    det_punct = multilingual.detect_scripts("। ،")
+    assert det_punct["total_script_chars"] == 0
+    assert det_punct["primary_script"] == "Unknown"
+
 
 @pytest.mark.parametrize(
     "sample_text",

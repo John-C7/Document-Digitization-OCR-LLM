@@ -17,6 +17,7 @@ import re
 import tempfile
 import threading
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 from . import find, review
@@ -33,7 +34,10 @@ MAX_LIMIT = 200
 MAX_LEXICAL_LOCATIONS = 20
 MAX_SEMANTIC_LOCATIONS = 5
 _TRIGRAM_MIN_OVERLAP = 0.25
+# In-process lock (single-worker assumption); external run.json edits are reconciled via mtime_ns/size.
 _LOCK = threading.RLock()
+# Parsed index cache keyed by str(index_path) -> (st_mtime_ns, st_size, docs)
+_INDEX_CACHE: dict[str, tuple[int, int, dict[str, dict]]] = {}
 
 
 def _index_path(runs_dir: Path) -> Path:
@@ -44,13 +48,14 @@ def _tokenize(folded_text: str) -> list[str]:
     return [tok for tok in _TOKEN_RE.findall(folded_text) if tok]
 
 
-def _char_trigrams(token: str) -> set[str]:
+@lru_cache(maxsize=4096)
+def _char_trigrams(token: str) -> frozenset[str]:
     if len(token) < 3:
-        return {token} if token else set()
-    return {token[i:i + 3] for i in range(len(token) - 2)}
+        return frozenset({token}) if token else frozenset()
+    return frozenset(token[i:i + 3] for i in range(len(token) - 2))
 
 
-def _dice(a: set[str], b: set[str]) -> float:
+def _dice(a: set[str] | frozenset[str], b: set[str] | frozenset[str]) -> float:
     if not a or not b:
         return 0.0
     return (2.0 * len(a & b)) / (len(a) + len(b))
@@ -153,39 +158,71 @@ def extract_document_entry(run: dict) -> dict:
     }
 
 
+def _run_stat(run_file: Path) -> tuple[int, int] | None:
+    try:
+        st = run_file.stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def _stamp_entry(entry: dict, st: tuple[int, int] | None) -> dict:
+    if st is not None:
+        entry["_run_mtime_ns"], entry["_run_size"] = st
+    return entry
+
+
 def _load_index_unlocked(runs_dir: Path) -> dict[str, dict] | None:
     path = _index_path(runs_dir)
-    if not path.exists():
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        _INDEX_CACHE.pop(key, None)
         return None
+    cached = _INDEX_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        _INDEX_CACHE.pop(key, None)
         return None
     if not isinstance(raw, dict) or raw.get("version") != _SCHEMA_VERSION:
+        _INDEX_CACHE.pop(key, None)
         return None
     docs = raw.get("docs")
     if not isinstance(docs, dict):
+        _INDEX_CACHE.pop(key, None)
         return None
     valid: dict[str, dict] = {}
     for k, v in docs.items():
         if isinstance(k, str) and _ID.match(k) and isinstance(v, dict) and v.get("id") == k:
             valid[k] = v
+    _INDEX_CACHE[key] = (st.st_mtime_ns, st.st_size, valid)
     return valid
 
 
 def _save_index_unlocked(runs_dir: Path, docs: dict[str, dict]) -> None:
     runs_dir = Path(runs_dir)
     runs_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = _index_path(runs_dir)
     payload = json.dumps({"version": _SCHEMA_VERSION, "docs": docs}, ensure_ascii=False)
     fd, tmp_name = tempfile.mkstemp(dir=runs_dir, prefix=".search_index-", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(payload)
-        tmp.replace(_index_path(runs_dir))
+        tmp.replace(idx_path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    key = str(idx_path)
+    try:
+        st = idx_path.stat()
+        _INDEX_CACHE[key] = (st.st_mtime_ns, st.st_size, docs)
+    except OSError:
+        _INDEX_CACHE.pop(key, None)
 
 
 def _disk_run_files(runs_dir: Path) -> dict[str, Path]:
@@ -196,11 +233,12 @@ def _disk_run_files(runs_dir: Path) -> dict[str, Path]:
         if not _ID.match(child.name):
             continue
         try:
-            if not child.is_dir():
+            if child.is_symlink() or not child.is_dir():
                 continue
             run_file = child / "run.json"
-            if run_file.is_file():
-                found[child.name] = run_file
+            if run_file.is_symlink() or not run_file.is_file():
+                continue
+            found[child.name] = run_file
         except OSError:
             continue
     return found
@@ -221,39 +259,55 @@ def _load_run_file(run_file: Path, expected_id: str) -> dict | None:
 def _rebuild_unlocked(runs_dir: Path) -> dict[str, dict]:
     docs: dict[str, dict] = {}
     for run_id, run_file in _disk_run_files(runs_dir).items():
+        st = _run_stat(run_file)
         run = _load_run_file(run_file, run_id)
         if run is None:
             continue
         try:
-            docs[run_id] = extract_document_entry(run)
+            docs[run_id] = _stamp_entry(extract_document_entry(run), st)
         except (KeyError, TypeError, ValueError):
             continue
     if runs_dir.exists():
         _save_index_unlocked(runs_dir, docs)
+    else:
+        _INDEX_CACHE.pop(str(_index_path(runs_dir)), None)
     return docs
 
 
 def _reconcile_unlocked(runs_dir: Path) -> dict[str, dict]:
     if not runs_dir.exists():
+        _INDEX_CACHE.pop(str(_index_path(runs_dir)), None)
         return {}
     disk = _disk_run_files(runs_dir)
-    docs = _load_index_unlocked(runs_dir)
-    if docs is None:
+    loaded = _load_index_unlocked(runs_dir)
+    if loaded is None:
         return _rebuild_unlocked(runs_dir)
+    docs = dict(loaded)
     disk_ids = set(disk.keys())
     idx_ids = set(docs.keys())
-    if disk_ids == idx_ids:
-        return docs
     changed = False
     for stale in idx_ids - disk_ids:
         docs.pop(stale, None)
         changed = True
-    for missing in sorted(disk_ids - idx_ids):
-        run = _load_run_file(disk[missing], missing)
+    for run_id in sorted(disk_ids):
+        run_file = disk[run_id]
+        st = _run_stat(run_file)
+        existing = docs.get(run_id)
+        if (
+            existing is not None
+            and st is not None
+            and existing.get("_run_mtime_ns") == st[0]
+            and existing.get("_run_size") == st[1]
+        ):
+            continue
+        run = _load_run_file(run_file, run_id)
         if run is None:
+            if run_id in docs:
+                docs.pop(run_id, None)
+                changed = True
             continue
         try:
-            docs[missing] = extract_document_entry(run)
+            docs[run_id] = _stamp_entry(extract_document_entry(run), st)
             changed = True
         except (KeyError, TypeError, ValueError):
             continue
@@ -268,11 +322,14 @@ def index_run(runs_dir: Path, run: dict) -> None:
     if not isinstance(run_id, str) or not _ID.match(run_id):
         raise InputError(f"Invalid run id for search index: {run_id!r}.")
     runs_dir = Path(runs_dir)
+    run_file = runs_dir / run_id / "run.json"
+    st = _run_stat(run_file) if run_file.is_file() and not run_file.is_symlink() else None
+    entry = _stamp_entry(extract_document_entry(run), st)
     with _LOCK:
-        docs = _load_index_unlocked(runs_dir)
-        if docs is None:
-            docs = {}
-        docs[run_id] = extract_document_entry(run)
+        # Missing/corrupt index loads safely as None; subsequent _reconcile_unlocked() self-heals other runs.
+        loaded = _load_index_unlocked(runs_dir)
+        docs = dict(loaded) if loaded is not None else {}
+        docs[run_id] = entry
         _save_index_unlocked(runs_dir, docs)
 
 
@@ -280,9 +337,10 @@ def remove_run(runs_dir: Path, run_id: str) -> None:
     """Remove a deleted run from the persistent search index."""
     runs_dir = Path(runs_dir)
     with _LOCK:
-        docs = _load_index_unlocked(runs_dir)
-        if docs is None or run_id not in docs:
+        loaded = _load_index_unlocked(runs_dir)
+        if loaded is None or run_id not in loaded:
             return
+        docs = dict(loaded)
         docs.pop(run_id, None)
         _save_index_unlocked(runs_dir, docs)
 
@@ -320,6 +378,9 @@ def _word_char_spans(words: list[dict]) -> list[tuple[int, int, dict]]:
 
 def _lexical_match(entry: dict, q: str, needle: str) -> tuple[float, int, dict | None, list[dict]]:
     if not needle:
+        return 0.0, 0, None, []
+    folded_doc = entry.get("folded_text")
+    if isinstance(folded_doc, str) and needle not in folded_doc:
         return 0.0, 0, None, []
 
     locations: list[dict] = []
@@ -372,7 +433,7 @@ def _lexical_match(entry: dict, q: str, needle: str) -> tuple[float, int, dict |
     return score, hits, match, locations
 
 
-def _semantic_locations(entry: dict, q_tokens: list[str], q_trigrams: list[set[str]]) -> list[dict]:
+def _semantic_locations(entry: dict, q_tokens: list[str], q_trigrams: list[frozenset[str]]) -> list[dict]:
     scored_lines: list[tuple[float, dict, list[dict], int, int]] = []
     q_set = set(q_tokens)
 
@@ -460,7 +521,7 @@ def _build_idf(all_docs: dict[str, dict]) -> dict[str, float]:
     return {term: math.log((n_docs + 1) / (count + 1)) + 1.0 for term, count in df.items()}
 
 
-def _semantic_score(entry: dict, q_tokens: list[str], q_trigrams: list[set[str]],
+def _semantic_score(entry: dict, q_tokens: list[str], q_trigrams: list[frozenset[str]],
                     idf: dict[str, float], n_docs: int) -> float:
     if not q_tokens:
         return 0.0
@@ -593,6 +654,11 @@ def search_collection(
         raise InputError(f"limit must be an integer between 1 and {MAX_LIMIT}.")
     norm_from = _validate_date(date_from, "date_from")
     norm_to = _validate_date(date_to, "date_to")
+    if norm_from and norm_to:
+        from_cmp = norm_from if len(norm_from) > 10 else f"{norm_from}T00:00:00"
+        to_cmp = norm_to if len(norm_to) > 10 else f"{norm_to}T23:59:59"
+        if from_cmp > to_cmp:
+            raise InputError("date_from must not be after date_to.")
     if min_conf is not None:
         if isinstance(min_conf, bool) or not isinstance(min_conf, (int, float)) or not math.isfinite(float(min_conf)):
             raise InputError("min_conf must be a finite number between 0.0 and 1.0.")
@@ -602,7 +668,7 @@ def search_collection(
 
     runs_dir = Path(runs_dir)
     with _LOCK:
-        all_docs = _reconcile_unlocked(runs_dir)
+        all_docs = dict(_reconcile_unlocked(runs_dir))
 
     candidates = [
         entry for entry in all_docs.values()
@@ -628,9 +694,14 @@ def search_collection(
         return {"query": q, "mode": mode, "total_indexed": len(all_docs), "results": results}
 
     needle = find.fold(q)[0]
-    q_tokens = _tokenize(needle)
-    q_trigrams = [_char_trigrams(t) for t in q_tokens]
-    idf = _build_idf(all_docs) if mode in ("semantic", "hybrid") else {}
+    if mode in ("semantic", "hybrid"):
+        q_tokens = _tokenize(needle)
+        q_trigrams = [_char_trigrams(t) for t in q_tokens]
+        idf = _build_idf(all_docs)
+    else:
+        q_tokens = []
+        q_trigrams = []
+        idf = {}
     n_docs = len(all_docs)
 
     results: list[dict] = []

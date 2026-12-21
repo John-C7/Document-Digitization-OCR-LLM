@@ -65,8 +65,8 @@ function canJump(loc: SourceLocation | undefined): boolean {
 export function ExtractTab({ run, onRun, onJumpLocation }: Props) {
   const runIdRef = useRef(run.id);
   const [includeTables, setIncludeTables] = useState(true);
-  const [templates, setTemplates] = useState<CustomFieldSpec[]>([]);
-  const [filterType, setFilterType] = useState<FilterType>('all');
+  const [templatesState, setTemplatesState] = useState<{ runId: string; items: CustomFieldSpec[] } | null>(null);
+  const [filterState, setFilterState] = useState<{ runId: string; type: FilterType }>({ runId: run.id, type: 'all' });
   const [busyExtractFor, setBusyExtractFor] = useState<string | null>(null);
   const [busyField, setBusyField] = useState<{ runId: string; fieldId: string } | null>(null);
   const [editing, setEditing] = useState<{ runId: string; fieldId: string; value: string } | null>(null);
@@ -76,6 +76,12 @@ export function ExtractTab({ run, onRun, onJumpLocation }: Props) {
     runIdRef.current = run.id;
   }, [run.id]);
 
+  const templates = useMemo(
+    () => (templatesState?.runId === run.id ? templatesState.items : (run.extraction?.custom_specs ?? [])),
+    [templatesState, run.id, run.extraction?.custom_specs],
+  );
+  const filterType: FilterType = filterState.runId === run.id ? filterState.type : 'all';
+  const setFilterType = (type: FilterType) => setFilterState({ runId: run.id, type });
   const busyExtract = busyExtractFor === run.id;
   const busyFieldId = busyField?.runId === run.id ? busyField.fieldId : null;
   const editingFieldId = editing?.runId === run.id ? editing.fieldId : null;
@@ -112,15 +118,18 @@ export function ExtractTab({ run, onRun, onJumpLocation }: Props) {
   }, [extraction, filterType]);
 
   const addTemplate = () => {
-    setTemplates((prev) => [...prev, { label: '', pattern: '', field_type: 'custom' }]);
+    setTemplatesState({ runId: run.id, items: [...templates, { label: '', pattern: '', field_type: 'custom' }] });
   };
 
   const updateTemplate = (idx: number, patch: Partial<CustomFieldSpec>) => {
-    setTemplates((prev) => prev.map((t, i) => (i === idx ? { ...t, ...patch } : t)));
+    setTemplatesState({
+      runId: run.id,
+      items: templates.map((t, i) => (i === idx ? { ...t, ...patch } : t)),
+    });
   };
 
   const removeTemplate = (idx: number) => {
-    setTemplates((prev) => prev.filter((_, i) => i !== idx));
+    setTemplatesState({ runId: run.id, items: templates.filter((_, i) => i !== idx) });
   };
 
   const runExtraction = async () => {
@@ -327,21 +336,34 @@ export function ExtractTab({ run, onRun, onJumpLocation }: Props) {
                     </div>
 
                     {isEditing ? (
-                      <div className="field-edit-row">
+                      <form
+                        className="field-edit-row"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!editValue.trim() || isBusy) return;
+                          void verifyField(field, 'edited', editValue.trim());
+                        }}
+                      >
                         <input
                           type="text"
                           value={editValue}
+                          maxLength={500}
                           onChange={(e) => setEditing({ runId: run.id, fieldId: field.field_id, value: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditing(null);
+                            }
+                          }}
                           aria-label={`Edit value for ${field.label}`}
                           disabled={isBusy}
                           autoFocus
                         />
                         <div className="field-actions">
                           <button
-                            type="button"
+                            type="submit"
                             className="btn btn-primary btn-small"
-                            disabled={isBusy}
-                            onClick={() => void verifyField(field, 'edited', editValue)}
+                            disabled={isBusy || !editValue.trim()}
                           >
                             {isBusy ? <LoaderCircle className="spin" aria-hidden /> : <Check aria-hidden />} Save
                           </button>
@@ -354,7 +376,7 @@ export function ExtractTab({ run, onRun, onJumpLocation }: Props) {
                             Cancel
                           </button>
                         </div>
-                      </div>
+                      </form>
                     ) : (
                       <>
                         <div className="field-value">{activeValue || <em className="hint">(empty)</em>}</div>

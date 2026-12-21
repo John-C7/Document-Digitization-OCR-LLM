@@ -131,6 +131,19 @@ export function Viewer(props: Props) {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  // allow Escape to exit CSS fallback fullscreen even when .viewport isn't focused
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape' && !document.fullscreenElement) {
+        e.preventDefault();
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen]);
+
   const toggleFullscreen = useCallback(() => {
     const el = viewerRef.current;
     if (!el) return;
@@ -397,7 +410,7 @@ export function Viewer(props: Props) {
           <button
             type="button"
             aria-pressed={heatmapOn}
-            onClick={() => onOverlays({ ...overlays, heatmap: !heatmapOn, enabled: true })}
+            onClick={() => onOverlays({ ...overlays, heatmap: !heatmapOn, ...(!heatmapOn ? { enabled: true } : {}) })}
             disabled={!page}
             title="Toggle confidence/risk heatmap overlay"
           >
@@ -521,13 +534,8 @@ export function Viewer(props: Props) {
                 />
                 <div
                   className="compare-divider"
-                  style={{ left: `${split}%` }}
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label="Drag to adjust comparison split"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(split)}
+                  style={{ left: `${split}%`, transform: `scaleX(${view.s > 0 ? 1 / view.s : 1})` }}
+                  aria-hidden="true"
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     draggingSplit.current = e.pointerId;
@@ -550,7 +558,11 @@ export function Viewer(props: Props) {
                     }
                   }}
                 >
-                  <span className="compare-handle" aria-hidden="true" />
+                  <span
+                    className="compare-handle"
+                    style={{ transform: `scaleY(${view.s > 0 ? 1 / view.s : 1})` }}
+                    aria-hidden="true"
+                  />
                 </div>
               </>
             ) : (

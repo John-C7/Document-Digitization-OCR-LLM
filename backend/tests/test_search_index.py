@@ -315,6 +315,79 @@ def test_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(InputError):
         search_index.search_collection(tmp_path, "ok", min_conf=-0.1)
     with pytest.raises(InputError):
+        search_index.search_collection(tmp_path, "ok", min_conf=float("nan"))
+    with pytest.raises(InputError):
+        search_index.search_collection(tmp_path, "ok", min_conf=float("inf"))
+    with pytest.raises(InputError):
+        search_index.search_collection(tmp_path, "ok", date_from="2026-12-23", date_to="2026-12-22")
+    with pytest.raises(InputError):
+        search_index.search_collection(tmp_path, "ok", date_from="2026-12-22T15:00:00", date_to="2026-12-22T09:00:00")
+    with pytest.raises(InputError):
         search_index.search_collection(tmp_path, "x" * 101)
     with pytest.raises(InputError):
         search_index.index_run(tmp_path, {"id": "not-hex", "pages": []})
+
+
+def test_external_run_modification_reconciled(tmp_path: Path) -> None:
+    import os
+
+    r1 = _make_run(
+        "0000000000aa",
+        "mutable.png",
+        [_line(0, "Original phrase", [_word("Original", [0, 0, 60, 20]), _word("phrase", [70, 0, 120, 20])])],
+    )
+    run_file = _write_run(tmp_path, r1)
+    search_index.rebuild_index(tmp_path)
+
+    res1 = search_index.search_collection(tmp_path, "Original", mode="lexical")
+    assert len(res1["results"]) == 1
+    assert "_run_mtime_ns" not in res1["results"][0]
+    assert "_run_size" not in res1["results"][0]
+
+    # Externally modify run.json with new content and ensure mtime_ns advances
+    old_st = run_file.stat()
+    r1_mod = _make_run(
+        "0000000000aa",
+        "mutable.png",
+        [_line(0, "Updated content here", [
+            _word("Updated", [0, 0, 60, 20]),
+            _word("content", [70, 0, 120, 20]),
+            _word("here", [130, 0, 170, 20]),
+        ])],
+    )
+    run_file.write_text(json.dumps(r1_mod, ensure_ascii=False), encoding="utf-8")
+    os.utime(run_file, ns=(old_st.st_atime_ns, old_st.st_mtime_ns + 1_000_000_000))
+
+    assert search_index.search_collection(tmp_path, "Original", mode="lexical")["results"] == []
+    res2 = search_index.search_collection(tmp_path, "Updated", mode="lexical")
+    assert len(res2["results"]) == 1
+    assert res2["results"][0]["id"] == "0000000000aa"
+
+
+def test_limit_truncation_and_multiline_lexical_hit(tmp_path: Path) -> None:
+    for i in range(4):
+        rid = f"0000000000b{i}"
+        r = _make_run(
+            rid,
+            f"doc_{i}.png",
+            [
+                _line(0, "Hello alpha", [_word("Hello", [0, 0, 40, 20]), _word("alpha", [50, 0, 90, 20])]),
+                _line(1, "beta world", [_word("beta", [0, 30, 40, 50]), _word("world", [50, 30, 90, 50])]),
+            ],
+            created_at=f"2026-12-20T10:0{i}:00",
+        )
+        _write_run(tmp_path, r)
+    search_index.rebuild_index(tmp_path)
+
+    # limit truncation
+    limited = search_index.search_collection(tmp_path, "", limit=2)
+    assert limited["total_indexed"] == 4
+    assert len(limited["results"]) == 2
+
+    # Multi-line lexical phrase spans line 0 ("alpha") and line 1 ("beta")
+    ml = search_index.search_collection(tmp_path, "alpha beta", mode="lexical", limit=2)
+    assert len(ml["results"]) == 2
+    hit = ml["results"][0]
+    assert hit["locations"] == []
+    assert hit["match"]["hit"] == "alpha beta"
+    assert hit["hits"] == 1

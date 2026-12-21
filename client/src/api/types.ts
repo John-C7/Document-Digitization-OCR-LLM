@@ -197,10 +197,10 @@ export interface ExtractionResult {
 
 export interface SearchMatchLocation {
   page: number;
-  line_id: number;
+  line_id: number | null;
   li: number;
-  word_index: number;
-  last_word: number;
+  word_index: number | null;
+  last_word: number | null;
   box: Box | null;
   text: string;
   snippet: { before: string; hit: string; after: string };

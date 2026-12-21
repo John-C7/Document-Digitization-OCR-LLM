@@ -126,3 +126,29 @@ def test_scripts_endpoint_latin_and_kannada(client):
     assert kbody["primary_script"] == "Kannada"
     assert kbody["experimental"] is True
     assert any(item["engine"] == "crnn" for item in kbody["excluded_engines"])
+
+
+def test_scripts_endpoint_uses_reviewed_final_text(client):
+    run = _make_sample_run(client)
+    rid = run["id"]
+
+    # Raw OCR line is Latin, but reviewer edits words to Kannada (Rule 9: One final text)
+    orig_words = run["pages"][0]["lines"][0]["words"]
+    assert orig_words
+    rev = client.post(
+        f"/api/runs/{rid}/review",
+        json={
+            "ops": [
+                {"page": 0, "line": run["pages"][0]["lines"][0]["id"], "word": i, "action": "edit", "text": "ಕನ್ನಡ" if i % 2 == 0 else "ದಾಖಲೆ"}
+                for i in range(len(orig_words))
+            ]
+        },
+    )
+    assert rev.status_code == 200
+
+    res = client.get(f"/api/runs/{rid}/scripts")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["primary_script"] == "Kannada"
+    assert body["experimental"] is True
+    assert any(item["engine"] == "crnn" for item in body["excluded_engines"])

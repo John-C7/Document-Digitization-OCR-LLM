@@ -10,8 +10,8 @@ interface Props {
   open: boolean;
   onClose: () => void;
   currentId: string | null;
-  onOpenRun: (id: string) => void;
-  onOpenLocation?: (runId: string, loc: SearchMatchLocation) => void;
+  onOpenRun: (id: string) => boolean | void;
+  onOpenLocation?: (runId: string, loc: SearchMatchLocation) => boolean | void;
   onDeleted: (id: string) => void;
 }
 
@@ -102,6 +102,7 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
   // runs still in progress on the server (spec 009), e.g. after a reload
   useEffect(() => {
     if (!open) return;
+    const ac = new AbortController();
     let stop = false;
     let timer = 0;
     let had = false;
@@ -112,13 +113,14 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
           if (stop) return;
           setActive(a);
           if (a.length) timer = window.setTimeout(tick, 1500);
-          else if (had) load(query.current); // the last one finished: show it in the list
+          else if (had) load(query.current, ac.signal); // the last one finished: show it in the list
           had = a.length > 0;
         })
         .catch(() => undefined);
     void tick();
     return () => {
       stop = true;
+      ac.abort();
       window.clearTimeout(timer);
     };
   }, [open, load]);
@@ -243,7 +245,15 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
             <LoaderCircle className="spin inline-icon" aria-hidden /> Loading…
           </p>
         )}
-        {runs && runs.length === 0 && <p className="empty-note">{q.trim() ? `No run contains “${q.trim()}”.` : 'No runs yet.'}</p>}
+        {runs && runs.length === 0 && (
+          <p className="empty-note">
+            {q.trim()
+              ? `No run contains “${q.trim()}”.`
+              : useCollectionSearch
+                ? 'No runs match these filters.'
+                : 'No runs yet.'}
+          </p>
+        )}
         {runs && runs.length > 0 && (
           <ul className="history-list">
             {runs.map((r) => (
@@ -252,8 +262,7 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
                   type="button"
                   className="history-open"
                   onClick={() => {
-                    onOpenRun(r.id);
-                    onClose();
+                    if (onOpenRun(r.id) !== false) onClose();
                   }}
                   aria-current={r.id === currentId ? 'true' : undefined}
                 >
@@ -285,12 +294,11 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
                   <div className="history-locations" aria-label="Match locations">
                     {r.locations.slice(0, 3).map((loc, idx) => (
                       <button
-                        key={`${r.id}-${loc.page}-${loc.line_id}-${loc.word_index}-${idx}`}
+                        key={`${r.id}-${loc.page}-${loc.line_id ?? 'x'}-${loc.word_index ?? 'x'}-${idx}`}
                         type="button"
                         className="btn btn-small btn-quiet"
                         onClick={() => {
-                          onOpenLocation(r.id, loc);
-                          onClose();
+                          if (onOpenLocation(r.id, loc) !== false) onClose();
                         }}
                       >
                         Page {loc.page + 1} · Line {loc.li + 1}

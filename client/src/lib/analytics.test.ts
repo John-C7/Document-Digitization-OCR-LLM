@@ -42,6 +42,22 @@ describe('confidenceHistogram', () => {
     const total = bins.reduce((acc, b) => acc + b.count, 0);
     expect(total).toBe(6);
   });
+
+  it('skips words with non-finite confidence values', () => {
+    const run = makeRun([
+      [
+        [
+          ['valid', 0.85],
+          ['nan', Number.NaN],
+          ['inf', Number.POSITIVE_INFINITY],
+          ['ninf', Number.NEGATIVE_INFINITY],
+        ],
+      ],
+    ]);
+    const bins = confidenceHistogram(run, 10);
+    expect(bins[8]).toMatchObject({ count: 1, flaggedCount: 0 });
+    expect(bins.reduce((acc, b) => acc + b.count, 0)).toBe(1);
+  });
 });
 
 describe('engineDisagreementMatrix', () => {
@@ -226,6 +242,29 @@ describe('perPageAnalysis', () => {
     expect(rows[1].flaggedRate).toBe(0);
     expect(rows[1].peakMemKb).toBeNull();
   });
+
+  it('divides meanConf by finite confidence count and returns null when none are finite', () => {
+    const run = makeRun([
+      [
+        [
+          ['a', 0.4],
+          ['b', Number.NaN],
+          ['c', 0.8],
+        ],
+      ],
+      [
+        [
+          ['x', Number.NaN],
+          ['y', Number.POSITIVE_INFINITY],
+        ],
+      ],
+    ]);
+    const rows = perPageAnalysis(run);
+    expect(rows[0].words).toBe(3);
+    expect(rows[0].meanConf).toBeCloseTo(0.6, 6);
+    expect(rows[1].words).toBe(2);
+    expect(rows[1].meanConf).toBeNull();
+  });
 });
 
 describe('buildNamedExperiments', () => {
@@ -321,10 +360,45 @@ describe('buildNamedExperiments', () => {
     };
     const rows = buildNamedExperiments(withAdaptive, 'iam');
     expect(rows.some((r) => !r.measured && r.name === 'Adaptive ROVER')).toBe(false);
+    const adaptiveMeasured = rows.find((r) => r.id === 'adaptive_rover');
+    expect(adaptiveMeasured).toMatchObject({
+      id: 'adaptive_rover',
+      name: 'Adaptive ROVER',
+      category: 'research',
+      measured: true,
+      cer: 0.07,
+      wer: 0.25,
+      cerNorm: 0.05,
+      werNorm: 0.18,
+      items: 100,
+    });
 
     const emptyRows = buildNamedExperiments(null, 'iam');
     expect(emptyRows).toHaveLength(4);
     expect(emptyRows.every((r) => !r.measured && r.cer === null)).toBe(true);
+  });
+
+  it('emits measured rows for all adaptive research configs recorded in d.systems', () => {
+    const withAll: EvalResults = {
+      ...sampleEval,
+      datasets: {
+        iam: {
+          ...sampleEval.datasets.iam,
+          systems: {
+            ...sampleEval.datasets.iam.systems,
+            adaptive_rover: { cer: 0.07, wer: 0.25, cer_norm: 0.05, wer_norm: 0.18, ref_chars: 1000, ref_words: 200, items: 100 },
+            adaptive_rover_preprocessing: { cer: 0.068, wer: 0.24, cer_norm: 0.049, wer_norm: 0.17, ref_chars: 1000, ref_words: 200, items: 100 },
+            adaptive_rover_llm: { cer: 0.065, wer: 0.23, cer_norm: 0.047, wer_norm: 0.16, ref_chars: 1000, ref_words: 200, items: 100 },
+            adaptive_rover_vlm: { cer: 0.062, wer: 0.22, cer_norm: 0.045, wer_norm: 0.15, ref_chars: 1000, ref_words: 200, items: 100 },
+          },
+        },
+      },
+    };
+    const rows = buildNamedExperiments(withAll, 'iam');
+    expect(rows.filter((r) => !r.measured)).toHaveLength(0);
+    for (const id of ['adaptive_rover', 'adaptive_rover_preprocess', 'adaptive_rover_llm', 'adaptive_rover_vlm']) {
+      expect(rows.find((r) => r.id === id)?.measured).toBe(true);
+    }
   });
 });
 

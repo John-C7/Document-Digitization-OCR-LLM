@@ -76,7 +76,7 @@
 .prov-badge.bundled {
   background: color-mix(in srgb, var(--conf-mid) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
-  color: var(--conf-mid);
+  color: color-mix(in srgb, var(--conf-mid) 68%, var(--ink));
 }
 
 /* KPI grid */
@@ -231,7 +231,8 @@
 .heatmap-n {
   display: block;
   font-size: 0.68rem;
-  color: var(--muted);
+  color: var(--ink);
+  opacity: 0.85;
 }
 
 /* Latency bars */
