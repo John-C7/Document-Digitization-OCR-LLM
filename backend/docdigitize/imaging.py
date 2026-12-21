@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from . import security
 from .errors import InputError
 
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/tiff", "image/bmp"}
@@ -30,38 +31,96 @@ def _to_rgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
-def decode(data: bytes, filename: str, *, max_pages: int, max_side: int) -> list[np.ndarray]:
+def decode(
+    data: bytes,
+    filename: str,
+    *,
+    max_pages: int,
+    max_side: int,
+    strict_page_limit: bool = False,
+    max_pixels: int = 40_000_000,
+    max_dimension: int = 16_000,
+) -> list[np.ndarray]:
     """Bytes of an image or a PDF -> one BGR array per page, upright, longest side <= max_side."""
-    if data[:5] == b"%PDF-":
-        pages = _decode_pdf(data, max_pages)
+    limits = security.UploadLimits(
+        max_upload_bytes=max(len(data), 1),
+        max_pdf_pages=max_pages,
+        max_image_pixels=max_pixels,
+        max_image_dimension=max_dimension,
+    )
+    safe_name, kind = security.validate_upload(data, filename, limits=limits)
+    if kind == "pdf":
+        pages = _decode_pdf(
+            data,
+            max_pages,
+            strict_page_limit=strict_page_limit,
+            max_pixels=max_pixels,
+            max_dimension=max_dimension,
+        )
     else:
         try:
-            im = Image.open(io.BytesIO(data))
-            transparency = im.info.get("transparency")
-            im = ImageOps.exif_transpose(im)  # phone photos store rotation in EXIF, not in the pixels
-            if transparency is not None and "transparency" not in im.info:
-                im.info["transparency"] = transparency
-            im = _to_rgb(im)
+            with Image.open(io.BytesIO(data)) as raw_im:
+                transparency = raw_im.info.get("transparency")
+                im = ImageOps.exif_transpose(raw_im)  # phone photos store rotation in EXIF, not in the pixels
+                if transparency is not None and "transparency" not in im.info:
+                    im.info["transparency"] = transparency
+                im = _to_rgb(im)
         except Exception as ex:  # PIL raises many types for corrupt or unsupported files
-            raise InputError(f"Couldn't read {filename!r} as an image or PDF ({type(ex).__name__}).") from ex
+            raise InputError(f"Couldn't read {safe_name!r} as an image or PDF ({type(ex).__name__}).") from ex
         pages = [cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)]
     return [_limit(p, max_side) for p in pages]
 
 
-def _decode_pdf(data: bytes, max_pages: int) -> list[np.ndarray]:
+def _decode_pdf(
+    data: bytes,
+    max_pages: int,
+    *,
+    strict_page_limit: bool = False,
+    max_pixels: int = 40_000_000,
+    max_dimension: int = 16_000,
+) -> list[np.ndarray]:
     import pypdfium2 as pdfium
 
+    render_scale = 200 / 72  # 200 dpi: enough for handwriting, small enough for CPU
     try:
         pdf = pdfium.PdfDocument(data)
     except Exception as ex:
         raise InputError("Couldn't open the PDF. Is it password-protected or damaged?") from ex
-    if len(pdf) == 0:
-        raise InputError("The PDF has no pages.")
-    out = []
-    for i in range(min(len(pdf), max_pages)):
-        bitmap = pdf[i].render(scale=200 / 72)  # 200 dpi: enough for handwriting, small enough for CPU
-        out.append(cv2.cvtColor(np.asarray(_to_rgb(bitmap.to_pil())), cv2.COLOR_RGB2BGR))
-    return out
+    try:
+        page_count = len(pdf)
+        if page_count == 0:
+            raise InputError("The PDF has no pages.")
+        if strict_page_limit and page_count > max_pages:
+            raise InputError(f"The PDF has {page_count} pages, exceeding the limit of {max_pages}.")
+        out = []
+        for i in range(min(page_count, max_pages)):
+            page = None
+            bitmap = None
+            try:
+                page = pdf[i]
+                width_pt, height_pt = page.get_size()
+                security.validate_pdf_dimensions(
+                    width_pt,
+                    height_pt,
+                    render_scale,
+                    max_pixels=max_pixels,
+                    max_dim=max_dimension,
+                )
+                bitmap = page.render(scale=render_scale)
+                out.append(cv2.cvtColor(np.asarray(_to_rgb(bitmap.to_pil())), cv2.COLOR_RGB2BGR))
+            except InputError:
+                raise
+            except Exception as ex:
+                raise InputError(f"Couldn't render PDF page {i + 1} ({type(ex).__name__}).") from ex
+            finally:
+                if bitmap is not None and hasattr(bitmap, "close"):
+                    bitmap.close()
+                if page is not None and hasattr(page, "close"):
+                    page.close()
+        return out
+    finally:
+        if hasattr(pdf, "close"):
+            pdf.close()
 
 
 def _limit(img: np.ndarray, max_side: int) -> np.ndarray:
@@ -482,7 +541,7 @@ def preprocess(bgr: np.ndarray, opts: PreprocessOptions) -> Prepared:
     else:
         color = working
 
-    gray_d = _to_gray(color)
+    gray_d = gray0 if color is bgr else _to_gray(color)
     if opts.denoise or (opts.adaptive and quality.noise_sigma > 15.0):
         denoised = denoise_conservative(gray_d)
         applied_stages.append("denoise")

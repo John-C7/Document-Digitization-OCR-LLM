@@ -22,6 +22,7 @@ from xml.sax.saxutils import escape, quoteattr
 from PIL import Image
 
 from .review import final_lines, final_words
+from .security import neutralize_csv_cell
 
 PAGE_NS = "http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15"
 
@@ -136,7 +137,7 @@ def to_tables_csv(run: dict) -> str:
                 buf.write("\n")
             first = False
             for row in grid:
-                writer.writerow(row)
+                writer.writerow([neutralize_csv_cell(cell) for cell in row])
     return buf.getvalue()
 
 
@@ -170,6 +171,41 @@ def to_json(run: dict) -> str:
     return json.dumps(run, indent=1, ensure_ascii=False)
 
 
+def _clamp_box(box, w: int, h: int) -> tuple[int, int, int, int]:
+    max_w = max(0, int(w))
+    max_h = max(0, int(h))
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return 0, 0, max_w, max_h
+    vals: list[float] = []
+    for v in box:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            return 0, 0, max_w, max_h
+        vals.append(float(v))
+    x0, y0, x1, y1 = vals
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    cx0 = min(max(0, round(x0)), max_w)
+    cy0 = min(max(0, round(y0)), max_h)
+    cx1 = min(max(cx0, round(x1)), max_w)
+    cy1 = min(max(cy0, round(y1)), max_h)
+    return cx0, cy0, cx1, cy1
+
+
+def _alto_lines(page_index: int, rows, pw: int, ph: int, out: list[str]) -> None:
+    for line, words in rows:
+        x0, y0, x1, y1 = _clamp_box(line["box"], pw, ph)
+        out.append(f'          <TextLine ID="p{page_index}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
+        for n, (wi, w, text) in enumerate(words):
+            bx0, by0, bx1, by1 = _clamp_box(w.get("box") or line["box"], pw, ph)
+            out.append(f'            <String ID="p{page_index}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
+                       f'HPOS="{bx0}" VPOS="{by0}" WIDTH="{bx1 - bx0}" HEIGHT="{by1 - by0}" WC="{w["conf"]:.3f}"/>')
+            if n < len(words) - 1:
+                out.append("            <SP/>")
+        out.append("          </TextLine>")
+
+
 def to_alto(run: dict) -> str:
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            '<alto xmlns="http://www.loc.gov/standards/alto/ns-v4#" '
@@ -182,8 +218,9 @@ def to_alto(run: dict) -> str:
            "</processingSoftware></ocrProcessingStep></OCRProcessing>",
            "  </Description>", "  <Layout>"]
     for p in run["pages"]:
-        out.append(f'    <Page ID="p{p["index"]}" PHYSICAL_IMG_NR="{p["index"] + 1}" WIDTH="{p["width"]}" HEIGHT="{p["height"]}">')
-        out.append(f'      <PrintSpace HPOS="0" VPOS="0" WIDTH="{p["width"]}" HEIGHT="{p["height"]}">')
+        pw, ph = p["width"], p["height"]
+        out.append(f'    <Page ID="p{p["index"]}" PHYSICAL_IMG_NR="{p["index"] + 1}" WIDTH="{pw}" HEIGHT="{ph}">')
+        out.append(f'      <PrintSpace HPOS="0" VPOS="0" WIDTH="{pw}" HEIGHT="{ph}">')
         rows = list(_final_word_rows(run, p))
         regions = _ordered_regions(p)
         if regions:
@@ -195,45 +232,18 @@ def to_alto(run: dict) -> str:
                     continue
                 for line, _ in r_rows:
                     used_lids.add(line["id"])
-                rx0, ry0, rx1, ry1 = _safe_region_box(r.get("box"), p["width"], p["height"])
+                rx0, ry0, rx1, ry1 = _safe_region_box(r.get("box"), pw, ph)
                 out.append(f'        <TextBlock ID={quoteattr(r["id"])} HPOS="{rx0}" VPOS="{ry0}" WIDTH="{rx1 - rx0}" HEIGHT="{ry1 - ry0}">')
-                for line, words in r_rows:
-                    x0, y0, x1, y1 = line["box"]
-                    out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
-                    for n, (wi, w, text) in enumerate(words):
-                        bx = w.get("box") or line["box"]
-                        out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
-                                   f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
-                        if n < len(words) - 1:
-                            out.append("            <SP/>")
-                    out.append("          </TextLine>")
+                _alto_lines(p["index"], r_rows, pw, ph, out)
                 out.append("        </TextBlock>")
             leftover = [(line, words) for line, words in rows if line["id"] not in used_lids]
             if leftover:
                 out.append(f'        <TextBlock ID="p{p["index"]}_b0">')
-                for line, words in leftover:
-                    x0, y0, x1, y1 = line["box"]
-                    out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
-                    for n, (wi, w, text) in enumerate(words):
-                        bx = w.get("box") or line["box"]
-                        out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
-                                   f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
-                        if n < len(words) - 1:
-                            out.append("            <SP/>")
-                    out.append("          </TextLine>")
+                _alto_lines(p["index"], leftover, pw, ph, out)
                 out.append("        </TextBlock>")
-        else:
+        elif rows:
             out.append(f'        <TextBlock ID="p{p["index"]}_b0">')
-            for line, words in rows:
-                x0, y0, x1, y1 = line["box"]
-                out.append(f'          <TextLine ID="p{p["index"]}_l{line["id"]}" HPOS="{x0}" VPOS="{y0}" WIDTH="{x1 - x0}" HEIGHT="{y1 - y0}">')
-                for n, (wi, w, text) in enumerate(words):
-                    bx = w.get("box") or line["box"]
-                    out.append(f'            <String ID="p{p["index"]}_l{line["id"]}_w{wi}" CONTENT={quoteattr(text)} '
-                               f'HPOS="{bx[0]}" VPOS="{bx[1]}" WIDTH="{bx[2] - bx[0]}" HEIGHT="{bx[3] - bx[1]}" WC="{w["conf"]:.3f}"/>')
-                    if n < len(words) - 1:
-                        out.append("            <SP/>")
-                out.append("          </TextLine>")
+            _alto_lines(p["index"], rows, pw, ph, out)
             out.append("        </TextBlock>")
         out += ["      </PrintSpace>", "    </Page>"]
     out += ["  </Layout>", "</alto>"]

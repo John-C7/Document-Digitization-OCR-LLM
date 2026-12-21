@@ -32,28 +32,35 @@ class Job:
     page: int = 0
     cancel: threading.Event = field(default_factory=threading.Event)
 
+    def is_cancelled(self) -> bool:
+        return self.cancel.is_set()
+
     def check(self) -> None:
-        if self.cancel.is_set():
+        if self.is_cancelled():
             raise Cancelled(self.run_id)
 
     def progress(self, stage: str, status: str, details: dict) -> None:
         """The pipeline's progress callback: remembers where the run is, and stops it if asked."""
         if status == "start":
             self.check()
-            self.stage, self.page = stage, details.get("page", self.page)
+            with _lock:
+                self.stage = stage
+                self.page = details.get("page", self.page)
 
     def acquire(self) -> None:
         """Wait for the CPU, waking up to notice a cancel while waiting."""
         while not slot.acquire(timeout=0.1):
             self.check()
-        if self.cancel.is_set():
+        if self.is_cancelled():
             slot.release()
             self.check()
-        self.state = "running"
+        with _lock:
+            self.state = "running"
 
     def view(self) -> dict:
-        return {"run_id": self.run_id, "name": self.name, "state": self.state, "stage": self.stage,
-                "page": self.page, "pages": self.pages}
+        with _lock:
+            return {"run_id": self.run_id, "name": self.name, "state": self.state, "stage": self.stage,
+                    "page": self.page, "pages": self.pages}
 
 
 def register(run_id: str, name: str, pages: int) -> Job:
@@ -79,5 +86,9 @@ def cancel(run_id: str) -> bool:
 
 def active() -> list[dict]:
     with _lock:
-        jobs = list(_jobs.values())
-    return [j.view() for j in sorted(jobs, key=lambda j: j.state != "running")]
+        views = [
+            {"run_id": j.run_id, "name": j.name, "state": j.state, "stage": j.stage,
+             "page": j.page, "pages": j.pages}
+            for j in _jobs.values()
+        ]
+    return sorted(views, key=lambda v: v["state"] != "running")

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 3 (AI Safety, Performance, Batch Reliability & Security) - 2026-12-22
+
+### Added
+- **Selective VLM fallback (`vlm.py`, `api.py`):** Tiered decision policy (`ensemble` → `contextual` → `vlm_fallback` → `vlm_accepted`/`human_review`), `FallbackPolicy`, `select_difficult_regions()`, `crop_region_jpeg()`, `validate_vlm_response()`, `run_selective_vlm()`, cost/token tracking, `local_only`/`cloud_consent` guards, and `POST /api/runs/{run_id}/vlm-fallback`.
+- **Safer LLM correction & audit trail (`correct.py`, `api.py`):** `mode="disabled"`, `strategy="votes_only"`, `locked_words` protection for human-reviewed words (constrained & free modes), `enforce_with_audit()` with structured provenance and rejection reasons (`human_reviewed`, `unflagged_word`, `unauthorized_insertion`, `not_in_ocr_votes`, `number_or_date_protected`, `proper_noun_protected`, `grammar_rewrite_rejected`), truncation detection (`MAX_TOKENS`, `length`, incomplete JSON), configurable `max_retries`/`timeout_s`, and secret redaction.
+- **Performance profiling & caching (`profiling.py`, `pipeline.py`, `config.py`):** `StageProfiler`, `BoundedResultCache`, `make_cache_key()`, `benchmark_cold_vs_warm()`, `max_ocr_workers` concurrency cap, and optional `RunOptions.profile`.
+- **Reliable batch processing (`batch.py`, `jobs.py`, `api.py`):** Persistent atomic `BatchStore` with SHA-256 deduplication, per-file failure isolation, cooperative cancellation, `retry_failed()`, `resume_batch()`, `json`/`csv`/`txt` export, and `/api/batches*` endpoints; synchronized `Job` state/stage/page access and `Job.is_cancelled()`.
+- **Upload security hardening (`security.py`, `imaging.py`, `api.py`, `config.py`):** Magic-byte `detect_file_type()`, `sanitize_filename()`, decompression-bomb-safe header-only `validate_upload()`, `validate_pdf_dimensions()`, `safe_temp_dir()`, `redact_secrets()`, `purge_expired_runs()`, and PDF resource cleanup.
+- **API & export completions:** Exposed `detector`, `crop_pad`, `analyze_structure`, `detect_tables`, `max_workers`, and `profile` options; added `GET /api/runs/{run_id}/export/csv`.
+- **TypeScript contract (`client/src/api/types.ts`):** Added optional types for `CorrectionAuditEntry`, `BatchJob`, `VLMFallbackResult`, and new `Health.limits` / `RunOptions` fields.
+
+### Fixed
+- Padded short engine hypothesis lists in `pipeline.py` to prevent `IndexError`; added NFC Unicode normalization on hypotheses/tokens.
+- Added `runs.cleanup_partial()` and cancellation checks between `save_pages()` and `save()` to avoid orphaned partial run directories.
+- Clamped ALTO XML `<TextLine>`/`<String>` boxes to page bounds and suppressed empty `<TextBlock>` elements in `export.py`.
+- Redacted raw pipeline error messages, guarded warm-up thread per engine, and resolved `client_dist` before SPA path containment checks.
+- Reused `gray0` in `imaging.preprocess()` when no geometric warp was applied.
+
 ## [Unreleased] - Phase 2 (Structure, Tables & Evaluation Rigor) - 2026-12-22
 
 ### Added

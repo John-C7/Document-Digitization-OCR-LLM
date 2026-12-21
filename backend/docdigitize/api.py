@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, engines, export, find, jobs, review, runs
+from . import __version__, batch, engines, export, find, jobs, review, runs, security, vlm
 from .config import DEFAULT_WEIGHTS, settings
 from .correct import PRESETS, CorrectionRequest, correct
 from .errors import InputError, NotFound
@@ -37,18 +37,41 @@ from .pipeline import RunOptions, run_page
 log = logging.getLogger("docdigitize.api")
 
 
+_batch_stores: dict[str, batch.BatchStore] = {}
+_batch_stores_lock = threading.Lock()
+
+
+def _batch_store() -> batch.BatchStore:
+    root = (settings.runs_dir / "batches").resolve()
+    key = str(root)
+    with _batch_stores_lock:
+        store = _batch_stores.get(key)
+        if store is None:
+            store = batch.BatchStore(root)
+            _batch_stores[key] = store
+        return store
+
+
+def _warm_up_engines() -> None:
+    for name, eng in engines.REGISTRY.items():
+        if DEFAULT_WEIGHTS.get(name, 1.0) <= 0.0:
+            continue
+        try:
+            eng.ensure_loaded()
+        except Exception:  # never stop warming remaining engines
+            log.exception("warm-up failed for engine %s", name)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.runs_dir.mkdir(parents=True, exist_ok=True)
+    if settings.run_retention_days > 0:
+        try:
+            security.purge_expired_runs(settings.runs_dir, settings.run_retention_days)
+        except Exception:
+            log.exception("expired-run retention purge failed")
     if settings.warm_up:  # load models in the background so the first run doesn't wait 30 s
-        threading.Thread(
-            target=lambda: [
-                e.ensure_loaded()
-                for name, e in engines.REGISTRY.items()
-                if DEFAULT_WEIGHTS.get(name, 1.0) > 0.0
-            ],
-            daemon=True,
-        ).start()
+        threading.Thread(target=_warm_up_engines, daemon=True).start()
     yield
 
 
@@ -79,7 +102,13 @@ def health() -> dict:
             "llm": {"provider": settings.llm_provider, "gemini_key_configured": bool(settings.gemini_api_key),
                     "gemini_model": settings.gemini_model, "openai_base_url": settings.openai_base_url,
                     "openai_model": settings.openai_model or None},
-            "limits": {"max_upload_mb": settings.max_upload_mb, "max_pdf_pages": settings.max_pdf_pages}}
+            "limits": {"max_upload_mb": settings.max_upload_mb, "max_pdf_pages": settings.max_pdf_pages,
+                       "max_batch_files": settings.max_batch_files,
+                       "max_batch_mb": settings.max_batch_mb,
+                       "max_image_pixels": settings.max_image_pixels,
+                       "max_image_dimension": settings.max_image_dimension,
+                       "require_cloud_consent": settings.require_cloud_consent,
+                       "max_ocr_workers": settings.max_ocr_workers}}
 
 
 @app.get("/api/samples")
@@ -106,23 +135,56 @@ def _options(raw: str | None) -> RunOptions:
         o = json.loads(raw) if raw else {}
     except json.JSONDecodeError as ex:
         raise InputError("options must be JSON") from ex
-    pre = o.get("preprocess") or {}
+    if not isinstance(o, dict):
+        raise InputError("options must be a JSON object")
+    pre = o.get("preprocess")
+    if pre is None:
+        pre = {}
+    elif not isinstance(pre, dict):
+        raise InputError("preprocess must be a JSON object")
     if pre.get("binarization", "sauvola") not in ("sauvola", "otsu"):
         raise InputError("binarization must be sauvola or otsu")
+    raw_weights = o.get("weights")
+    if raw_weights is None:
+        raw_weights = {}
+    elif not isinstance(raw_weights, dict):
+        raise InputError("weights must be a JSON object")
     weights = dict(DEFAULT_WEIGHTS)
-    for k, v in (o.get("weights") or {}).items():
+    for k, v in raw_weights.items():
         if k in weights:
-            if not isinstance(v, (int, float)) or not 0 <= v <= 5:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 5:
                 raise InputError(f"weight for {k} must be a number from 0 to 5")
             weights[k] = float(v)
-    chosen = [e for e in (o.get("engines") or list(DEFAULT_WEIGHTS)) if e in engines.REGISTRY]
+    raw_engines = o.get("engines")
+    if raw_engines is None:
+        engine_list = list(DEFAULT_WEIGHTS)
+    elif isinstance(raw_engines, list) and all(isinstance(x, str) for x in raw_engines):
+        engine_list = list(dict.fromkeys(raw_engines))
+    else:
+        raise InputError("engines must be a list of engine names")
+    chosen = [e for e in engine_list if e in engines.REGISTRY]
     if not chosen:
         raise InputError("Pick at least one engine.")
+    detector = o.get("detector", "auto")
+    if detector not in ("auto", "paddle", "htr", "projection"):
+        raise InputError("detector must be auto, paddle, htr, or projection")
+    crop_pad = o.get("crop_pad", 4)
+    if isinstance(crop_pad, bool) or not isinstance(crop_pad, int) or not 0 <= crop_pad <= 64:
+        raise InputError("crop_pad must be an integer from 0 to 64")
+    max_workers = o.get("max_workers")
+    if max_workers is not None and (isinstance(max_workers, bool) or not isinstance(max_workers, int) or not 1 <= max_workers <= 8):
+        raise InputError("max_workers must be an integer from 1 to 8")
     return RunOptions(preprocess=PreprocessOptions(deskew=bool(pre.get("deskew", True)),
                                                    normalize_illumination=bool(pre.get("normalize_illumination", True)),
                                                    binarization=pre.get("binarization", "sauvola")),
                       engines=chosen, weights=weights,
-                      run_zero_weight=bool(o.get("run_zero_weight", False)))
+                      run_zero_weight=bool(o.get("run_zero_weight", False)),
+                      detector=detector,
+                      crop_pad=crop_pad,
+                      analyze_structure=bool(o.get("analyze_structure", True)),
+                      detect_tables=bool(o.get("detect_tables", False)),
+                      max_workers=max_workers,
+                      profile=bool(o.get("profile", False)))
 
 
 @app.post("/api/runs")
@@ -130,10 +192,18 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
                      options: str | None = Form(None), ground_truth: str | None = Form(None)):
     opts = _options(options)
     if file is not None and file.filename:
-        data = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
-        if len(data) > settings.max_upload_mb * 1024 * 1024:
+        max_bytes = settings.max_upload_mb * 1024 * 1024
+        data = await file.read(max_bytes + 1)
+        if len(data) > max_bytes:
             raise InputError(f"The file is over {settings.max_upload_mb} MB.")
-        name, kind, sid = file.filename, "upload", None
+        limits = security.UploadLimits(
+            max_upload_bytes=max_bytes,
+            max_pdf_pages=settings.max_pdf_pages,
+            max_image_pixels=settings.max_image_pixels,
+            max_image_dimension=settings.max_image_dimension,
+        )
+        name, _ = security.validate_upload(data, file.filename, limits=limits)
+        kind, sid = "upload", None
     elif sample_id:
         if sample_id not in SAMPLES:
             raise NotFound("No such sample.")
@@ -144,8 +214,15 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
             ground_truth = gt_file.read_text(encoding="utf-8")
     else:
         raise InputError("Upload an image or PDF, or choose a sample.")
-    pages_bgr = await run_in_threadpool(decode, data, name, max_pages=settings.max_pdf_pages,
-                                        max_side=settings.max_side_px)
+    pages_bgr = await run_in_threadpool(
+        decode,
+        data,
+        name,
+        max_pages=settings.max_pdf_pages,
+        max_side=settings.max_side_px,
+        max_pixels=settings.max_image_pixels,
+        max_dimension=settings.max_image_dimension,
+    )
     gt = runs.check_ground_truth(ground_truth or "") or None
     run_id = runs.new_id()
     events: queue.Queue = queue.Queue()
@@ -166,16 +243,22 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
             pages = [run_page(i, img, opts, emit, cancel_check=job.check) for i, img in enumerate(pages_bgr)]
             job.check()
             runs.save_pages(run_id, pages)
+            job.check()
             run = runs.build(run_id, name, kind, sid, opts, pages, time.perf_counter() - t, gt)
+            job.check()
             runs.save(run)
             events.put({"type": "result", "run": run})
         except jobs.Cancelled:
+            runs.cleanup_partial(run_id)
             events.put({"type": "cancelled", "run_id": run_id})
         except InputError as ex:
-            events.put({"type": "error", "status": 422, "error": str(ex)})
+            runs.cleanup_partial(run_id)
+            events.put({"type": "error", "status": 422, "error": security.redact_secrets(str(ex))})
         except Exception as ex:  # report, don't hang the stream
+            runs.cleanup_partial(run_id)
             log.exception("run %s failed", run_id)
-            events.put({"type": "error", "status": 500, "error": f"The pipeline failed: {type(ex).__name__}: {ex}"})
+            msg = security.redact_secrets(f"The pipeline failed: {type(ex).__name__}: {ex}")
+            events.put({"type": "error", "status": 500, "error": msg})
         finally:
             if acquired:
                 jobs.slot.release()
@@ -237,12 +320,28 @@ def page_image(run_id: str, index: int, stage: str):
                         headers={"Cache-Control": "max-age=31536000, immutable"})
 
 
+def _validate_api_model(v: str, provider: str) -> str:
+    if ".." in v or v.startswith("/") or "\\" in v:
+        raise ValueError("model must not contain path traversal sequences")
+    effective = (provider or settings.llm_provider).strip().lower()
+    if effective == "gemini" and v:
+        cleaned = v.removeprefix("models/")
+        if "/" in cleaned:
+            raise ValueError("Gemini model name must not contain '/'")
+    return v
+
+
 class CorrectBody(BaseModel):
-    mode: str = Field("constrained", pattern="^(constrained|free)$")
+    mode: str = Field("constrained", pattern="^(constrained|free|disabled)$")
     preset: str = "standard"
     provider: str = Field("", pattern="^(|gemini|openai)$")
     model: str = Field("", max_length=100, pattern=r"^[A-Za-z0-9_.:/\-]*$")
     vision: bool = False
+    strategy: str = Field("default", pattern="^(default|votes_only)$")
+    local_only: bool = False
+    cloud_consent: bool | None = None
+    max_retries: int | None = Field(None, ge=0, le=5)
+    timeout_s: float | None = Field(None, gt=0, le=300)
 
     @field_validator("model")
     @classmethod
@@ -252,11 +351,7 @@ class CorrectBody(BaseModel):
         return v
 
     def model_post_init(self, __context) -> None:
-        effective = self.provider or settings.llm_provider
-        if effective == "gemini" and self.model:
-            cleaned = self.model.removeprefix("models/")
-            if "/" in cleaned:
-                raise ValueError("Gemini model name must not contain '/'")
+        _validate_api_model(self.model, self.provider)
 
 
 def _lines_of(page: dict) -> list[ConsensusLine]:
@@ -277,41 +372,142 @@ def _lines_of(page: dict) -> list[ConsensusLine]:
                     support=w["support"],
                     box=tuple(w["box"]) if w.get("box") is not None else None,
                     flagged=w.get("flagged", False),
+                    raw_confs=w.get("raw_confs") or {},
+                    agreement=w.get("agreement"),
+                    calibrated_conf=w.get("calibrated_conf"),
+                    flag_reasons=list(w.get("flag_reasons") or []),
+                    risk_score=float(w.get("risk_score", 0.0)),
                 )
                 for w in line["words"]
             ],
             text=line["text"],
             conf=line["conf"],
+            region_id=line.get("region_id"),
+            reading_order=line.get("reading_order"),
         )
         for line in page["lines"]
     ]
 
 
+def _locked_words_by_page(run: dict) -> dict[int, set[tuple[int, int]]]:
+    decisions = (run.get("review") or {}).get("decisions") or {}
+    locked: dict[int, set[tuple[int, int]]] = {}
+    for key in decisions:
+        parts = key.split(":")
+        if len(parts) != 3:
+            continue
+        try:
+            p_idx, l_id, w_idx = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        locked.setdefault(p_idx, set()).add((l_id, w_idx))
+    return locked
+
+
 @app.post("/api/runs/{run_id}/correct")
 def correct_run(run_id: str, body: CorrectBody, x_gemini_key: str | None = Header(None)) -> dict:
     run = runs.load(run_id)
-    req = CorrectionRequest(mode=body.mode, preset=body.preset, provider=body.provider, model=body.model,
-                            vision=body.vision, api_key=(x_gemini_key or "").strip())
+    locked_by_page = _locked_words_by_page(run)
     t = time.perf_counter()
-    pages, diffs, total = {}, {}, {"changed_words": 0, "flagged_words": 0, "reverted": 0}
+    pages, diffs, audits, rejected_reasons = {}, {}, {}, {}
+    total = {"changed_words": 0, "flagged_words": 0, "reverted": 0}
     notes, provider, model = [], None, None
+    api_key = (x_gemini_key or "").strip()
     for p in run["pages"]:
+        req = CorrectionRequest(
+            mode=body.mode,
+            preset=body.preset,
+            provider=body.provider,
+            model=body.model,
+            vision=body.vision,
+            api_key=api_key,
+            max_retries=body.max_retries,
+            timeout_s=body.timeout_s,
+            local_only=body.local_only,
+            cloud_consent=body.cloud_consent,
+            strategy=body.strategy,
+            locked_words=locked_by_page.get(p["index"]) or None,
+        )
         image = runs.page_image(run_id, p["index"], "deskewed").read_bytes() if body.vision else None
         res = correct(_lines_of(p), req, image)
         pages[str(p["index"])] = res["lines"]
         diffs[str(p["index"])] = res["diff"]
+        audits[str(p["index"])] = res.get("audit", [])
+        for reason, count in (res.get("rejected_reasons") or {}).items():
+            rejected_reasons[reason] = rejected_reasons.get(reason, 0) + count
         for k in total:
             total[k] += res[k]
         provider, model = res["provider"] or provider, res["model"] or model
         if res["note"]:
             notes.append(res["note"])
     run["correction"] = {"mode": body.mode, "preset": body.preset, "provider": provider, "model": model,
-                         "vision": body.vision, "pages": pages, "diffs": diffs, **total,
+                         "vision": body.vision, "strategy": body.strategy, "pages": pages, "diffs": diffs,
+                         "audit": audits, "rejected_reasons": rejected_reasons, **total,
                          "notes": notes, "seconds": round(time.perf_counter() - t, 2),
                          "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
     runs.rescore(run)
     runs.save(run)
     return run
+
+
+class VLMFallbackBody(BaseModel):
+    provider: str = Field("", pattern="^(|gemini|openai)$")
+    model: str = Field("", max_length=100, pattern=r"^[A-Za-z0-9_.:/\-]*$")
+    local_only: bool = False
+    cloud_consent: bool = False
+    tier_normal_min_conf: float = Field(0.75, ge=0.0, le=1.0)
+    tier_vlm_below_conf: float = Field(0.50, ge=0.0, le=1.0)
+    min_risk_score: float = Field(0.55, ge=0.0, le=1.0)
+    max_crops_per_page: int = Field(10, ge=0, le=50)
+    crop_pad: int = Field(8, ge=0, le=64)
+    timeout_s: float = Field(30.0, gt=0, le=300)
+    max_retries: int = Field(2, ge=0, le=5)
+
+    @field_validator("model")
+    @classmethod
+    def _reject_traversal(cls, v: str) -> str:
+        if ".." in v or v.startswith("/") or "\\" in v:
+            raise ValueError("model must not contain path traversal sequences")
+        return v
+
+    def model_post_init(self, __context) -> None:
+        _validate_api_model(self.model, self.provider)
+
+
+@app.post("/api/runs/{run_id}/vlm-fallback")
+def vlm_fallback_run(run_id: str, body: VLMFallbackBody, x_gemini_key: str | None = Header(None)) -> dict:
+    import cv2
+    import numpy as np
+
+    run = runs.load(run_id)
+    policy = vlm.FallbackPolicy(
+        tier_normal_min_conf=body.tier_normal_min_conf,
+        tier_vlm_below_conf=body.tier_vlm_below_conf,
+        min_risk_score=body.min_risk_score,
+        max_crops_per_page=body.max_crops_per_page,
+        crop_pad=body.crop_pad,
+        provider=body.provider,
+        model=body.model,
+        local_only=body.local_only,
+        cloud_consent=body.cloud_consent,
+        timeout_s=body.timeout_s,
+        max_retries=body.max_retries,
+    )
+    effective_provider = (policy.provider or settings.llm_provider).strip().lower()
+    api_key = (x_gemini_key or "").strip() if effective_provider == "gemini" else ""
+    page_results: dict[str, dict] = {}
+    for p in run["pages"]:
+        try:
+            img_path = runs.page_image(run_id, p["index"], "deskewed")
+        except NotFound:
+            img_path = runs.page_image(run_id, p["index"], "original")
+        buf = np.frombuffer(img_path.read_bytes(), dtype=np.uint8)
+        page_bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if page_bgr is None:
+            raise InputError(f"Couldn't decode saved image for page {p['index']}.")
+        res = vlm.run_selective_vlm(_lines_of(p), page_bgr, policy, api_key=api_key)
+        page_results[str(p["index"])] = vlm.vlm_result_to_dict(res)
+    return {"run_id": run_id, "pages": page_results}
 
 
 @app.delete("/api/runs/{run_id}/correct")
@@ -366,15 +562,155 @@ def score_run(run_id: str, body: ScoreBody) -> dict:
     return run
 
 
+def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check) -> str:
+    opts = _options(json.dumps(raw_opts) if raw_opts else None)
+    pages_bgr = decode(
+        data,
+        filename,
+        max_pages=settings.max_pdf_pages,
+        max_side=settings.max_side_px,
+        max_pixels=settings.max_image_pixels,
+        max_dimension=settings.max_image_dimension,
+    )
+    run_id = runs.new_id()
+    job = jobs.register(run_id, filename, len(pages_bgr))
+    acquired = False
+    try:
+        while not jobs.slot.acquire(timeout=0.1):
+            cancel_check()
+            job.check()
+        acquired = True
+        cancel_check()
+        job.check()
+        with jobs._lock:
+            job.state = "running"
+        t = time.perf_counter()
+        pages = [run_page(i, img, opts, job.progress, cancel_check=lambda: (cancel_check(), job.check()))
+                 for i, img in enumerate(pages_bgr)]
+        cancel_check()
+        job.check()
+        runs.save_pages(run_id, pages)
+        run = runs.build(run_id, filename, "upload", None, opts, pages, time.perf_counter() - t, None)
+        cancel_check()
+        job.check()
+        runs.save(run)
+        return run_id
+    except Exception:
+        runs.cleanup_partial(run_id)
+        raise
+    finally:
+        if acquired:
+            jobs.slot.release()
+        jobs.finish(run_id)
+
+
+@app.post("/api/batches", status_code=202)
+async def create_batch(
+    files: list[UploadFile] = File(...),
+    options: str | None = Form(None),
+    dedupe: bool = Form(True),
+) -> dict:
+    if not files:
+        raise InputError("Upload at least one file for batch processing.")
+    if len(files) > settings.max_batch_files:
+        raise InputError(f"Batch exceeds maximum of {settings.max_batch_files} files.")
+    try:
+        opts_dict = json.loads(options) if options else {}
+    except json.JSONDecodeError as ex:
+        raise InputError("options must be JSON") from ex
+    if not isinstance(opts_dict, dict):
+        raise InputError("options must be a JSON object")
+    _options(json.dumps(opts_dict) if opts_dict else None)
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    max_batch_bytes = settings.max_batch_mb * 1024 * 1024
+    limits = security.UploadLimits(
+        max_upload_bytes=max_bytes,
+        max_pdf_pages=settings.max_pdf_pages,
+        max_image_pixels=settings.max_image_pixels,
+        max_image_dimension=settings.max_image_dimension,
+    )
+    payloads: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    for f in files:
+        data = await f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise InputError(f"A file exceeds the {settings.max_upload_mb} MB upload limit.")
+        total_bytes += len(data)
+        if total_bytes > max_batch_bytes:
+            raise InputError(f"Batch exceeds the {settings.max_batch_mb} MB total size limit.")
+        safe_name, _ = security.validate_upload(data, f.filename, limits=limits)
+        payloads.append((safe_name, data))
+    store = _batch_store()
+    bjob = store.create_batch(payloads, options=opts_dict, dedupe=dedupe)
+    cancel_ev = store.reserve_run(bjob.batch_id)
+    try:
+        threading.Thread(
+            target=store.run_batch,
+            args=(bjob.batch_id, _process_batch_file),
+            kwargs={"reserved_event": cancel_ev},
+            daemon=True,
+        ).start()
+    except BaseException:
+        store.release_run(bjob.batch_id, cancel_ev)
+        raise
+    return bjob.to_dict()
+
+
+@app.get("/api/batches")
+def list_batches() -> list[dict]:
+    return _batch_store().list_batches()
+
+
+@app.get("/api/batches/{batch_id}")
+def get_batch(batch_id: str) -> dict:
+    return _batch_store().get_batch(batch_id).to_dict()
+
+
+@app.post("/api/batches/{batch_id}/cancel", status_code=202)
+def cancel_batch(batch_id: str) -> dict:
+    return _batch_store().cancel_batch(batch_id).to_dict()
+
+
+@app.post("/api/batches/{batch_id}/retry", status_code=202)
+def retry_batch(batch_id: str):
+    store = _batch_store()
+    bjob = store.get_batch(batch_id)
+    if store.is_running(batch_id):
+        return JSONResponse({"error": "Batch is already running."}, status_code=409)
+    if not store.has_eligible_items(batch_id, retry_failed_only=True):
+        return bjob.to_dict()
+    try:
+        cancel_ev = store.reserve_run(bjob.batch_id, retry_failed_only=True)
+    except InputError as ex:
+        return JSONResponse({"error": str(ex)}, status_code=409)
+    try:
+        threading.Thread(
+            target=store.retry_failed,
+            args=(bjob.batch_id, _process_batch_file),
+            kwargs={"reserved_event": cancel_ev},
+            daemon=True,
+        ).start()
+    except BaseException:
+        store.release_run(bjob.batch_id, cancel_ev)
+        raise
+    return bjob.to_dict()
+
+
+@app.get("/api/batches/{batch_id}/export/{fmt}")
+def export_batch(batch_id: str, fmt: str):
+    body, media, filename = _batch_store().export_batch(batch_id, fmt=fmt, run_loader=runs.load)
+    return Response(body, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
 EXPORTS = {"txt": "text/plain; charset=utf-8", "md": "text/markdown; charset=utf-8",
            "json": "application/json", "alto": "application/xml", "page": "application/xml",
-           "pdf": "application/pdf"}
+           "pdf": "application/pdf", "csv": "text/csv; charset=utf-8"}
 
 
 @app.get("/api/runs/{run_id}/export/{fmt}")
 def export_run(run_id: str, fmt: str):
     if fmt not in EXPORTS:
-        raise NotFound("Export formats: txt, md, json, alto, page, pdf.")
+        raise NotFound("Export formats: txt, md, json, alto, page, pdf, csv.")
     run = runs.load(run_id)
     stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in run["source"]["name"].rsplit(".", 1)[0])[:60] or "document"
     if fmt == "page":
@@ -390,7 +726,8 @@ def export_run(run_id: str, fmt: str):
             images.append(img_path.read_bytes())
         body: bytes | str = export.to_pdf(run, images)
     else:
-        body = {"txt": export.to_text, "md": export.to_markdown, "json": export.to_json, "alto": export.to_alto}[fmt](run)
+        body = {"txt": export.to_text, "md": export.to_markdown, "json": export.to_json,
+                "alto": export.to_alto, "csv": export.to_tables_csv}[fmt](run)
     ext = "xml" if fmt == "alto" else fmt
     return Response(body, media_type=EXPORTS[fmt],
                     headers={"Content-Disposition": f'attachment; filename="{stem}.{ext}"'})
@@ -405,13 +742,18 @@ def eval_results():
 
 
 if settings.client_dist.exists():
-    app.mount("/assets", StaticFiles(directory=settings.client_dist / "assets"), name="assets")
+    if (settings.client_dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=settings.client_dist / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str):
-        if path.startswith("api/") or not (settings.client_dist / "index.html").exists():
+        if path == "api" or path.startswith("api/") or not (settings.client_dist / "index.html").exists():
             raise NotFound("Not found.")  # unknown API paths stay JSON 404s, never the HTML app
-        f = settings.client_dist / path
-        if path and f.is_file() and settings.client_dist in f.resolve().parents:
+        dist_root = settings.client_dist.resolve()
+        try:
+            f = (dist_root / path).resolve()
+        except (OSError, ValueError):
+            raise NotFound("Not found.") from None
+        if path and f.is_file() and dist_root in f.parents:
             return FileResponse(f)
-        return FileResponse(settings.client_dist / "index.html")
+        return FileResponse(dist_root / "index.html")
