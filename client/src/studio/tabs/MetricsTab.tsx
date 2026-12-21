@@ -1,5 +1,5 @@
 import { CircleAlert, LoaderCircle } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../api/client';
 import type { Run, Score } from '../../api/types';
 import { CerBars } from '../../components/charts/CerBars';
@@ -21,17 +21,30 @@ const COLS: { key: keyof Score; label: string }[] = [
 
 function ScoreForm({ run, onRun, initial, label }: Props & { initial: string; label: string }) {
   const [text, setText] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [busyFor, setBusyFor] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ runId: string; message: string } | null>(null);
+  const runIdRef = useRef(run.id);
+  useEffect(() => {
+    runIdRef.current = run.id;
+  }, [run.id]);
+  const busy = busyFor === run.id;
+  const error = errorState?.runId === run.id ? errorState.message : null;
   const submit = async () => {
-    setBusy(true);
-    setError(null);
+    const targetId = run.id;
+    setBusyFor(targetId);
+    setErrorState((prev) => (prev?.runId === targetId ? null : prev));
     try {
-      onRun(await api.score(run.id, text));
+      const updated = await api.score(targetId, text);
+      if (runIdRef.current === targetId) onRun(updated);
     } catch (ex) {
-      setError(ex instanceof ApiError ? ex.message : ex instanceof Error ? ex.message : String(ex));
+      if (runIdRef.current === targetId) {
+        setErrorState({
+          runId: targetId,
+          message: ex instanceof ApiError ? ex.message : ex instanceof Error ? ex.message : String(ex),
+        });
+      }
     } finally {
-      setBusy(false);
+      setBusyFor((prev) => (prev === targetId ? null : prev));
     }
   };
   return (

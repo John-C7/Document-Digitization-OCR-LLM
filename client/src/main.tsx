@@ -10,6 +10,7 @@ import './styles/tokens.css';
 import './styles/base.css';
 import './styles/page.css';
 import './styles/studio.css';
+import './styles/workspace.css';
 
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';

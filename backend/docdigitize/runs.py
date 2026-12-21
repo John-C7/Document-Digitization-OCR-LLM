@@ -3,6 +3,7 @@ re-corrects, scores and exports. Nothing here leaves the machine."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,12 +13,14 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, find, metrics, review
+from . import __version__, find, metrics, review, search_index
 from .config import settings
 from .engines import statuses as engine_statuses
 from .errors import InputError, NotFound
 from .imaging import encode
 from .pipeline import PageResult, RunOptions
+
+log = logging.getLogger("docdigitize.runs")
 
 _ID = re.compile(r"\A[0-9a-f]{12}\Z")
 STAGES = ("original", "deskewed", "normalized", "enhanced", "binary")
@@ -140,6 +143,10 @@ def save(run: dict) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    try:
+        search_index.index_run(settings.runs_dir, run)
+    except Exception:
+        log.exception("search index update failed for run %s", run["id"])
 
 
 def load(run_id: str) -> dict:
@@ -198,6 +205,10 @@ def delete(run_id: str) -> None:
     if not d.exists():
         raise NotFound("No such run.")
     shutil.rmtree(d)
+    try:
+        search_index.remove_run(settings.runs_dir, run_id)
+    except Exception:
+        log.exception("search index removal failed for run %s", run_id)
 
 
 def check_ground_truth(text: str) -> str:

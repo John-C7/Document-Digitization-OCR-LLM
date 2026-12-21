@@ -1,19 +1,28 @@
-import { Download, Search } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Download, Redo2, Search, Undo2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ExportFormat } from '../../api/client';
-import type { Run } from '../../api/types';
+import type { ReviewOp, Run, Stage } from '../../api/types';
 import { CopyButton } from '../../components/CopyButton';
 import type { WordRef } from '../../components/PageOverlay';
+import { WordInspector } from '../../components/WordInspector';
 import { WordPopover, type Anchor } from '../../components/WordPopover';
 import { confClass, pct } from '../../lib/format';
+import {
+  canRedo,
+  canUndo,
+  dirtyCount,
+  type EditHistoryEntry,
+  type HistoryStack,
+} from '../../lib/history';
 
-const EXPORTS: { fmt: ExportFormat; label: string; title: string }[] = [
+const EXPORTS: { fmt: ExportFormat; label: string; title: string; requiresTables?: boolean }[] = [
   { fmt: 'txt', label: 'TXT', title: 'Plain text' },
   { fmt: 'md', label: 'Markdown', title: 'Markdown' },
   { fmt: 'json', label: 'JSON', title: 'The full run as JSON, with every vote' },
   { fmt: 'alto', label: 'ALTO XML', title: 'ALTO XML with line and word coordinates' },
   { fmt: 'page', label: 'PAGE XML', title: 'PAGE XML for Transkribus or eScriptorium (a zip for several pages)' },
   { fmt: 'pdf', label: 'PDF', title: 'Searchable PDF: the page image with an invisible text layer' },
+  { fmt: 'csv', label: 'Tables CSV', title: 'Detected tables exported as CSV', requiresTables: true },
 ];
 
 interface Props {
@@ -34,6 +43,18 @@ interface Props {
   current?: Set<string>;
   /** Opens the find bar (spec 010); absent while it is open. */
   onFind?: () => void;
+  /** Phase 4 workspace props (all optional for backward compatibility). */
+  selectedWord?: WordRef | null;
+  onSelectWord?: (ref: WordRef | null) => void;
+  onRun?: (run: Run) => void;
+  stage?: Stage;
+  drafts?: Record<string, string>;
+  onDraftChange?: (key: string, text: string | null) => void;
+  history?: HistoryStack<EditHistoryEntry>;
+  onPushHistory?: (entry: EditHistoryEntry) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onQueueReview?: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 export function Summary({ run }: { run: Run }) {
@@ -65,18 +86,43 @@ export function Summary({ run }: { run: Run }) {
 }
 
 export function TranscriptTab(props: Props) {
-  const { run, pageIndex, selectedLine, onSelectLine, hot } = props;
+  const { run, pageIndex, selectedLine, onSelectLine, hot, onRun, onPushHistory, onSelectWord, onQueueReview } = props;
   const page = run.pages[pageIndex];
   // "Final" is what every export writes: the review, then the correction, then the consensus (008)
   const hasFinal = run.correction != null || run.review != null;
   const finalLabel = run.review ? 'Final' : 'Corrected';
   const [view, setView] = useState<'consensus' | 'final'>('final');
+  const [localWord, setLocalWord] = useState<WordRef | null>(null);
   const showFinal = view === 'final' && hasFinal;
   const finals = run.final?.[String(pageIndex)] ?? [];
   const k = (line: number, word: number) => `${pageIndex}:${line}:${word}`;
   const list = useRef<HTMLOListElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
+  const runIdRef = useRef(run.id);
   const [anchor, setAnchor] = useState<Anchor | null>(null);
+
+  useEffect(() => {
+    runIdRef.current = run.id;
+  }, [run.id]);
+
+  const activeWord = props.selectedWord !== undefined ? props.selectedWord : localWord;
+  const setActiveWord = useCallback(
+    (ref: WordRef | null) => {
+      if (onSelectWord) {
+        onSelectWord(ref);
+      } else {
+        setLocalWord(ref);
+      }
+    },
+    [onSelectWord],
+  );
+
+  const drafts = props.drafts ?? {};
+  const unsavedCount = dirtyCount(drafts);
+  const undoEnabled = Boolean(props.onUndo && props.history && canUndo(props.history));
+  const redoEnabled = Boolean(props.onRedo && props.history && canRedo(props.history));
+  const hasTables = run.pages.some((p) => Array.isArray(p.tables) && p.tables.length > 0);
+  const visibleExports = EXPORTS.filter((x) => !x.requiresTables || hasTables);
 
   // scroll the selected line into view when the viewer selected it
   useEffect(() => {
@@ -95,6 +141,47 @@ export function TranscriptTab(props: Props) {
     props.onHot(null);
   };
 
+  const selectWord = (ref: WordRef, focusEdit = false) => {
+    onSelectLine(ref.line);
+    setActiveWord(ref);
+    if (focusEdit) {
+      requestAnimationFrame(() => {
+        document.getElementById('inspector-edit-input')?.focus();
+      });
+    }
+  };
+
+  const handleSaveWord = useCallback(
+    async (op: ReviewOp, label: string, inverse: ReviewOp) => {
+      const targetRunId = run.id;
+      const exec = async () => {
+        if (runIdRef.current !== targetRunId) return;
+        const updated = await api.review(targetRunId, [op]);
+        if (runIdRef.current !== targetRunId) return;
+        onRun?.(updated);
+        onPushHistory?.({
+          op,
+          inverse,
+          label,
+          at: new Date().toISOString(),
+        });
+      };
+      if (onQueueReview) {
+        await onQueueReview(targetRunId, exec);
+      } else {
+        await exec();
+      }
+    },
+    [run.id, onRun, onPushHistory, onQueueReview],
+  );
+
+  const activeWordExists =
+    activeWord != null &&
+    page != null &&
+    page.lines.some((l) => l.id === activeWord.line && activeWord.word >= 0 && activeWord.word < l.words.length);
+  const activeKey = activeWord ? k(activeWord.line, activeWord.word) : '';
+  const activeDraft = activeKey && activeKey in drafts ? drafts[activeKey] : undefined;
+
   const hotWord = hot ? page?.lines.find((l) => l.id === hot.line)?.words[hot.word] : undefined;
   const fullText = showFinal
     ? run.pages
@@ -106,7 +193,7 @@ export function TranscriptTab(props: Props) {
     <div className="tab-body transcript">
       <Summary run={run} />
 
-      <div className="transcript-tools">
+      <div className="transcript-tools" role="toolbar" aria-label="Transcript actions">
         {hasFinal && (
           <div className="seg" role="radiogroup" aria-label="Text shown">
             <button type="button" role="radio" aria-checked={!showFinal} onClick={() => setView('consensus')}>
@@ -116,6 +203,33 @@ export function TranscriptTab(props: Props) {
               {finalLabel}
             </button>
           </div>
+        )}
+        <div className="history-controls" role="group" aria-label="Edit history">
+          <button
+            type="button"
+            className="btn btn-small btn-quiet"
+            onClick={props.onUndo}
+            disabled={!undoEnabled}
+            title="Undo last edit (Ctrl/⌘ Z)"
+            aria-label="Undo last edit"
+          >
+            <Undo2 aria-hidden /> Undo
+          </button>
+          <button
+            type="button"
+            className="btn btn-small btn-quiet"
+            onClick={props.onRedo}
+            disabled={!redoEnabled}
+            title="Redo last edit (Ctrl/⌘ Shift Z)"
+            aria-label="Redo last edit"
+          >
+            <Redo2 aria-hidden /> Redo
+          </button>
+        </div>
+        {unsavedCount > 0 && (
+          <span className="draft-badge" role="status" aria-live="polite">
+            {unsavedCount} unsaved {unsavedCount === 1 ? 'draft' : 'drafts'}
+          </span>
         )}
         {props.onFind && (
           <button type="button" className="btn btn-small btn-find" onClick={props.onFind} title="Find in this document (/)">
@@ -148,24 +262,50 @@ export function TranscriptTab(props: Props) {
                       const text = showFinal ? finals[li]?.[wi] ?? w.text : w.text;
                       if (!text) return null; // removed in review, or dropped by the correction
                       const isHot = hot?.line === line.id && hot.word === wi;
+                      const isSelected = activeWord?.line === line.id && activeWord.word === wi;
                       const key = k(line.id, wi);
                       const checked = props.reviewed?.has(key);
+                      const hasDraft = key in drafts;
                       const cls = [
                         'w',
                         showFinal && checked ? 'rev' : `${confClass(w.conf)}${w.flagged ? ' flag' : ''}`,
                         showFinal && text !== w.text ? 'chg' : '',
                         isHot ? 'hot' : '',
+                        isSelected ? 'sel-w' : '',
+                        hasDraft ? 'has-draft' : '',
                         props.matches?.has(key) ? (props.current?.has(key) ? 'match cur' : 'match') : '',
                       ]
                         .filter(Boolean)
                         .join(' ');
+                      const titleParts = [];
+                      if (showFinal && text !== w.text) titleParts.push(`was “${w.text}”`);
+                      if (hasDraft) titleParts.push('unsaved draft');
                       return (
                         <span key={wi}>
                           <span
+                            role="button"
+                            tabIndex={0}
+                            aria-pressed={isSelected}
+                            aria-label={`Word ${text}, confidence ${pct(w.conf, 0)}%${hasDraft ? ', unsaved draft' : ''}`}
                             className={cls}
-                            title={showFinal && text !== w.text ? `was “${w.text}”` : undefined}
+                            title={titleParts.length > 0 ? titleParts.join(' · ') : 'Click to inspect, double-click to edit'}
                             onPointerEnter={(e) => enter({ line: line.id, word: wi }, e.currentTarget)}
                             onPointerLeave={leave}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectWord({ line: line.id, word: wi });
+                            }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              selectWord({ line: line.id, word: wi }, true);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                selectWord({ line: line.id, word: wi }, e.key === 'Enter');
+                              }
+                            }}
                           >
                             {text}
                           </span>{' '}
@@ -189,6 +329,21 @@ export function TranscriptTab(props: Props) {
           />
         )}
       </div>
+
+      {activeWord && activeWordExists && (
+        <WordInspector
+          run={run}
+          pageIndex={pageIndex}
+          lineId={activeWord.line}
+          wordIndex={activeWord.word}
+          stage={props.stage ?? 'original'}
+          labels={props.labels}
+          draft={activeDraft}
+          onDraftChange={props.onDraftChange ? (text) => props.onDraftChange!(activeKey, text) : undefined}
+          onSaveWord={onRun ? handleSaveWord : undefined}
+          onClose={() => setActiveWord(null)}
+        />
+      )}
 
       <ul className="legend" aria-label="Colours">
         <li>
@@ -215,7 +370,7 @@ export function TranscriptTab(props: Props) {
           <Download size={14} aria-hidden /> Download
         </span>
         <ul className="dl-list" aria-labelledby="dl-label">
-          {EXPORTS.map((x) => (
+          {visibleExports.map((x) => (
             <li key={x.fmt}>
               <a className="btn btn-small" href={api.exportUrl(run.id, x.fmt)} download title={x.title}>
                 {x.label}

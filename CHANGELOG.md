@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 4 (Studio Redesign, Analytics Dashboard & P2 Capabilities) - 2026-12-22
+
+### Added
+- **Studio workspace redesign (`Viewer.tsx`, `PageOverlay.tsx`, `WordInspector.tsx`, `TranscriptTab.tsx`, `ReviewTab.tsx`, `history.ts`, `workspace.css`):** Fit-to-width (`W`), master overlay toggle, confidence/risk heatmap overlay, original-vs-processed split-slider comparison, fullscreen viewing (`F`), OCR comparison panel (`WordInspector`) with per-engine votes/raw confidences/ROVER uncertainty/LLM audit & rejection reasons, inline word editing, bounded Undo/Redo stack (`Ctrl/⌘ Z` / `Ctrl/⌘ Shift Z`), persistent per-word drafts with unsaved-draft badges, and `Tables CSV` export link.
+- **Advanced OCR analytics dashboard (`analytics.ts`, `AnalyticsTab.tsx`, `analytics.css`):** Active-run CER/WER charts (strictly from real ground truth, explicit notice when absent), 10-bin confidence histogram, engine disagreement heatmap, stage latency & peak memory breakdown (explicitly marked unavailable when unprofiled), correction/review workload stats, per-page breakdown, live `/api/eval` comparison with bundled snapshot fallback, reliability diagram, and named experiment comparison clearly marking unbenchmarked configs as `Not measured`.
+- **Searchable document collections (`search_index.py`, `api.py`, `runs.py`, `HistoryDrawer.tsx`):** Persistent atomic `.search_index.json` synchronized on `runs.save()`/`runs.delete()`, `GET /api/search` (`lexical`, offline TF-IDF/trigram `semantic`, `hybrid` modes + metadata/date filters + exact jump locations), `POST /api/search/reindex`, and HistoryDrawer filters + click-to-jump locations.
+- **Structured information extraction (`extract.py`, `api.py`, `ExtractTab.tsx`):** Built-in extractors (`title`, `date`, `reference_number`, `address`, `name`, `key_value`, `table`) and ReDoS-guarded custom regex templates reading `review.final_words`/`final_lines`, `POST /api/runs/{id}/extract`, `POST /api/runs/{id}/extract/verify`, human verification preservation across re-extraction, and `ExtractTab` UI.
+- **Multilingual OCR readiness & scaffolding (`multilingual.py`, `api.py`):** Unicode script detection (`Latin`, `Kannada`, `Devanagari`, `Arabic`, `Cyrillic`, `Greek`, `Han`, `Hiragana`, `Katakana`, `Hangul`, `Other`), NFC normalization preserving Indic marks, experimental `LANGUAGE_PACKS` registry, script-aware engine routing, `GET /api/runs/{id}/scripts`, and non-Latin export round-trip tests (`txt`, `md`, `json`, `alto`, `page` XML). Marked explicitly as experimental research scaffolding.
+- **Correction audit UI (`CorrectionTab.tsx`):** Rejection-reason summary chips and collapsible per-page audit trail table.
+
+### Fixed
+- Serialized `ReviewTab` saves and added stale-run-switch guards across `ReviewTab`, `CorrectionTab`, `MetricsTab`, `WordInspector`, `ExtractTab`, `HistoryDrawer`, and `Studio`.
+- Fixed `Viewer` pinch-zoom zero-distance guard, modifier-key shortcut passthrough, dialog shortcut conflicts (`/` and `?`), and degenerate box guards in `WordCrop` and `PageOverlay`.
+
 ## [Unreleased] - Phase 3 (AI Safety, Performance, Batch Reliability & Security) - 2026-12-22
 
 ### Added
