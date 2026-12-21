@@ -3,15 +3,19 @@ import io
 import cv2
 import numpy as np
 import pytest
-
 from PIL import Image
 
 from docdigitize.errors import InputError
 from docdigitize.imaging import (
     PreprocessOptions,
+    analyze_image_quality,
+    correct_perspective,
     crop_quad,
     decode,
+    denoise_conservative,
+    detect_page_quad,
     estimate_skew,
+    generate_views,
     normalize_illumination,
     preprocess,
     rotate,
@@ -152,3 +156,138 @@ def test_crop_quad_keeps_narrow_glyph_upright_and_fills_with_paper_median():
     cropped = crop_quad(slanted_img, quad, pad=12)
     assert np.allclose(cropped[0, 0], [210, 225, 235], atol=2)
     assert np.allclose(cropped[-1, -1], [210, 225, 235], atol=2)
+
+
+def _skewed_page_on_dark_bg():
+    img = np.full((600, 800, 3), 25, np.uint8)
+    quad = np.array([[130, 80], [670, 55], [720, 520], [80, 540]], dtype=np.int32)
+    cv2.fillConvexPoly(img, quad, (245, 245, 245))
+    cv2.putText(img, "Sample Page", (200, 260), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (30, 30, 30), 3, cv2.LINE_AA)
+    return img, quad.astype(np.float32)
+
+
+def test_analyze_image_quality_clean_and_degraded_cases():
+    clean = text_page()
+    q_clean = analyze_image_quality(clean)
+    assert q_clean.width == 900 and q_clean.height == 600
+    assert not q_clean.low_resolution
+    assert not q_clean.is_blurry
+    assert not q_clean.is_noisy
+    assert not q_clean.uneven_illumination
+    assert not q_clean.is_skewed
+    assert q_clean.exposure_issue == "none"
+
+    # Grayscale input works too.
+    q_gray = analyze_image_quality(cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY))
+    assert q_gray.width == 900 and q_gray.height == 600
+    assert q_gray.exposure_issue == "none"
+
+    # Empty image handled safely.
+    q_empty = analyze_image_quality(np.empty((0, 0, 3), np.uint8))
+    assert q_empty.width == 0 and q_empty.low_resolution and q_empty.is_blurry
+
+    # Blurred image.
+    blurred = cv2.GaussianBlur(clean, (21, 21), 6.0)
+    q_blur = analyze_image_quality(blurred)
+    assert q_blur.is_blurry
+    assert q_blur.laplacian_var < q_clean.laplacian_var
+
+    # Noisy image (250 white clips positive noise; grayscale conversion averages 3 channels).
+    rng = np.random.default_rng(42)
+    noisy = np.clip(clean.astype(np.float32) + rng.normal(0, 22, clean.shape), 0, 255).astype(np.uint8)
+    q_noisy = analyze_image_quality(noisy)
+    assert q_noisy.is_noisy
+    assert q_noisy.noise_sigma > 8.0
+
+    # Underexposed dark image.
+    dark = np.full((500, 700, 3), 65, np.uint8)
+    cv2.putText(dark, "dark scan", (60, 220), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (10, 10, 10), 2, cv2.LINE_AA)
+    q_dark = analyze_image_quality(dark)
+    assert q_dark.exposure_issue == "underexposed"
+
+    # Low-contrast image (bright background, faint text).
+    faint = np.full((500, 700, 3), 240, np.uint8)
+    cv2.putText(faint, "faint text", (60, 220), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (210, 210, 210), 3, cv2.LINE_AA)
+    q_faint = analyze_image_quality(faint)
+    assert q_faint.low_contrast
+
+    # Uneven illumination / shadow gradient.
+    grad = np.linspace(110, 245, 700)[None, :].repeat(500, axis=0).astype(np.uint8)
+    shadow_bgr = cv2.cvtColor(grad, cv2.COLOR_GRAY2BGR)
+    cv2.putText(shadow_bgr, "shadow text", (60, 220), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (25, 25, 25), 3, cv2.LINE_AA)
+    q_shadow = analyze_image_quality(shadow_bgr)
+    assert q_shadow.uneven_illumination
+
+
+def test_denoise_conservative_reduces_noise_and_preserves_strokes():
+    base = np.full((200, 300), 240, np.uint8)
+    cv2.putText(base, "Hi.", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 2.0, 20, 4, cv2.LINE_AA)
+    rng = np.random.default_rng(123)
+    noisy = np.clip(base.astype(np.float32) + rng.normal(0, 18, base.shape), 0, 255).astype(np.uint8)
+    denoised = denoise_conservative(noisy)
+    assert denoised.shape == noisy.shape and denoised.dtype == noisy.dtype
+    flat_mask = base == 240
+    assert float(denoised[flat_mask].std()) < float(noisy[flat_mask].std())
+    assert float(denoised[base == 20].mean()) < 80.0
+
+
+def test_detect_page_quad_and_correct_perspective():
+    scene, _ = _skewed_page_on_dark_bg()
+    quad = detect_page_quad(scene)
+    assert quad is not None and quad.shape == (4, 2)
+    warped = correct_perspective(scene, quad)
+    assert warped.ndim == 3 and warped.shape[0] > 300 and warped.shape[1] > 400
+    # Corners of the warped page should now be bright paper, not dark background.
+    assert float(warped[15, 15].mean()) > 200.0
+    assert float(warped[-15, -15].mean()) > 200.0
+
+    # Plain white page with text should not falsely detect a page quad.
+    assert detect_page_quad(text_page()) is None
+
+    # Steep trapezoid quad must produce 4 distinct ordered corners (no duplicate vertices).
+    from docdigitize.imaging import _order_quad_corners
+    trap = np.array([[10, 10], [90, 0], [80, 100], [0, 20]], dtype=np.float32)
+    ordered = _order_quad_corners(trap)
+    assert len({(float(x), float(y)) for x, y in ordered}) == 4
+
+    # Sparse clean white scan (bg=255, <5% ink) is not falsely overexposed or low-contrast.
+    sparse = np.full((600, 900, 3), 255, np.uint8)
+    cv2.putText(sparse, "Hi", (80, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2, cv2.LINE_AA)
+    q_sparse = analyze_image_quality(sparse)
+    assert q_sparse.exposure_issue == "none"
+    assert not q_sparse.low_contrast
+
+
+def test_preprocess_applied_stages_and_options():
+    clean = np.full((200, 700, 3), 245, np.uint8)
+    cv2.putText(clean, "BOLD TEXT 123", (20, 130), cv2.FONT_HERSHEY_SIMPLEX, 2.3, (30, 30, 30), 10, cv2.LINE_AA)
+    clean_prep = preprocess(clean, PreprocessOptions())
+    assert clean_prep.quality is not None
+    assert "deskew" not in clean_prep.applied_stages
+    assert "normalize_illumination" not in clean_prep.applied_stages
+    assert "clahe" not in clean_prep.applied_stages
+    assert "denoise" not in clean_prep.applied_stages
+    assert "binarize:sauvola" in clean_prep.applied_stages
+    assert clean_prep.views == {}
+
+    # clahe=False skips CLAHE even on low-contrast input.
+    faint = np.full((200, 600, 3), 230, np.uint8)
+    cv2.putText(faint, "faint text", (30, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (150, 150, 150), 3, cv2.LINE_AA)
+    no_clahe = preprocess(faint, PreprocessOptions(clahe=False))
+    assert "clahe" not in no_clahe.applied_stages
+    assert np.array_equal(no_clahe.enhanced, no_clahe.normalized)
+
+    # denoise=True and multi_view=True are recorded and populate views.
+    opts = PreprocessOptions(denoise=True, multi_view=True, binarization="otsu")
+    prep = preprocess(clean, opts)
+    assert "denoise" in prep.applied_stages
+    assert "binarize:otsu" in prep.applied_stages
+    assert "multi_view" in prep.applied_stages
+    assert set(prep.views) == {"original", "normalized", "enhanced", "binary"}
+    assert set(generate_views(prep)) == {"original", "normalized", "enhanced", "binary"}
+
+    # perspective_correct=True rectifies a clearly skewed page quad.
+    scene, _ = _skewed_page_on_dark_bg()
+    p_prep = preprocess(scene, PreprocessOptions(perspective_correct=True, deskew=False))
+    assert "perspective_correct" in p_prep.applied_stages
+    assert p_prep.quality is not None and p_prep.quality.has_perspective_distortion

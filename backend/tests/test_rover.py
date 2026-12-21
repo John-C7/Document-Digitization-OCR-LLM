@@ -201,6 +201,16 @@ def test_line_empty_engine_does_not_cast_null_votes():
     assert [w.text for w in words] == ["the", "next"]
     assert all(w.conf == 1.0 and not w.flagged for w in words)
     assert all(w.votes["tesseract"] is None for w in words)
+    # Inactive engine must not lower active agreement or trigger disagreement/unilateral flags.
+    assert all(w.agreement == 1.0 for w in words)
+    assert all("engine_disagreement" not in w.flag_reasons and "unilateral_insertion" not in w.flag_reasons for w in words)
+    # Non-finite token confidence is sanitized to None (valid JSON).
+    nan_hyps = {
+        "paddle": Hypothesis("paddle", "hello", 0.9, [Token("hello", float("nan"))]),
+        "crnn": h("crnn", "HELLO", None),
+    }
+    nan_words = rover.vote(nan_hyps, {"paddle": 1.0, "crnn": 0.7}, CASE)
+    assert nan_words[0].raw_confs["paddle"] is None
     # Single active engine with two blank engines still survives.
     single = {
         "paddle": h("paddle", "alone", 0.9),
@@ -278,3 +288,123 @@ def test_lexicon_bonus_safer_for_short_words_digits_hyphens_and_proper_nouns():
     lx2 = frozenset({"doorman", "door", "man"})
     split_merge = {"paddle": h("paddle", "Door Man left", 0.9), "crnn": h("crnn", "DOORMAN LEFT", None)}
     assert [w.text for w in rover.vote(split_merge, {"paddle": 1.0, "crnn": 0.9}, CASE, lx2, 1.5)] == ["Doorman", "left"]
+
+
+def test_repeated_words_alignment_and_vote():
+    # Repeated tokens align cleanly without collapsing distinct occurrences.
+    pairs = rover.align(["the", "cat", "and", "the", "cat"], ["the", "cat", "and", "the", "cat"])
+    assert pairs == [(i, i) for i in range(5)]
+
+    hyps = {
+        "paddle": h("paddle", "very very good", 0.9),
+        "crnn": h("crnn", "VERY GOOD", None),
+        "tesseract": h("tesseract", "very very good", 0.8),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.7}, CASE)
+    assert [w.text for w in words] == ["very", "very", "good"]
+    assert words[0].conf < 1.0 or words[1].conf < 1.0
+
+    # Under default weights, a duplicate word added only by CRNN is dropped by Paddle's null vote.
+    from docdigitize.config import DEFAULT_WEIGHTS
+    dup_ins = {
+        "paddle": h("paddle", "very good", 0.9),
+        "crnn": h("crnn", "VERY VERY GOOD", 0.95),
+    }
+    assert [w.text for w in rover.vote(dup_ins, DEFAULT_WEIGHTS, CASE)] == ["very", "good"]
+
+
+def test_token_leading_trailing_whitespace_is_stripped():
+    hyps = {
+        "paddle": Hypothesis("paddle", "hello world", 0.9, [Token("  hello  ", 0.9), Token(" world", 0.9)]),
+        "crnn": h("crnn", "HELLO WORLD", None),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7}, CASE)
+    assert [w.text for w in words] == ["hello", "world"]
+    assert all(w.conf == 1.0 for w in words)
+
+
+def test_punctuation_preservation_and_splits_merges():
+    hyps = {
+        "paddle": h("paddle", '"hello," world!', 0.9),
+        "crnn": h("crnn", "HELLO WORLD", None),
+    }
+    words = rover.vote(hyps, {"paddle": 1.0, "crnn": 0.7}, CASE)
+    assert [w.text for w in words] == ['"hello,"', "world!"]
+    assert all(w.conf == 1.0 for w in words)
+
+    # All-punctuation token survives without losing characters.
+    punct_hyps = {
+        "paddle": h("paddle", "yes --- no", 0.9),
+        "tesseract": h("tesseract", "yes --- no", 0.9),
+    }
+    assert [w.text for w in rover.vote(punct_hyps, {"paddle": 1.0, "tesseract": 0.7}, CASE)] == ["yes", "---", "no"]
+
+    # Custom flag_below kwarg works without changing default behavior.
+    split_hyps = {
+        "paddle": h("paddle", "hello", 0.9),
+        "tesseract": h("tesseract", "hallo", 0.4),
+    }
+    default_w = rover.vote(split_hyps, {"paddle": 1.0, "tesseract": 0.6}, CASE)[0]
+    strict_w = rover.vote(split_hyps, {"paddle": 1.0, "tesseract": 0.6}, CASE, flag_below=0.85)[0]
+    assert not default_w.flagged and strict_w.flagged
+
+
+def test_adaptive_weights_adjusts_conservatively_on_degradations():
+    from types import SimpleNamespace
+
+    base = {"paddle": 1.0, "crnn": 0.59, "tesseract": 0.2, "easyocr": 0.1}
+    copy_none = rover.adaptive_weights(base, None)
+    assert copy_none == base and copy_none is not base
+
+    clean = rover.adaptive_weights(base, SimpleNamespace(is_blurry=False, is_noisy=False, uneven_illumination=False))
+    assert clean == base
+
+    degraded = rover.adaptive_weights(base, SimpleNamespace(is_blurry=True, is_noisy=True, uneven_illumination=False))
+    assert degraded["crnn"] > base["crnn"]
+    assert degraded["tesseract"] < base["tesseract"]
+    assert degraded["easyocr"] < base["easyocr"]
+    assert all(v >= 0.0 for v in degraded.values())
+
+    via_warnings = rover.adaptive_weights(base, SimpleNamespace(warnings=["heavy blur detected"]))
+    assert via_warnings["crnn"] > base["crnn"]
+
+    neg_base = {"paddle": 1.0, "crnn": -0.5}
+    assert rover.adaptive_weights(neg_base, None)["crnn"] == 0.0
+
+
+def test_correlate_discount_downweights_nearly_identical_secondary_engine():
+    hyps = {
+        "paddle": h("paddle", "the quick brown fox jumps over", 0.9),
+        "tesseract": h("tesseract", "The quick brown fox jumps over.", 0.9),
+        "crnn": h("crnn", "THE QU1CK BR0WN F0X JUMPD OVER", None),
+    }
+    weights = {"paddle": 1.0, "tesseract": 0.8, "crnn": 0.6}
+    eff = rover.correlate_discount(weights, hyps)
+    assert eff["paddle"] == 1.0
+    # Tesseract matches paddle (>0.95 normalized similarity) so it gets discounted.
+    assert eff["tesseract"] < weights["tesseract"]
+    assert eff["tesseract"] == 0.4
+    # Distinct hypothesis is not discounted.
+    assert eff["crnn"] == 0.6
+
+    # Empty text does not crash or falsely correlate.
+    empty_hyps = {"paddle": h("paddle", "", 0.9), "crnn": h("crnn", "", None)}
+    assert rover.correlate_discount({"paddle": 1.0, "crnn": 0.6}, empty_hyps) == {"paddle": 1.0, "crnn": 0.6}
+
+
+def test_vote_char_consensus_recovers_missing_char_and_preserves_case():
+    hyps = {
+        "paddle": h("paddle", "Helo World", 0.9),
+        "crnn": h("crnn", "HELLO WORLD", None),
+        "tesseract": h("tesseract", "Hello World", 0.9),
+    }
+    out = rover.vote_char_consensus(hyps, {"paddle": 1.0, "crnn": 0.7, "tesseract": 0.7}, CASE)
+    assert out == "Hello World"
+
+    # Case-unaware only output is lowercased (not shouted).
+    crnn_only = {"crnn": h("crnn", "THE DOORMAN", None)}
+    assert rover.vote_char_consensus(crnn_only, {"crnn": 1.0}, CASE) == "the doorman"
+
+    # Empty/zero-weight returns empty string.
+    assert rover.vote_char_consensus(crnn_only, {"crnn": 0.0}, CASE) == ""
+    assert rover.vote_char_consensus({}, {"paddle": 1.0}, CASE) == ""

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 1 (Core OCR) - 2026-12-21
+
+### Fixed
+- Fixed failing backend CI `ruff check` (`I001` import sorting in `backend/tests/test_imaging.py`).
+- Guarded `layout.group_lines()` against merging closely spaced lines with overlapping ascenders/descenders and switched `quad_box()` to `floor`/`ceil`.
+- Stripped dirty token leading/trailing whitespace in `rover.build_network()` without mutating caller tokens.
+- Guarded `htr_pipeline.reader.transform()` against empty/1px `cv2.resize` crashes and ultra-wide crops (`_MAX_TRANSFORM_WIDTH = 2048`); opened `reader.json` with explicit `encoding="utf-8"`.
+
+### Added
+- **Detection & validation (`layout.py`, `pipeline.py`):** `LineDetector` Protocol, `ProjectionFallbackDetector`, `DetectionIssue`/`DetectionReport`/`validate_lines()`, `quad_angle_deg()`, `safe_crop_box()`, `apply_manual_line_overrides()`, and optional `RunOptions.detector` / `crop_pad` + `Line.crop_box` / `flags`.
+- **Adaptive preprocessing (`imaging.py`):** `ImageQualityReport` / `analyze_image_quality()`, `denoise_conservative()`, `detect_page_quad()` / `correct_perspective()`, `generate_views()`, and `Prepared.applied_stages` / `quality` / `views`.
+- **ROVER & calibration (`rover.py`, `metrics.py`, `model.py`):** `word_agreement()`, `flag_word_reasons()`, `word_risk_score()`, `calibrate_confidence()`, `fit_temperature()`, `annotate_word()`, opt-in `adaptive_weights()` / `correlate_discount()` / `vote_char_consensus()`, plus `reliability_diagram()`, `expected_calibration_error()`, `brier_score()`, and `review_metrics()`. New optional metadata fields on `Word` populated by `rover.vote()`.
+- **CRNN audit & decoding (`engines/crnn.py`, `htr_pipeline/reader/__init__.py`):** Unicode NFC normalization, optional GPU ONNX provider selection (`DOCDIGITIZE_USE_GPU`), `model_sha256` provenance, `vocab_summary()`, custom `lexicon_path`, and `compare_decoders()`.
+
 ## [3.1.0] - 2026-10-03
 
 The studio becomes a working tool: check the words the vote was unsure about, read many pages at once and

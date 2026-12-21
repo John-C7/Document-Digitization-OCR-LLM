@@ -1,4 +1,6 @@
 """Engines with their models replaced by fakes: checks the glue, not the neural nets."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -288,3 +290,180 @@ def test_ctc_beam_search_log_space_and_oov_fallback():
     ], dtype=np.float64)
     text, conf = ctc_best_path_with_conf(logits, chars)[0]
     assert text == "AB" and conf is not None and conf > 0.99
+
+
+def test_crnn_infer_word_normalizes_nfc():
+    eng = CRNNEngine()
+    word = np.full((32, 80), 255, dtype=np.uint8)
+    # Fallback _read_word path returns NFD "A\u0308" (A + combining diaeresis)
+    eng._read_word = lambda img, decoder, tree: "A\u0308B"
+    text, conf = eng._infer_word(word)
+    assert text == "\u00c4B" and conf is None
+
+    # Session path returns NFD char directly
+    class FakeSession:
+        def run(self, *_args):
+            return [np.array([[[0.05, 0.95]]], dtype=np.float32)]
+
+    def fake_read(*_args):
+        return "UNUSED"
+
+    eng._session = FakeSession()
+    eng._chars = ["A\u0308"]
+    eng._transform = lambda img: np.zeros((48, 32), np.float32)
+    eng._read_word = fake_read
+    eng._default_read = fake_read
+    text_s, conf_s = eng._infer_word(word)
+    assert text_s == "\u00c4" and conf_s == pytest.approx(0.95)
+
+
+def test_crnn_vocab_summary():
+    eng = CRNNEngine(decoder="best_path")
+    eng._chars = ["'", "-", "0", "9", "A", "Z", "\u00c4", "\u2019"]
+    eng.model_hash = "abcdef1234567890"
+    eng.providers = ["CPUExecutionProvider"]
+
+    summary = eng.vocab_summary()
+    assert summary["size"] == 8
+    assert summary["has_lowercase"] is False
+    assert summary["has_uppercase"] is True
+    assert summary["has_digits"] is True
+    assert summary["punctuation"] == ["'", "-", "\u2019"]
+    assert summary["symbols"] == eng._chars
+    assert summary["model_hash"] == "abcdef1234567890"
+    assert summary["decoder"] == "best_path"
+    assert summary["providers"] == ["CPUExecutionProvider"]
+
+
+def test_crnn_custom_lexicon_path_and_decoder(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    default_lex = tmp_path / "default.txt"
+    default_lex.write_text("DEFAULTONLY\n", encoding="utf-8")
+    custom_lex = tmp_path / "custom.txt"
+    custom_lex.write_text("CUSTOMWORD\n", encoding="utf-8")
+    monkeypatch.setattr("docdigitize.engines.crnn.settings", types.SimpleNamespace(lexicon_path=default_lex))
+
+    class FakeSession:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    fake_reader = types.SimpleNamespace(
+        _load_model=lambda use_gpu=None: (FakeSession(), ["A", "B", "C"]),
+        read=lambda img, dec, tree: "A",
+        transform=lambda img: np.zeros((48, 32), np.float32),
+        model_sha256=lambda: "12345678deadbeef",
+    )
+    monkeypatch.setitem(sys.modules, "htr_pipeline.reader", fake_reader)
+
+    eng_bp = CRNNEngine(decoder="best_path", lexicon_path=custom_lex)
+    eng_bp._load()
+    assert eng_bp._tree is None
+    assert eng_bp.model_hash == "12345678deadbeef"
+    assert "sha256:12345678" in eng_bp.model
+    assert eng_bp.providers == ["CPUExecutionProvider"]
+
+    eng_bs = CRNNEngine(decoder="word_beam_search", lexicon_path=custom_lex)
+    eng_bs._load()
+    assert eng_bs._tree is not None
+    assert eng_bs._tree.is_word("CUSTOMWORD")
+    assert not eng_bs._tree.is_word("DEFAULTONLY")
+
+
+def test_htr_select_providers_cpu_and_gpu(monkeypatch):
+    from htr_pipeline import reader
+
+    monkeypatch.delenv("DOCDIGITIZE_USE_GPU", raising=False)
+    monkeypatch.setattr(reader.ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert reader._select_providers(None) == ["CPUExecutionProvider"]
+    assert reader._select_providers(False) == ["CPUExecutionProvider"]
+    assert reader._select_providers(True) == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    monkeypatch.setenv("DOCDIGITIZE_USE_GPU", "true")
+    monkeypatch.setattr(reader.ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    assert reader._select_providers(None) == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    monkeypatch.setattr(reader.ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    assert reader._select_providers(True) == ["CPUExecutionProvider"]
+
+
+def test_htr_transform_and_crnn_extreme_crops(caplog):
+    from htr_pipeline.reader import transform
+
+    # Empty / degenerate crops return valid blank canvas
+    for bad in (np.empty((0, 0), dtype=np.uint8), np.empty((0, 10), dtype=np.uint8), np.empty((10, 0), dtype=np.uint8)):
+        out = transform(bad)
+        assert out.shape == (48, 32)
+        assert np.allclose(out, 0.5)
+
+    # 1px crops do not crash
+    out_thin = transform(np.full((1, 10), 255, dtype=np.uint8))
+    assert out_thin.shape[0] == 48 and out_thin.shape[1] >= 32
+    out_tall = transform(np.full((200, 1), 255, dtype=np.uint8))
+    assert out_tall.shape[0] == 48 and out_tall.shape[1] >= 32
+
+    # Ultra-wide crop is capped instead of allocating huge tensor
+    out_wide = transform(np.full((48, 5000), 255, dtype=np.uint8))
+    assert out_wide.shape[0] == 48 and out_wide.shape[1] <= 2048 + 4 + 32
+
+    # CRNNEngine skips tiny <= 4px crops and logs warning on aspect > 20
+    eng = CRNNEngine()
+    called = []
+    eng._read_word = lambda img, decoder, tree: called.append(img.shape) or "WIDE"
+    assert eng._infer_word(np.full((4, 20), 255, dtype=np.uint8)) == ("", None)
+    assert eng._infer_word(np.full((20, 4), 255, dtype=np.uint8)) == ("", None)
+    assert called == []
+
+    with caplog.at_level("WARNING", logger="docdigitize.engines.crnn"):
+        text, _conf = eng._infer_word(np.full((10, 300), 255, dtype=np.uint8))
+    assert text == "WIDE"
+    assert any("ultra-wide" in rec.message for rec in caplog.records)
+
+
+def test_crnn_compare_decoders():
+    from htr_pipeline.reader.ctc import PrefixTree
+
+    word = np.full((32, 80), 255, dtype=np.uint8)
+    eng = CRNNEngine()
+    unloaded = eng.compare_decoders(word)
+    assert unloaded == {
+        "best_path": {"text": None, "conf": None},
+        "word_beam_search": {"text": None, "conf": None},
+    }
+
+    chars = ["A", "B", "Z"]
+    probs = np.array([
+        [[0.05, 0.05, 0.90, 0.00]],
+        [[0.05, 0.90, 0.05, 0.00]],
+        [[0.05, 0.05, 0.15, 0.75]],
+    ], dtype=np.float32)
+
+    class FakeSession:
+        def run(self, *_args):
+            return [probs]
+
+    eng._session = FakeSession()
+    eng._chars = chars
+    eng._transform = lambda img: np.zeros((48, 32), np.float32)
+    eng._tree = PrefixTree(["BAB"])
+
+    compared = eng.compare_decoders(word)
+    assert compared["best_path"]["text"] == "BAZ"
+    assert compared["best_path"]["conf"] is not None
+    assert compared["word_beam_search"]["text"] == "BAB"
+    assert compared["word_beam_search"]["conf"] is None
+
+    # Lazy prefix tree builds from lexicon_path even when default decoder is best_path.
+    eng2 = CRNNEngine(decoder="best_path", lexicon_path=Path("nonexistent-lexicon-file.txt"))
+    eng2._session = FakeSession()
+    eng2._chars = chars
+    eng2._transform = lambda img: np.zeros((48, 32), np.float32)
+    assert eng2._tree is None
+    compared_pt = eng2.compare_decoders(word, prefix_tree=PrefixTree(["BAB"]))
+    assert compared_pt["word_beam_search"]["text"] == "BAB"
+    # Unknown decoder raises ValueError instead of silently falling through to beam search.
+    eng2.decoder = "invalid_decoder"
+    eng2._read_word = eng2._default_read = object()
+    with pytest.raises(ValueError, match="Unknown CRNN decoder"):
+        eng2._infer_word(word)
