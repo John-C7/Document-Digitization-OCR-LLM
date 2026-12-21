@@ -172,3 +172,186 @@ def test_batch_api_rejects_malformed_options(client):
     )
     assert r.status_code == 422
     assert "JSON" in r.json()["error"]
+
+
+def test_batch_api_cancel_in_flight_and_retry_conflict(client, monkeypatch):
+    import threading
+
+    sample_bytes = (Path(api.settings.samples_dir) / "sample_2_line.png").read_bytes()
+    started = threading.Event()
+    gate = threading.Event()
+    calls = 0
+
+    def slow_proc(filename, data, opts, cancel_check):
+        nonlocal calls
+        calls += 1
+        started.set()
+        gate.wait(5.0)
+        cancel_check()
+        return "000000000001"
+
+    monkeypatch.setattr(api, "_process_batch_file", slow_proc)
+    r = client.post(
+        "/api/batches",
+        files=[
+            ("files", ("first.png", sample_bytes, "image/png")),
+            ("files", ("second.png", sample_bytes + b"\x00", "image/png")),
+        ],
+        data={"dedupe": "false"},
+    )
+    assert r.status_code == 202
+    batch_id = r.json()["batch_id"]
+    assert started.wait(5.0)
+
+    # Retry while running must return 409 (not swallow InputError inside a daemon thread).
+    retry_busy = client.post(f"/api/batches/{batch_id}/retry")
+    assert retry_busy.status_code == 409
+
+    # Cancel must signal the live thread through the cached BatchStore.
+    cancelled = client.post(f"/api/batches/{batch_id}/cancel")
+    assert cancelled.status_code == 202
+    gate.set()
+
+    deadline = time.monotonic() + 5.0
+    status = None
+    while time.monotonic() < deadline:
+        status = client.get(f"/api/batches/{batch_id}").json()
+        if status["state"] in ("completed", "partial_failure", "failed", "cancelled"):
+            break
+        time.sleep(0.02)
+    assert status is not None and status["state"] == "cancelled"
+    assert calls == 1
+
+    # Retrying a batch with no failed items is a clean 202 no-op.
+    retry_noop = client.post(f"/api/batches/{batch_id}/retry")
+    assert retry_noop.status_code == 202
+    assert retry_noop.json()["state"] == "cancelled"
+
+
+def test_batch_api_enforces_max_batch_files(client, monkeypatch):
+    import dataclasses
+
+    sample_bytes = (Path(api.settings.samples_dir) / "sample_2_line.png").read_bytes()
+    monkeypatch.setattr(api, "settings", dataclasses.replace(api.settings, max_batch_files=1))
+    r = client.post(
+        "/api/batches",
+        files=[
+            ("files", ("a.png", sample_bytes, "image/png")),
+            ("files", ("b.png", sample_bytes, "image/png")),
+        ],
+    )
+    assert r.status_code == 422
+    assert "maximum" in r.json()["error"].lower()
+
+
+def test_options_validation_and_duplicate_engine_dedupe(client):
+    for bad_opts in (
+        "[1, 2]",
+        "123",
+        json.dumps({"preprocess": "bad"}),
+        json.dumps({"weights": "bad"}),
+        json.dumps({"weights": {"paddle": True}}),
+        json.dumps({"engines": "paddle"}),
+    ):
+        r = client.post("/api/runs", data={"sample_id": "sample_2_line", "options": bad_opts})
+        assert r.status_code == 422, f"expected 422 for options={bad_opts!r}, got {r.status_code}"
+
+    # Duplicate engine names must be deduplicated preserving order.
+    r_ok = client.post(
+        "/api/runs",
+        data={"sample_id": "sample_2_line", "options": json.dumps({"engines": ["paddle", "paddle"]})},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["options"]["engines"] == ["paddle"]
+
+
+def test_vlm_fallback_api_model_validation_and_key_isolation(client, monkeypatch):
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    run_id = run["id"]
+
+    # Traversal model name rejected even with max_crops_per_page=0 (0 regions selected).
+    r_bad = client.post(
+        f"/api/runs/{run_id}/vlm-fallback",
+        json={"provider": "openai", "model": "../secret", "max_crops_per_page": 0},
+    )
+    assert r_bad.status_code == 422
+
+    # X-Gemini-Key must NOT be forwarded when provider is openai.
+    seen_keys: list[str] = []
+
+    def fake_vlm(lines, page_bgr, policy, api_key=""):
+        seen_keys.append(api_key)
+        from docdigitize import vlm as V
+        return V.VLMFallbackResult(
+            provider="openai",
+            model="local-model",
+            local_only=True,
+            cloud_consent=False,
+            regions=[],
+            usage=V.UsageCostSummary(),
+            skipped_regions=0,
+            notes=[],
+        )
+
+    monkeypatch.setattr(api.vlm, "run_selective_vlm", fake_vlm)
+    r_openai = client.post(
+        f"/api/runs/{run_id}/vlm-fallback",
+        json={"provider": "openai", "local_only": True, "max_crops_per_page": 0},
+        headers={"X-Gemini-Key": "super-secret-gemini"},
+    )
+    assert r_openai.status_code == 200
+    assert seen_keys == [""]
+
+
+def test_alto_clamp_box_handles_non_finite_and_inverted_coords(client):
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
+    pw, ph = run["pages"][0]["width"], run["pages"][0]["height"]
+    run["pages"][0]["lines"][0]["box"] = [100, 50, 20, 10]
+    xml = ET.fromstring(export.to_alto(run))
+    ns = {"a": "http://www.loc.gov/standards/alto/ns-v4#"}
+    tl = xml.find(".//a:TextLine", ns)
+    assert tl is not None
+    assert (int(tl.get("HPOS")), int(tl.get("VPOS")), int(tl.get("WIDTH")), int(tl.get("HEIGHT"))) == (20, 10, 80, 40)
+
+    for bad_box in ([float("nan"), 0, 10, 10], [0, float("inf"), 10, 10], [True, 0, 10, 10], [1, 2]):
+        assert export._clamp_box(bad_box, pw, ph) == (0, 0, pw, ph)
+
+
+def test_runs_build_persists_phase3_options(client):
+    opts = json.dumps({
+        "engines": ["paddle"],
+        "detector": "auto",
+        "crop_pad": 8,
+        "analyze_structure": False,
+        "detect_tables": True,
+        "max_workers": 1,
+        "profile": True,
+    })
+    resp = client.post("/api/runs", data={"sample_id": "sample_2_line", "options": opts})
+    assert resp.status_code == 200
+    run = resp.json()
+    saved = run["options"]
+    assert saved["detector"] == "auto"
+    assert saved["crop_pad"] == 8
+    assert saved["analyze_structure"] is False
+    assert saved["detect_tables"] is True
+    assert saved["max_workers"] == 1
+    assert saved["profile"] is True
+    assert run["pages"][0]["profile"] is not None
+
+    # Verify non-auto detector value persists cleanly via runs.build().
+    built = runs.build(
+        runs.new_id(),
+        "test.png",
+        "upload",
+        None,
+        pipeline.RunOptions(detector="projection", crop_pad=6, max_workers=2, profile=True),
+        [],
+        0.1,
+        None,
+    )
+    assert built["options"]["detector"] == "projection"
+    assert built["options"]["crop_pad"] == 6
+    assert built["options"]["max_workers"] == 2
+    assert built["options"]["profile"] is True
+

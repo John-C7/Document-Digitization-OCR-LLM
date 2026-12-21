@@ -160,7 +160,7 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector})
 
     wanted = []
-    for e in opts.engines:
+    for e in dict.fromkeys(opts.engines):
         if not engines.get(e):
             continue
         if opts.weights.get(e, 1.0) <= 0.0 and not opts.run_zero_weight:
@@ -188,6 +188,8 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
         ]
         if len(raw_out) < len(lines):
             log.warning("engine %s returned %d hypotheses for %d lines; padded missing slots", name, len(raw_out), len(lines))
+        elif len(raw_out) > len(lines):
+            log.warning("engine %s returned %d hypotheses for %d lines; truncated extra slots", name, len(raw_out), len(lines))
         progress(f"read:{name}", "done", {"page": index, "ms": round(ms)})
         return name, normalized, ms
 

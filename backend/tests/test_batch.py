@@ -16,9 +16,9 @@ from docdigitize.batch import (
     BatchStore,
     _compute_progress,
     _derive_batch_state,
-    _sanitize_name,
 )
 from docdigitize.errors import InputError, NotFound
+from docdigitize.security import sanitize_filename
 
 
 def test_create_batch_empty_rejected(tmp_path):
@@ -258,6 +258,12 @@ def test_progress_and_state_derivation_helpers():
     assert _derive_batch_state([make("completed"), make("failed")]) == "partial_failure"
     assert _derive_batch_state([make("failed"), make("skipped")]) == "failed"
     assert _derive_batch_state([make("completed"), make("cancelled")]) == "cancelled"
+    # A 100%-completed (or completed+skipped) batch is never overridden to cancelled.
+    assert _derive_batch_state([make("completed")], cancelled=True) == "completed"
+    assert _derive_batch_state([make("completed"), make("skipped")], cancelled=True) == "completed"
+    assert _derive_batch_state([make("completed"), make("failed")], cancelled=True) == "partial_failure"
+    assert _derive_batch_state([make("completed"), make("pending")], cancelled=True) == "cancelled"
+    assert _derive_batch_state([make("completed"), make("running")], cancelled=True) == "cancelled"
 
 
 def test_batch_id_traversal_rejected(tmp_path):
@@ -268,15 +274,15 @@ def test_batch_id_traversal_rejected(tmp_path):
 
 
 def test_sanitize_name():
-    assert _sanitize_name("../../etc/passwd") == "passwd"
-    assert _sanitize_name("..\\..\\secret\\doc.pdf") == "doc.pdf"
-    assert _sanitize_name("C:\\Windows\\System32\\scan.png") == "scan.png"
-    assert _sanitize_name("file\x00name\r\n.png") == "filename.png"
-    assert _sanitize_name("..") == "document"
-    assert _sanitize_name("   ") == "document"
-    assert _sanitize_name("C:") == "document"
+    assert sanitize_filename("../../etc/passwd") == "passwd"
+    assert sanitize_filename("..\\..\\secret\\doc.pdf") == "doc.pdf"
+    assert sanitize_filename("C:\\Windows\\System32\\scan.png") == "scan.png"
+    assert sanitize_filename("file\x00name\r\n.png") == "filename.png"
+    assert sanitize_filename("..") == "document"
+    assert sanitize_filename("   ") == "document"
+    assert sanitize_filename("C:") == "document"
     long_name = "a" * 200 + ".pdf"
-    sanitized = _sanitize_name(long_name)
+    sanitized = sanitize_filename(long_name)
     assert len(sanitized) == 120
     assert sanitized.endswith(".pdf")
 
@@ -388,3 +394,130 @@ def test_job_is_cancelled_and_concurrent_views():
         assert job.is_cancelled() is True
     finally:
         jobs.finish("test_threadsafe_1")
+
+
+def test_reserve_run_is_running_and_has_eligible_items(tmp_path):
+    store = BatchStore(tmp_path)
+    job = store.create_batch([("one.png", b"1"), ("two.png", b"2")])
+
+    assert store.is_running(job.batch_id) is False
+    assert store.has_eligible_items(job.batch_id) is True
+    assert store.has_eligible_items(job.batch_id, retry_failed_only=True) is False
+    with pytest.raises(NotFound):
+        store.is_running("../escape")
+
+    ev = store.reserve_run(job.batch_id)
+    assert store.is_running(job.batch_id) is True
+    with pytest.raises(InputError, match="already running"):
+        store.reserve_run(job.batch_id)
+    with pytest.raises(InputError, match="already running"):
+        store.run_batch(job.batch_id, lambda fn, data, opts, check: "run_x")
+
+    # Wrong/stale reservation is rejected without disturbing the active slot.
+    with pytest.raises(InputError, match="reservation"):
+        store.run_batch(job.batch_id, lambda fn, data, opts, check: "run_x", reserved_event=threading.Event())
+    assert store.is_running(job.batch_id) is True
+
+    # Hand the reserved event to run_batch; it releases the slot on completion.
+    finished = store.run_batch(job.batch_id, lambda fn, data, opts, check: f"run_{fn}", reserved_event=ev)
+    assert finished.state == "completed"
+    assert store.is_running(job.batch_id) is False
+    assert store.has_eligible_items(job.batch_id) is False
+    assert store.has_eligible_items(job.batch_id, retry_failed_only=True) is False
+
+    # Reserved run on batch with no eligible items still releases cleanly.
+    ev2 = store.reserve_run(job.batch_id, retry_failed_only=True)
+    noop = store.retry_failed(job.batch_id, lambda fn, data, opts, check: "never", reserved_event=ev2)
+    assert noop.state == "completed"
+    assert store.is_running(job.batch_id) is False
+
+    # Manual release_run cleans up when spawning a background worker fails.
+    ev3 = store.reserve_run(job.batch_id)
+    store.release_run(job.batch_id, threading.Event())
+    assert store.is_running(job.batch_id) is True
+    store.release_run(job.batch_id, ev3)
+    assert store.is_running(job.batch_id) is False
+
+
+def test_per_item_input_cleanup_preserves_failed_for_retry(tmp_path):
+    store = BatchStore(tmp_path)
+    job = store.create_batch([("ok.png", b"ok"), ("fail.png", b"fail")])
+    by_name = {i.filename: i for i in job.items}
+    inputs_dir = tmp_path / job.batch_id / "inputs"
+    ok_bin = inputs_dir / f"{by_name['ok.png'].item_id}.bin"
+    fail_bin = inputs_dir / f"{by_name['fail.png'].item_id}.bin"
+    assert ok_bin.exists() and fail_bin.exists()
+
+    def processor(filename: str, data: bytes, options: dict, check) -> str:
+        if filename == "fail.png":
+            raise RuntimeError("transient error")
+        return "run_ok"
+
+    first = store.run_batch(job.batch_id, processor)
+    assert first.state == "partial_failure"
+    assert not ok_bin.exists()
+    assert fail_bin.exists()
+    assert inputs_dir.exists()
+
+    retried = store.retry_failed(job.batch_id, lambda fn, data, opts, check: "run_fail")
+    assert retried.state == "completed"
+    assert not fail_bin.exists()
+    assert not inputs_dir.exists()
+
+
+def test_cancel_batch_does_not_rewrite_terminal_manifest(tmp_path):
+    store = BatchStore(tmp_path)
+    job = store.create_batch([("only.png", b"1")])
+    done = store.run_batch(job.batch_id, lambda fn, data, opts, check: "run_only")
+    assert done.state == "completed"
+
+    manifest = tmp_path / job.batch_id / "batch.json"
+    before_bytes = manifest.read_bytes()
+    after = store.cancel_batch(job.batch_id)
+    assert after.state == "completed"
+    assert manifest.read_bytes() == before_bytes
+
+
+def test_export_batch_tolerates_missing_run_and_neutralizes_whitespace_formulas(tmp_path):
+    store = BatchStore(tmp_path)
+    job = store.create_batch(
+        [
+            ("gone.png", b"1"),
+            ("nl.png", b"2"),
+            ("sp.png", b"3"),
+            ("tab.png", b"4"),
+        ]
+    )
+    run_map = {"gone.png": "run_missing", "nl.png": "run_nl", "sp.png": "run_sp", "tab.png": "run_tab"}
+    store.run_batch(job.batch_id, lambda fn, data, opts, check: run_map[fn])
+
+    payloads = {
+        "run_nl": {"text": "\n=1"},
+        "run_sp": {"text": " =1+1"},
+        "run_tab": {"text": "\t@foo"},
+    }
+
+    def loader(run_id: str) -> dict:
+        if run_id == "run_missing":
+            raise NotFound("Run was deleted.")
+        return payloads[run_id]
+
+    raw_json, _, _ = store.export_batch(job.batch_id, "json", run_loader=loader)
+    parsed = json.loads(raw_json.decode("utf-8"))
+    by_name = {item["filename"]: item for item in parsed["items"]}
+    assert by_name["gone.png"]["text"] is None
+    assert by_name["gone.png"]["missing_run"] is True
+    assert by_name["nl.png"]["text"] == "\n=1"
+
+    raw_csv, _, _ = store.export_batch(job.batch_id, "csv", run_loader=loader)
+    rows = list(csv.DictReader(io.StringIO(raw_csv.decode("utf-8"))))
+    csv_by_name = {row["filename"]: row for row in rows}
+    assert csv_by_name["gone.png"]["text"] == ""
+    assert csv_by_name["nl.png"]["text"] == "'\n=1"
+    assert csv_by_name["sp.png"]["text"] == "' =1+1"
+    assert csv_by_name["tab.png"]["text"] == "'\t@foo"
+
+    raw_txt, _, _ = store.export_batch(job.batch_id, "txt", run_loader=loader)
+    txt = raw_txt.decode("utf-8")
+    assert "gone.png [completed]" in txt
+    assert "nl.png [completed]" in txt

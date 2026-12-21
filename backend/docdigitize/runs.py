@@ -19,7 +19,7 @@ from .errors import InputError, NotFound
 from .imaging import encode
 from .pipeline import PageResult, RunOptions
 
-_ID = re.compile(r"^[0-9a-f]{12}$")
+_ID = re.compile(r"\A[0-9a-f]{12}\Z")
 STAGES = ("original", "deskewed", "normalized", "enhanced", "binary")
 
 
@@ -86,8 +86,12 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
            "source": {"name": name, "kind": kind, "sample_id": sample_id, "pages": len(pages)},
            "options": {"preprocess": asdict(opts.preprocess), "engines": opts.engines, "weights": opts.weights,
                        "run_zero_weight": opts.run_zero_weight,
+                       "detector": opts.detector,
+                       "crop_pad": opts.crop_pad,
                        "analyze_structure": opts.analyze_structure,
-                       "detect_tables": opts.detect_tables},
+                       "detect_tables": opts.detect_tables,
+                       "max_workers": opts.max_workers,
+                       "profile": opts.profile},
            "engines_used": used,
            "engines": [{k: s[k] for k in ("name", "label", "version", "model", "case_aware")}
                        for s in engine_statuses() if s["name"] in used],
@@ -150,7 +154,13 @@ def recent(limit: int = 30, q: str = "") -> list[dict]:
     if not settings.runs_dir.exists():
         return []
     out = []
-    for d in sorted(settings.runs_dir.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True):
+    entries: list[tuple[float, Path]] = []
+    for d in settings.runs_dir.iterdir():
+        try:
+            entries.append((d.stat().st_mtime, d))
+        except OSError:
+            continue
+    for _, d in sorted(entries, key=lambda item: item[0], reverse=True):
         p = d / "run.json"
         if not p.exists():
             continue

@@ -450,16 +450,296 @@ def test_complete_privacy_retries_timeout_and_truncation(monkeypatch):
         "settings",
         dataclasses.replace(C.settings, openai_base_url="http://localhost:11434/v1", openai_model="llama3"),
     )
-    monkeypatch.setattr(
-        C.httpx,
-        "post",
-        lambda *a, **k: Resp(200, {"choices": [{"finish_reason": "length", "message": {"content": '{"lines": ["a'}}]}),
-    )
+    client_kwargs = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            client_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, *_a, **_k):
+            return Resp(200, {"choices": [{"finish_reason": "length", "message": {"content": '{"lines": ["a'}}]})
+
+    monkeypatch.setattr(C.httpx, "Client", FakeClient)
     with pytest.raises(InputError, match="truncated"):
         C._complete("p", C.CorrectionRequest(provider="openai", local_only=True), None)
+    assert client_kwargs == [{"trust_env": False, "follow_redirects": False}]
 
     # Truncated raw JSON parser check
     with pytest.raises(InputError, match="truncated"):
         C._parse_lines('{"lines": ["hello world')
     with pytest.raises(InputError, match="truncated"):
         C._parse_lines('{"lines": ["hello"]')
+
+
+def test_error_message_handles_non_dict_bodies_and_redacts():
+    class Resp:
+        def __init__(self, payload, text):
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    assert "str-err" in C._error_message(Resp({"error": "str-err"}, "raw"))
+    assert "raw-none" in C._error_message(Resp({"error": None}, "raw-none"))
+    assert "raw-list" in C._error_message(Resp([{"error": 1}], "raw-list"))
+    redacted = C._error_message(Resp({"error": "x-goog-api-key: mysecretvalue999"}, "raw"))
+    assert "mysecretvalue999" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_safe_timeout_rejects_non_finite_and_out_of_range():
+    assert C._safe_timeout(float("nan"), 60.0) == 60.0
+    assert C._safe_timeout(float("inf"), 60.0) == 60.0
+    assert C._safe_timeout(0.0, 60.0) == 60.0
+    assert C._safe_timeout(-1.0, 60.0) == 60.0
+    assert C._safe_timeout(301.0, 60.0) == 60.0
+    assert C._safe_timeout(True, 60.0) == 60.0
+    assert C._safe_timeout(15.0, 60.0) == 15.0
+
+
+def test_connect_error_strips_userinfo_query_and_fragment_from_base_url(monkeypatch):
+    monkeypatch.setattr(
+        C,
+        "settings",
+        dataclasses.replace(
+            C.settings,
+            openai_base_url="http://user:topsecret@localhost:11434/v1?api_key=qsecret#frag",
+            openai_model="llama3",
+        ),
+    )
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, *_a, **_k):
+            raise C.httpx.ConnectError("refused")
+
+    monkeypatch.setattr(C.httpx, "Client", FakeClient)
+    with pytest.raises(InputError) as exc:
+        C._complete("p", C.CorrectionRequest(provider="openai", local_only=True), None)
+    msg = str(exc.value)
+    assert "http://localhost:11434" in msg
+    assert "user" not in msg
+    assert "topsecret" not in msg
+    assert "qsecret" not in msg
+    assert "frag" not in msg
+
+
+def test_span_votes_and_alts_isolates_multiword_votes():
+    w0 = Word(text="foo", conf=0.4, votes={"paddle": "foo", "crnn": "f00", "easyocr": "fooo"}, support=["paddle"], flagged=True)
+    w1 = Word(text="bar", conf=0.4, votes={"paddle": "bar", "crnn": None, "easyocr": "barr"}, support=["paddle"], flagged=True)
+    votes, alts = C._span_votes_and_alts([w0, w1], "foo bar")
+    assert votes == {"foo bar", "fooo barr"}
+    assert "foo" not in votes
+    assert "f00" not in votes
+    assert alts == ["fooo barr"]
+
+
+def test_number_protection_decimals_signs_fractions_and_digit_to_letter():
+    assert C._is_number_or_date_change_rejected(["2024"], ["ZOZ4"], {"2024"}) is True
+    assert C._is_number_or_date_change_rejected(["10O"], ["100"], {"10o"}) is False
+    assert C._is_number_or_date_change_rejected(["1.O"], ["1.0"], {"1.o"}) is False
+    assert C._is_number_or_date_change_rejected(["$10.50"], ["10.50"], {"$10.50"}) is True
+    assert C._is_number_or_date_change_rejected(["$10.50"], ["$1050"], {"$10.50"}) is True
+    assert C._is_number_or_date_change_rejected(["-10"], ["10"], {"-10"}) is True
+    assert C._is_number_or_date_change_rejected(["+5"], ["5"], {"+5"}) is True
+    assert C._is_number_or_date_change_rejected(["1/2"], ["12"], {"1/2"}) is True
+    assert C._is_number_or_date_change_rejected(["hello"], ["h3llo"], {"hello"}) is True
+    assert C._is_number_or_date_change_rejected(["hello"], ["h3llo"], {"hello", "h3llo"}) is False
+
+
+def test_proper_noun_protection_on_delete_lowercasing_and_multiword_replace():
+    # Delete mid-sentence proper noun is rejected.
+    pn_del_line = [
+        ConsensusLine(
+            0, (0, 0, 10, 10), [], {},
+            [
+                Word(text="Visit", conf=0.95, votes={"paddle": "Visit", "crnn": "Visit"}, support=["paddle"], flagged=False),
+                Word(text="London", conf=0.40, votes={"paddle": "London", "crnn": None}, support=["paddle"], flagged=True),
+                Word(text="soon", conf=0.95, votes={"paddle": "soon", "crnn": "soon"}, support=["paddle"], flagged=False),
+            ],
+            "Visit London soon",
+            0.7,
+        )
+    ]
+    out, rev, audit = C.enforce_with_audit(pn_del_line, ["Visit soon"], strategy="votes_only")
+    assert out == ["Visit London soon"]
+    assert rev == 1
+    assert audit[0]["rejection_reason"] == "proper_noun_protected"
+
+    # Lowercasing a proper noun without exact-case vote is rejected.
+    pn_case_line = [
+        ConsensusLine(
+            0, (0, 0, 10, 10), [], {},
+            [
+                Word(text="Visit", conf=0.95, votes={"paddle": "Visit", "crnn": "Visit"}, support=["paddle"], flagged=False),
+                Word(text="London", conf=0.40, votes={"paddle": "London", "crnn": "London"}, support=["paddle"], flagged=True),
+            ],
+            "Visit London",
+            0.7,
+        )
+    ]
+    out2, rev2, audit2 = C.enforce_with_audit(pn_case_line, ["Visit london"])
+    assert out2 == ["Visit London"]
+    assert rev2 == 1
+    assert audit2[0]["rejection_reason"] == "proper_noun_protected"
+
+    # Multi-word replace with mid-sentence proper noun change is rejected.
+    mw_line = [
+        ConsensusLine(
+            0, (0, 0, 10, 10), [], {},
+            [
+                Word(text="Visit", conf=0.95, votes={"paddle": "Visit", "crnn": "Visit"}, support=["paddle"], flagged=False),
+                Word(text="London", conf=0.40, votes={"paddle": "London", "crnn": "London"}, support=["paddle"], flagged=True),
+                Word(text="City", conf=0.40, votes={"paddle": "City", "crnn": "City"}, support=["paddle"], flagged=True),
+            ],
+            "Visit London City",
+            0.6,
+        )
+    ]
+    out3, rev3, audit3 = C.enforce_with_audit(mw_line, ["Visit Paris Town"])
+    assert out3 == ["Visit London City"]
+    assert rev3 == 2
+    assert audit3[0]["rejection_reason"] == "proper_noun_protected"
+
+
+def test_votes_only_multiword_delete_requires_all_words_nullable():
+    mw_line = [
+        ConsensusLine(
+            0, (0, 0, 10, 10), [], {},
+            [
+                Word(text="Keep", conf=0.95, votes={"paddle": "Keep", "crnn": "Keep"}, support=["paddle"], flagged=False),
+                Word(text="um", conf=0.40, votes={"paddle": "um", "crnn": None}, support=["paddle"], flagged=True),
+                Word(text="er", conf=0.40, votes={"paddle": "er", "crnn": "or"}, support=["paddle"], flagged=True),
+            ],
+            "Keep um er",
+            0.6,
+        )
+    ]
+    out, rev, audit = C.enforce_with_audit(mw_line, ["Keep"], strategy="votes_only")
+    assert out == ["Keep um er"]
+    assert rev == 2
+    assert all(e["rejection_reason"] == "not_in_ocr_votes" for e in audit)
+
+    # When every word has a None vote, deletion is allowed.
+    mw_line[0].words[2].votes["crnn"] = None
+    out2, rev2, audit2 = C.enforce_with_audit(mw_line, ["Keep"], strategy="votes_only")
+    assert out2 == ["Keep"]
+    assert rev2 == 0
+    assert all(e["status"] == "accepted" for e in audit2)
+
+
+def test_insert_audit_entry_uses_distinct_word_id():
+    out_c, rev_c, audit_c = C.enforce_with_audit([LINES[1]], ["dark; extra and"])
+    assert out_c == ["dark; and"]
+    assert rev_c == 1
+    assert audit_c[0]["word_id"] == "line_1_ins_1"
+
+    out_f, rev_f, audit_f = C._apply_free_mode([LINES[1]], ["dark; extra and"])
+    assert out_f == ["dark; extra and"]
+    assert rev_f == 0
+    assert audit_f[0]["word_id"] == "line_1_ins_1"
+
+
+def test_complete_rejects_malformed_provider_json_shapes(monkeypatch):
+    class Resp:
+        status_code = 200
+        headers = {}
+        text = ""
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    for bad in (
+        [],
+        {"candidates": None},
+        {"candidates": [None]},
+        {"candidates": [{"content": {"parts": "oops"}}]},
+        {"candidates": [{"content": {"parts": [{"text": 123}]}}]},
+    ):
+        monkeypatch.setattr(C.httpx, "post", lambda *_a, _b=bad, **_k: Resp(_b))
+        with pytest.raises(InputError):
+            C._complete("p", C.CorrectionRequest(provider="gemini", api_key="k"), None)
+
+    monkeypatch.setattr(
+        C,
+        "settings",
+        dataclasses.replace(C.settings, openai_base_url="http://localhost:11434/v1", openai_model="llama3"),
+    )
+    for bad in (
+        [],
+        {"choices": []},
+        {"choices": [{"message": None}]},
+        {"choices": [{"message": {"content": None}}]},
+    ):
+        class FakeClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def post(self, *_a, _b=bad, **_k):
+                return Resp(_b)
+
+        monkeypatch.setattr(C.httpx, "Client", FakeClient)
+        with pytest.raises(InputError):
+            C._complete("p", C.CorrectionRequest(provider="openai", local_only=True), None)
+
+
+def test_complete_normalizes_provider_and_base_url_whitespace(monkeypatch):
+    monkeypatch.setattr(
+        C,
+        "settings",
+        dataclasses.replace(C.settings, openai_base_url="  http://localhost:11434/v1  ", openai_model="llama3"),
+    )
+    seen_urls = []
+
+    class Resp:
+        status_code = 200
+        headers = {}
+        text = "{}"
+
+        def json(self):
+            return {"choices": [{"finish_reason": "stop", "message": {"content": '{"lines": ["ok"]}'}}]}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, url, **_k):
+            seen_urls.append(url)
+            return Resp()
+
+    monkeypatch.setattr(C.httpx, "Client", FakeClient)
+    text, provider, model = C._complete("p", C.CorrectionRequest(provider="  OpenAI ", local_only=True), None)
+    assert text == '{"lines": ["ok"]}'
+    assert provider == "openai"
+    assert model == "llama3"
+    assert seen_urls == ["http://localhost:11434/v1/chat/completions"]

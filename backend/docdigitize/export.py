@@ -22,6 +22,7 @@ from xml.sax.saxutils import escape, quoteattr
 from PIL import Image
 
 from .review import final_lines, final_words
+from .security import neutralize_csv_cell
 
 PAGE_NS = "http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15"
 
@@ -136,7 +137,7 @@ def to_tables_csv(run: dict) -> str:
                 buf.write("\n")
             first = False
             for row in grid:
-                writer.writerow(row)
+                writer.writerow([neutralize_csv_cell(cell) for cell in row])
     return buf.getvalue()
 
 
@@ -171,11 +172,24 @@ def to_json(run: dict) -> str:
 
 
 def _clamp_box(box, w: int, h: int) -> tuple[int, int, int, int]:
-    x0, y0, x1, y1 = box
-    cx0 = min(max(0, round(x0)), max(0, w))
-    cy0 = min(max(0, round(y0)), max(0, h))
-    cx1 = min(max(cx0, round(x1)), max(0, w))
-    cy1 = min(max(cy0, round(y1)), max(0, h))
+    max_w = max(0, int(w))
+    max_h = max(0, int(h))
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return 0, 0, max_w, max_h
+    vals: list[float] = []
+    for v in box:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            return 0, 0, max_w, max_h
+        vals.append(float(v))
+    x0, y0, x1, y1 = vals
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    cx0 = min(max(0, round(x0)), max_w)
+    cy0 = min(max(0, round(y0)), max_h)
+    cx1 = min(max(cx0, round(x1)), max_w)
+    cy1 = min(max(cy0, round(y1)), max_h)
     return cx0, cy0, cx1, cy1
 
 

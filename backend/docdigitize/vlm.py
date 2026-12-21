@@ -13,6 +13,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -20,7 +21,7 @@ from dataclasses import asdict, dataclass, field
 import httpx
 import numpy as np
 
-from . import imaging
+from . import imaging, security
 from .config import settings
 from .errors import InputError
 from .model import Box, ConsensusLine, Word
@@ -28,6 +29,22 @@ from .model import Box, ConsensusLine, Word
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _MAX_ALTERNATIVES = 6
+_MAX_TIMEOUT_S = 300.0
+_BIDI_CHARS = frozenset(chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A)))
+_OCR_LETTER_TO_DIGIT = {
+    "o": "0",
+    "O": "0",
+    "l": "1",
+    "I": "1",
+    "i": "1",
+    "|": "1",
+    "z": "2",
+    "Z": "2",
+    "s": "5",
+    "S": "5",
+    "b": "8",
+    "B": "8",
+}
 
 
 @dataclass
@@ -127,6 +144,20 @@ def is_cloud_provider(provider: str, base_url: str = "") -> bool:
     return True
 
 
+def _is_finite_number(val: object) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    return float(val) if _is_finite_number(val) else default
+
+
+def _safe_timeout(val: object, default: float = 30.0) -> float:
+    if not _is_finite_number(val) or not (0.0 < float(val) <= _MAX_TIMEOUT_S):
+        return default
+    return float(val)
+
+
 def classify_region_tier(
     conf: float,
     *,
@@ -140,9 +171,11 @@ def classify_region_tier(
     pol = policy if policy is not None else FallbackPolicy()
     if vlm_attempted:
         return "vlm_accepted" if vlm_accepted else "human_review"
-    if conf < pol.tier_vlm_below_conf or risk_score >= pol.min_risk_score:
+    conf_val = _safe_float(conf, 0.0)
+    risk_val = _safe_float(risk_score, 0.0)
+    if conf_val < pol.tier_vlm_below_conf or risk_val >= pol.min_risk_score:
         return "vlm_fallback"
-    if flagged or conf < pol.tier_normal_min_conf:
+    if flagged or conf_val < pol.tier_normal_min_conf:
         return "contextual"
     return "ensemble"
 
@@ -151,6 +184,7 @@ def _is_valid_box(box: Box | None) -> bool:
     return (
         box is not None
         and len(box) == 4
+        and all(_is_finite_number(c) for c in box)
         and box[2] > box[0]
         and box[3] > box[1]
     )
@@ -173,7 +207,7 @@ def _extract_alternatives(words: list[Word], original_text: str) -> list[str]:
     seen: set[str] = {orig_cf} if orig_cf else set()
     alts: list[str] = []
     if len(words) == 1:
-        candidates = [v for v in words[0].votes.values() if v]
+        candidates = [v for v in words[0].votes.values() if isinstance(v, str) and v.strip()]
     else:
         engines: list[str] = []
         for w in words:
@@ -182,9 +216,9 @@ def _extract_alternatives(words: list[Word], original_text: str) -> list[str]:
                     engines.append(eng)
         candidates = []
         for eng in engines:
-            joined = " ".join(w.votes[eng] for w in words if w.votes.get(eng))
-            if joined:
-                candidates.append(joined)
+            per_word = [w.votes.get(eng) for w in words]
+            if all(isinstance(v, str) and v.strip() for v in per_word):
+                candidates.append(" ".join(v.strip() for v in per_word))
     for raw in candidates:
         cleaned = raw.strip()
         cf = cleaned.casefold()
@@ -208,9 +242,9 @@ def _collect_difficult_regions(
             idx
             for idx, w in enumerate(line.words)
             if classify_region_tier(
-                w.conf,
+                _safe_float(w.conf, 0.0),
                 flagged=w.flagged,
-                risk_score=float(getattr(w, "risk_score", 0.0) or 0.0),
+                risk_score=_safe_float(getattr(w, "risk_score", 0.0), 0.0),
                 policy=policy,
             )
             == "vlm_fallback"
@@ -227,20 +261,23 @@ def _collect_difficult_regions(
             spans.append(cur)
             for span in spans:
                 span_words = [line.words[i] for i in span]
+                box = _union_box(span_words, line.box)
+                if not _is_valid_box(box):
+                    continue
                 orig_text = " ".join(w.text for w in span_words)
                 region_id = (
                     f"line_{line.id}_w{span[0]}"
                     if len(span) == 1
                     else f"line_{line.id}_w{span[0]}_{span[-1]}"
                 )
-                ocr_conf = float(min(w.conf for w in span_words))
-                risk_score = float(max(getattr(w, "risk_score", 0.0) or 0.0 for w in span_words))
+                ocr_conf = min(_safe_float(w.conf, 0.0) for w in span_words)
+                risk_score = max(_safe_float(getattr(w, "risk_score", 0.0), 0.0) for w in span_words)
                 regions.append(
                     DifficultRegion(
                         region_id=region_id,
                         line_id=line.id,
                         word_indices=list(span),
-                        box=_union_box(span_words, line.box),
+                        box=box,
                         original_text=orig_text,
                         alternatives=_extract_alternatives(span_words, orig_text),
                         ocr_conf=ocr_conf,
@@ -248,10 +285,12 @@ def _collect_difficult_regions(
                         tier="vlm_fallback",
                     )
                 )
-        elif line.conf < policy.tier_vlm_below_conf:
+        elif _safe_float(line.conf, 0.0) < policy.tier_vlm_below_conf:
+            if not _is_valid_box(line.box):
+                continue
             span = list(range(len(line.words)))
             orig_text = " ".join(w.text for w in line.words)
-            risk_score = float(max(getattr(w, "risk_score", 0.0) or 0.0 for w in line.words))
+            risk_score = max(_safe_float(getattr(w, "risk_score", 0.0), 0.0) for w in line.words)
             regions.append(
                 DifficultRegion(
                     region_id=f"line_{line.id}_line",
@@ -260,7 +299,7 @@ def _collect_difficult_regions(
                     box=line.box,
                     original_text=orig_text,
                     alternatives=_extract_alternatives(line.words, orig_text),
-                    ocr_conf=float(line.conf),
+                    ocr_conf=_safe_float(line.conf, 0.0),
                     risk_score=risk_score,
                     tier="vlm_fallback",
                 )
@@ -281,9 +320,9 @@ def crop_region_jpeg(page_bgr: np.ndarray, box: Box, pad: int = 8) -> bytes:
     """Crop a region box with padding clamped to page bounds and return JPEG bytes."""
     if page_bgr is None or page_bgr.size == 0 or page_bgr.ndim < 2:
         raise InputError("Cannot crop region from an empty page image.")
-    x0, y0, x1, y1 = box
-    if x1 <= x0 or y1 <= y0:
+    if not _is_valid_box(box):
         raise InputError("Region box is degenerate.")
+    x0, y0, x1, y1 = box
     h, w = page_bgr.shape[:2]
     pad_px = max(0, int(pad))
     cx0 = max(0, int(math.floor(x0)) - pad_px)
@@ -298,6 +337,40 @@ def crop_region_jpeg(page_bgr: np.ndarray, box: Box, pad: int = 8) -> bytes:
     return imaging.encode(crop, ".jpg")
 
 
+def _is_ocr_letter_to_digit(orig: str, cand: str) -> bool:
+    if len(orig) != len(cand):
+        return False
+    for c1, c2 in zip(orig, cand):
+        if c1 == c2:
+            continue
+        if _OCR_LETTER_TO_DIGIT.get(c1) != c2:
+            return False
+    return True
+
+
+def _numeric_signature(text: str) -> tuple[list[str], list[str], int, list[str], int]:
+    digits = re.findall(r"\d", text)
+    currencies = re.findall(r"[$€£¥%]", text)
+    decimals = len(re.findall(r"\d\.\d", text))
+    signs = re.findall(r"(?:^|[\s(\[$€£¥])([+-])(?=\d)", text)
+    fractions = len(re.findall(r"\d/\d", text))
+    return digits, currencies, decimals, signs, fractions
+
+
+def _is_numeric_change_rejected(orig: str, cand: str) -> bool:
+    old_digits, old_curr, old_dec, old_signs, old_frac = _numeric_signature(orig)
+    new_digits, new_curr, new_dec, new_signs, new_frac = _numeric_signature(cand)
+    if not old_digits:
+        return bool(new_digits)
+    if old_curr != new_curr or old_signs != new_signs:
+        return True
+    if _is_ocr_letter_to_digit(orig, cand):
+        return False
+    if old_dec != new_dec or old_frac != new_frac:
+        return True
+    return old_digits != new_digits
+
+
 def validate_vlm_response(
     original: str,
     alternatives: list[str],
@@ -307,16 +380,11 @@ def validate_vlm_response(
 ) -> tuple[bool, str | None]:
     """Validate a VLM region transcription against hallucination and drift."""
     if confidence is not None:
-        if (
-            isinstance(confidence, bool)
-            or not isinstance(confidence, (int, float))
-            or not math.isfinite(confidence)
-            or not (0.0 <= float(confidence) <= 1.0)
-        ):
+        if not _is_finite_number(confidence) or not (0.0 <= float(confidence) <= 1.0):
             return False, "invalid_confidence"
     if not isinstance(candidate, str):
         return False, "invalid_type"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+    if any(unicodedata.category(ch) == "Cc" or ch in _BIDI_CHARS for ch in candidate):
         return False, "control_characters"
     cand = candidate.strip()
     if not cand:
@@ -326,33 +394,47 @@ def validate_vlm_response(
     cand_cf = cand.casefold()
     if cand_cf == orig_cf:
         return True, None
-    alt_cf = {a.strip().casefold() for a in alternatives if isinstance(a, str) and a.strip()}
-    if cand_cf in alt_cf:
-        return True, None
     orig_words = orig.split()
     cand_words = cand.split()
+    orig_len = len(orig_cf)
+    cand_len = len(cand_cf)
+    alt_cf = {a.strip().casefold() for a in alternatives if isinstance(a, str) and a.strip()}
+    if cand_cf in alt_cf:
+        if len(cand_words) > max(len(orig_words) * 3, 4):
+            return False, "hallucinated_prose"
+        if cand_len > max(orig_len * 4 + 8, 24):
+            return False, "length_divergence"
+        return True, None
+    if _is_numeric_change_rejected(orig, cand):
+        return False, "number_or_date_protected"
+    is_short_swap = (
+        len(orig_words) == 1
+        and len(cand_words) == 1
+        and orig_len <= 2
+        and cand_len <= 2
+    )
+    if orig_len <= 3:
+        if is_short_swap:
+            return True, None
+        if len(cand_words) > len(orig_words):
+            return False, "hallucinated_prose"
+        if cand_len > max(orig_len * 2 + 2, 5):
+            return False, "length_divergence"
+        sim = difflib.SequenceMatcher(None, orig_cf, cand_cf).ratio()
+        if sim < 0.30 and not (abs(orig_len - cand_len) <= 1 and len(set(orig_cf) & set(cand_cf)) >= 1):
+            return False, "low_similarity"
+        return True, None
     max_words = max(len(orig_words) * 2, len(orig_words) + 2)
     if len(cand_words) > max_words:
         return False, "hallucinated_prose"
-    orig_len = len(orig_cf)
-    cand_len = len(cand_cf)
     max_len = max(orig_len * 2 + 2, orig_len + 4)
     min_len = max(1, orig_len // 2 - 1) if orig_len > 0 else 1
     if cand_len > max_len or cand_len < min_len:
         return False, "length_divergence"
-    if orig_len > 3:
-        sim = difflib.SequenceMatcher(None, orig_cf, cand_cf).ratio()
-        if sim < 0.40:
-            return False, "low_similarity"
+    sim = difflib.SequenceMatcher(None, orig_cf, cand_cf).ratio()
+    if sim < 0.40:
+        return False, "low_similarity"
     return True, None
-
-
-def _redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
-    out = text
-    for secret in secrets:
-        if secret and len(secret) >= 4 and secret in out:
-            out = out.replace(secret, "[REDACTED]")
-    return out
 
 
 def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
@@ -372,41 +454,60 @@ def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
 
 def _http_error_message(r: httpx.Response, secrets: tuple[str, ...]) -> str:
     try:
-        msg = str(r.json().get("error", {}).get("message", r.text))[:300]
+        payload = r.json()
     except ValueError:
         msg = r.text[:300]
-    return _redact_secrets(msg, secrets)
+    else:
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                raw_msg = err.get("message")
+                msg = str(raw_msg if raw_msg is not None else r.text)[:300]
+            else:
+                msg = str(err or r.text)[:300]
+        else:
+            msg = r.text[:300]
+    return security.redact_secrets(msg, extra_secrets=secrets)
 
 
-def _make_default_transport(max_retries: int, secrets: tuple[str, ...]) -> Callable:
+def _make_default_transport(
+    max_retries: int,
+    secrets: tuple[str, ...],
+    *,
+    local_only: bool = False,
+) -> Callable:
     retries = max(0, min(max_retries, 5))
 
     def _send(provider: str, url: str, headers: dict, body: dict, timeout: float) -> dict:
         last_exc: Exception | None = None
-        for attempt in range(retries + 1):
-            try:
-                r = httpx.post(url, headers=headers, json=body, timeout=timeout)
-            except httpx.ReadTimeout as ex:
-                raise InputError(f"VLM request timed out: {type(ex).__name__}") from ex
-            except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as ex:
-                last_exc = ex
-                if attempt < retries:
-                    time.sleep(_retry_delay(attempt))
+        with httpx.Client(trust_env=not local_only, follow_redirects=False) as client:
+            for attempt in range(retries + 1):
+                try:
+                    r = client.post(url, headers=headers, json=body, timeout=timeout)
+                except httpx.ReadTimeout as ex:
+                    raise InputError(f"VLM request timed out: {type(ex).__name__}") from ex
+                except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as ex:
+                    last_exc = ex
+                    if attempt < retries:
+                        time.sleep(_retry_delay(attempt))
+                        continue
+                    raise InputError(
+                        f"VLM request failed after {retries + 1} attempts: {type(ex).__name__}"
+                    ) from ex
+                except httpx.ConnectError as ex:
+                    raise InputError(f"Couldn't reach {provider} VLM endpoint.") from ex
+                if r.status_code in _RETRY_STATUSES and attempt < retries:
+                    time.sleep(_retry_delay(attempt, r))
                     continue
-                raise InputError(
-                    f"VLM request failed after {retries + 1} attempts: {type(ex).__name__}"
-                ) from ex
-            except httpx.ConnectError as ex:
-                raise InputError(f"Couldn't reach {provider} VLM endpoint.") from ex
-            if r.status_code in _RETRY_STATUSES and attempt < retries:
-                time.sleep(_retry_delay(attempt, r))
-                continue
-            if r.status_code != 200:
-                raise InputError(
-                    f"{provider.capitalize()} returned HTTP {r.status_code}: "
-                    f"{_http_error_message(r, secrets)}"
-                )
-            return r.json()
+                if r.status_code != 200:
+                    raise InputError(
+                        f"{provider.capitalize()} returned HTTP {r.status_code}: "
+                        f"{_http_error_message(r, secrets)}"
+                    )
+                try:
+                    return r.json()
+                except ValueError as ex:
+                    raise InputError(f"{provider.capitalize()} returned invalid JSON.") from ex
         raise InputError(f"VLM request failed after {retries + 1} attempts: {last_exc}")
 
     return _send
@@ -478,15 +579,34 @@ def _build_prompt(region: DifficultRegion) -> str:
     )
 
 
+class _VLMPayloadError(InputError):
+    """InputError carrying provider-reported token counts from a failed/truncated response."""
+
+    def __init__(self, message: str, prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+
+
+def _extract_reported_tokens(usage: dict | None) -> tuple[int, int]:
+    if not isinstance(usage, dict):
+        return 0, 0
+    p_raw = usage.get("promptTokenCount", usage.get("prompt_tokens"))
+    c_raw = usage.get("candidatesTokenCount", usage.get("completion_tokens"))
+    p_tok = int(p_raw) if (_is_finite_number(p_raw) and float(p_raw) >= 0.0) else 0
+    c_tok = int(c_raw) if (_is_finite_number(c_raw) and float(c_raw) >= 0.0) else 0
+    return p_tok, c_tok
+
+
 def _extract_tokens(usage: dict | None, prompt: str, raw_text: str) -> tuple[int, int]:
     if isinstance(usage, dict):
         p_raw = usage.get("promptTokenCount", usage.get("prompt_tokens"))
         c_raw = usage.get("candidatesTokenCount", usage.get("completion_tokens"))
-        if isinstance(p_raw, (int, float)) and not isinstance(p_raw, bool) and p_raw >= 0:
+        if _is_finite_number(p_raw) and float(p_raw) >= 0.0:
             p_tok = int(p_raw)
         else:
             p_tok = max(1, len(prompt) // 4)
-        if isinstance(c_raw, (int, float)) and not isinstance(c_raw, bool) and c_raw >= 0:
+        if _is_finite_number(c_raw) and float(c_raw) >= 0.0:
             c_tok = int(c_raw)
         else:
             c_tok = max(1, len(raw_text) // 4) if raw_text else 0
@@ -501,29 +621,59 @@ def _parse_vlm_payload(
     if not isinstance(payload, dict):
         raise InputError("The VLM transport returned a non-object payload.")
     if "candidates" in payload:
-        try:
-            cand = payload["candidates"][0]
-        except (KeyError, IndexError, TypeError) as ex:
-            raise InputError("Gemini VLM returned no candidates.") from ex
+        p_err, c_err = _extract_reported_tokens(payload.get("usageMetadata"))
+        cands = payload.get("candidates")
+        if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
+            raise _VLMPayloadError("Gemini VLM returned no candidates.", p_err, c_err)
+        cand = cands[0]
         if cand.get("finishReason") == "MAX_TOKENS":
-            raise InputError("The VLM response was truncated (token limit reached).")
+            raise _VLMPayloadError(
+                "The VLM response was truncated (token limit reached).", p_err, c_err
+            )
+        content = cand.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            raise _VLMPayloadError("Gemini VLM returned no text.", p_err, c_err)
+        text_chunks: list[str] = []
+        for p in parts:
+            if not isinstance(p, dict):
+                raise _VLMPayloadError("Gemini VLM returned malformed part.", p_err, c_err)
+            t = p.get("text", "")
+            if t is None:
+                continue
+            if not isinstance(t, str):
+                raise _VLMPayloadError("Gemini VLM returned invalid text.", p_err, c_err)
+            text_chunks.append(t)
+        raw_text = "".join(text_chunks)
         try:
-            raw_text = "".join(p.get("text", "") for p in cand["content"]["parts"])
-        except (KeyError, TypeError) as ex:
-            raise InputError("Gemini VLM returned no text.") from ex
-        parsed = _parse_json_object(raw_text)
+            parsed = _parse_json_object(raw_text)
+        except InputError as ex:
+            raise _VLMPayloadError(str(ex), p_err, c_err) from ex
         p_tok, c_tok = _extract_tokens(payload.get("usageMetadata"), prompt, raw_text)
     elif "choices" in payload:
-        try:
-            choice = payload["choices"][0]
-        except (KeyError, IndexError, TypeError) as ex:
-            raise InputError("OpenAI-compatible VLM returned no choices.") from ex
+        p_err, c_err = _extract_reported_tokens(payload.get("usage"))
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise _VLMPayloadError("OpenAI-compatible VLM returned no choices.", p_err, c_err)
+        choice = choices[0]
         if choice.get("finish_reason") == "length":
-            raise InputError("The VLM response was truncated (token limit reached).")
-        raw_text = choice.get("message", {}).get("content", "")
+            raise _VLMPayloadError(
+                "The VLM response was truncated (token limit reached).", p_err, c_err
+            )
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise _VLMPayloadError(
+                "OpenAI-compatible VLM returned invalid message.", p_err, c_err
+            )
+        raw_text = message.get("content", "")
         if not isinstance(raw_text, str):
-            raise InputError("OpenAI-compatible VLM returned invalid message content.")
-        parsed = _parse_json_object(raw_text)
+            raise _VLMPayloadError(
+                "OpenAI-compatible VLM returned invalid message content.", p_err, c_err
+            )
+        try:
+            parsed = _parse_json_object(raw_text)
+        except InputError as ex:
+            raise _VLMPayloadError(str(ex), p_err, c_err) from ex
         p_tok, c_tok = _extract_tokens(payload.get("usage"), prompt, raw_text)
     else:
         parsed = payload
@@ -568,7 +718,7 @@ def _build_request(
             "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
         }
         return url, headers, body
-    url = settings.openai_base_url.rstrip("/") + "/chat/completions"
+    url = settings.openai_base_url.strip().rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     body = {
         "model": model,
@@ -602,13 +752,16 @@ def run_selective_vlm(
     if provider not in ("gemini", "openai"):
         raise InputError(f"Unknown VLM provider {provider!r} (use gemini or openai).")
 
-    cloud = is_cloud_provider(provider, settings.openai_base_url)
+    base_url = settings.openai_base_url.strip()
+    cloud = is_cloud_provider(provider, base_url)
     if policy.local_only and cloud:
         raise InputError("Cloud VLM processing is disabled in local-only mode.")
     if cloud and policy.cloud_consent is not True:
         raise InputError("Cloud VLM processing requires explicit consent.")
 
     raw_model = policy.model or (settings.gemini_model if provider == "gemini" else settings.openai_model)
+    model = _validate_model_name(raw_model, provider) if raw_model else ""
+
     all_eligible = _collect_difficult_regions(lines, policy)
     selected = all_eligible[: max(0, policy.max_crops_per_page)]
     skipped = max(0, len(all_eligible) - len(selected))
@@ -616,7 +769,7 @@ def run_selective_vlm(
     if not selected:
         return VLMFallbackResult(
             provider=provider,
-            model=raw_model or None,
+            model=model or None,
             local_only=policy.local_only,
             cloud_consent=policy.cloud_consent,
             regions=[],
@@ -627,7 +780,6 @@ def run_selective_vlm(
 
     if provider == "openai" and not raw_model and transport is None:
         raise InputError("Set OPENAI_MODEL (or policy.model) to use an OpenAI-compatible VLM.")
-    model = _validate_model_name(raw_model, provider) if raw_model else ""
 
     if provider == "gemini":
         effective_key = api_key or settings.gemini_api_key
@@ -636,13 +788,18 @@ def run_selective_vlm(
                 "No Gemini API key. Set GEMINI_API_KEY in backend/.env, or provide api_key."
             )
     else:
-        effective_key = api_key or settings.openai_api_key
+        effective_key = settings.openai_api_key
 
     secrets = tuple(
         s for s in (api_key, settings.gemini_api_key, settings.openai_api_key) if s and len(s) >= 4
     )
-    timeout = policy.timeout_s if policy.timeout_s > 0 else settings.llm_timeout_s
-    send = transport if transport is not None else _make_default_transport(policy.max_retries, secrets)
+    default_timeout = _safe_timeout(settings.llm_timeout_s, 30.0)
+    timeout = _safe_timeout(policy.timeout_s, default_timeout)
+    send = (
+        transport
+        if transport is not None
+        else _make_default_transport(policy.max_retries, secrets, local_only=policy.local_only)
+    )
 
     usage = UsageCostSummary()
     results: list[VLMRegionResult] = []
@@ -703,11 +860,15 @@ def run_selective_vlm(
             )
         except Exception as ex:
             usage.failed += 1
+            err_p_tok = ex.prompt_tokens if isinstance(ex, _VLMPayloadError) else 0
+            err_c_tok = ex.completion_tokens if isinstance(ex, _VLMPayloadError) else 0
+            usage.prompt_tokens += err_p_tok
+            usage.completion_tokens += err_c_tok
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             usage.total_ms += latency_ms
-            err_msg = _redact_secrets(
+            err_msg = security.redact_secrets(
                 str(ex) if isinstance(ex, InputError) else f"{type(ex).__name__}: {ex}",
-                secrets,
+                extra_secrets=secrets,
             )
             results.append(
                 VLMRegionResult(
@@ -728,8 +889,8 @@ def run_selective_vlm(
                     provider=provider,
                     model=model or None,
                     latency_ms=latency_ms,
-                    prompt_tokens=0,
-                    completion_tokens=0,
+                    prompt_tokens=err_p_tok,
+                    completion_tokens=err_c_tok,
                 )
             )
 

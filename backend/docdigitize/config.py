@@ -65,6 +65,8 @@ class Settings:
     llm_timeout_s: float = field(default_factory=lambda: float(_env("LLM_TIMEOUT_S", "60")))
 
     max_upload_mb: int = field(default_factory=lambda: int(_env("MAX_UPLOAD_MB", "25")))
+    max_batch_files: int = field(default_factory=lambda: max(1, int(_env("MAX_BATCH_FILES", "20"))))
+    max_batch_mb: int = field(default_factory=lambda: max(1, int(_env("MAX_BATCH_MB", "100"))))
     max_pdf_pages: int = field(default_factory=lambda: int(_env("MAX_PDF_PAGES", "10")))
     max_side_px: int = field(default_factory=lambda: int(_env("MAX_SIDE_PX", "3600")))
     max_image_pixels: int = field(default_factory=lambda: int(_env("MAX_IMAGE_PIXELS", "40000000")))

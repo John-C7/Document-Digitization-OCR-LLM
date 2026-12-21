@@ -129,7 +129,7 @@ def test_select_difficult_regions_grouping_ordering_capping_and_boxes():
     assert selected[1].region_id == "line_0_w0_1"
     assert selected[1].box == (10, 8, 90, 32)  # union of word boxes
     assert selected[1].ocr_conf == 0.40
-    assert selected[1].alternatives == ["first word", "f1rst"]
+    assert selected[1].alternatives == ["first word"]
 
     # Full-line fallback appears when cap allows all 3.
     all_regions = V.select_difficult_regions([line0, line1, line2], V.FallbackPolicy(max_crops_per_page=10))
@@ -320,6 +320,10 @@ def test_run_selective_vlm_local_openai_and_truncation(monkeypatch):
     assert res.regions[0].accepted is False
     assert res.regions[0].final_tier == "human_review"
     assert res.regions[0].error is not None and "truncated" in res.regions[0].error
+    assert res.regions[0].prompt_tokens == 50
+    assert res.regions[0].completion_tokens == 5
+    assert res.usage.prompt_tokens == 50
+    assert res.usage.completion_tokens == 5
 
 
 def test_run_selective_vlm_default_http_retries_and_missing_key(monkeypatch):
@@ -354,7 +358,23 @@ def test_run_selective_vlm_default_http_retries_and_missing_key(monkeypatch):
         ),
     ]
 
-    monkeypatch.setattr(V.httpx, "post", lambda *a, **k: calls.append(1) or responses.pop(0))
+    client_kwargs = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            client_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, *_a, **_k):
+            calls.append(1)
+            return responses.pop(0)
+
+    monkeypatch.setattr(V.httpx, "Client", FakeClient)
     monkeypatch.setattr(V.time, "sleep", lambda s: sleeps.append(s))
 
     res = V.run_selective_vlm(
@@ -365,5 +385,228 @@ def test_run_selective_vlm_default_http_retries_and_missing_key(monkeypatch):
     )
     assert len(calls) == 2
     assert sleeps == [0.5]
+    assert client_kwargs == [{"trust_env": True, "follow_redirects": False}]
     assert res.regions[0].accepted is True
     assert res.regions[0].suggested_text == "to"
+
+
+def test_is_cloud_provider_adversarial_urls():
+    assert V.is_cloud_provider("openai", "http://localhost.evil.com/v1") is True
+    assert V.is_cloud_provider("openai", "http://localhost@evil.com/v1") is True
+    assert V.is_cloud_provider("openai", "http://[::1]@evil.com/v1") is True
+    assert V.is_cloud_provider("openai", "  http://localhost:11434/v1") is False
+    assert V.is_cloud_provider("openai", "  http://127.0.0.1:8080/v1") is False
+
+
+def test_run_selective_vlm_does_not_forward_gemini_key_to_openai(monkeypatch):
+    monkeypatch.setattr(
+        V,
+        "settings",
+        dataclasses.replace(V.settings, openai_base_url="  http://localhost:11434/v1  ", openai_api_key=""),
+    )
+    lines = [_line(0, [_word("helo", 0.35, box=(10, 10, 60, 30), flagged=True, risk_score=0.8)])]
+    seen_headers = []
+    seen_urls = []
+
+    def fake_transport(provider, url, headers, body, timeout):
+        seen_urls.append(url)
+        seen_headers.append(headers)
+        return {
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"text": "hello", "confidence": 0.9}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+
+    V.run_selective_vlm(
+        lines,
+        _blank_page(),
+        V.FallbackPolicy(provider="openai", model="llava", local_only=True),
+        api_key="gemini-only-secret-key",
+        transport=fake_transport,
+    )
+    assert seen_urls == ["http://localhost:11434/v1/chat/completions"]
+    assert seen_headers == [{}]
+
+    monkeypatch.setattr(
+        V,
+        "settings",
+        dataclasses.replace(V.settings, openai_base_url="http://localhost:11434/v1", openai_api_key="oa-local-key"),
+    )
+    seen_headers.clear()
+    V.run_selective_vlm(
+        lines,
+        _blank_page(),
+        V.FallbackPolicy(provider="openai", model="llava", local_only=True),
+        api_key="gemini-only-secret-key",
+        transport=fake_transport,
+    )
+    assert seen_headers == [{"Authorization": "Bearer oa-local-key"}]
+
+
+def test_run_selective_vlm_validates_model_when_no_regions_qualify():
+    lines = [_line(0, [_word("clear", 0.95, box=(10, 10, 60, 30))])]
+    with pytest.raises(InputError, match="Invalid model name"):
+        V.run_selective_vlm(
+            lines,
+            _blank_page(),
+            V.FallbackPolicy(provider="gemini", model="../bad-model", cloud_consent=True),
+        )
+
+
+def test_http_error_message_handles_non_dict_bodies_and_redacts():
+    class Resp:
+        def __init__(self, payload, text):
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    assert "str-err" in V._http_error_message(Resp({"error": "str-err"}, "raw"), ())
+    assert "raw-none" in V._http_error_message(Resp({"error": None}, "raw-none"), ())
+    assert "raw-list" in V._http_error_message(Resp([{"error": 1}], "raw-list"), ())
+    redacted = V._http_error_message(Resp({"error": "Bearer supersecrettoken999 failed"}, "raw"), ())
+    assert "supersecrettoken999" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_non_finite_guards_for_timeout_box_conf_risk_and_tokens():
+    assert V._safe_timeout(float("nan"), 30.0) == 30.0
+    assert V._safe_timeout(float("inf"), 30.0) == 30.0
+    assert V._safe_timeout(-5.0, 30.0) == 30.0
+    assert V._safe_timeout(999.0, 30.0) == 30.0
+    assert V._safe_timeout(True, 30.0) == 30.0
+    assert V._safe_timeout(12.5, 30.0) == 12.5
+
+    assert V._is_valid_box((0, 0, float("nan"), 10)) is False
+    assert V._is_valid_box((0, 0, float("inf"), 10)) is False
+    assert V._is_valid_box((True, 0, 10, 10)) is False
+    with pytest.raises(InputError, match="degenerate"):
+        V.crop_region_jpeg(_blank_page(), (0, 0, float("nan"), 10))
+
+    assert V.classify_region_tier(float("nan"), risk_score=float("nan")) == "vlm_fallback"
+    assert V._extract_tokens({"prompt_tokens": float("nan"), "completion_tokens": float("inf")}, "abcd" * 4, "xy") == (4, 1)
+    assert V._extract_tokens({"prompt_tokens": True, "completion_tokens": -1}, "abcd" * 4, "xy") == (4, 1)
+
+
+def test_billed_tokens_preserved_on_truncated_and_invalid_json_responses():
+    lines = [_line(0, [_word("helo", 0.30, box=(10, 10, 60, 30), flagged=True, risk_score=0.9)])]
+
+    def gemini_trunc(*_a):
+        return {
+            "candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"text": "hel'}]}}],
+            "usageMetadata": {"promptTokenCount": 77, "candidatesTokenCount": 13},
+        }
+
+    res = V.run_selective_vlm(
+        lines,
+        _blank_page(),
+        V.FallbackPolicy(provider="gemini", cloud_consent=True),
+        api_key="test-key",
+        transport=gemini_trunc,
+    )
+    assert res.regions[0].prompt_tokens == 77
+    assert res.regions[0].completion_tokens == 13
+    assert res.usage.prompt_tokens == 77
+    assert res.usage.completion_tokens == 13
+
+    def gemini_bad_json(*_a):
+        return {
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "not json at all"}]}}],
+            "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 9},
+        }
+
+    res2 = V.run_selective_vlm(
+        lines,
+        _blank_page(),
+        V.FallbackPolicy(provider="gemini", cloud_consent=True),
+        api_key="test-key",
+        transport=gemini_bad_json,
+    )
+    assert res2.regions[0].prompt_tokens == 42
+    assert res2.regions[0].completion_tokens == 9
+    assert res2.usage.prompt_tokens == 42
+    assert res2.usage.completion_tokens == 9
+
+
+def test_validate_vlm_response_numbers_short_words_alt_caps_and_bidi():
+    assert V.validate_vlm_response("2024", [], "2025")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("100", [], "999")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("2024", [], "ZOZ4")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("10O", [], "100") == (True, None)
+    assert V.validate_vlm_response("$10.50", [], "10.50")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("$10.50", [], "$1050")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("-10", [], "10")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("1/2", [], "12")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("hello", [], "h3llo")[1] == "number_or_date_protected"
+    assert V.validate_vlm_response("hello", ["h3llo"], "h3llo") == (True, None)
+    assert V.validate_vlm_response("2024", [], "2024") == (True, None)
+
+    # Short-word drift
+    assert V.validate_vlm_response("at", [], "to") == (True, None)
+    assert V.validate_vlm_response("ab", [], "a b")[1] == "hallucinated_prose"
+    assert V.validate_vlm_response("cat", [], "caterpillar")[1] == "length_divergence"
+    assert V.validate_vlm_response("cat", [], "xyz")[1] == "low_similarity"
+
+    # Alternative sanity cap
+    long_alt = "this is a huge hallucinated phrase that should never pass"
+    assert V.validate_vlm_response("cat", [long_alt], long_alt)[1] == "hallucinated_prose"
+    assert V.validate_vlm_response("cat", ["a" * 30], "a" * 30)[1] == "length_divergence"
+
+    # Non-ASCII control & bidi chars
+    assert V.validate_vlm_response("word", [], "word\x85")[1] == "control_characters"
+    assert V.validate_vlm_response("word", [], "word\u202e")[1] == "control_characters"
+
+
+def test_extract_alternatives_requires_complete_multiword_votes():
+    words = [
+        _word("foo", 0.3, votes={"paddle": "foo", "crnn": "f00", "easyocr": "fooo"}),
+        _word("bar", 0.3, votes={"paddle": "bar", "crnn": None, "easyocr": "barr"}),
+    ]
+    assert V._extract_alternatives(words, "foo bar") == ["fooo barr"]
+
+
+def test_local_only_default_transport_disables_trust_env_and_redirects(monkeypatch):
+    monkeypatch.setattr(V, "settings", dataclasses.replace(V.settings, openai_base_url="http://localhost:11434/v1"))
+    lines = [_line(0, [_word("te", 0.30, box=(10, 10, 40, 30), flagged=True, risk_score=0.8)])]
+    client_kwargs = []
+
+    class Resp:
+        status_code = 200
+        headers = {}
+        text = "{}"
+
+        def json(self):
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"text": "to", "confidence": 0.9}'}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            }
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            client_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, *_a, **_k):
+            return Resp()
+
+    monkeypatch.setattr(V.httpx, "Client", FakeClient)
+    res = V.run_selective_vlm(
+        lines,
+        _blank_page(),
+        V.FallbackPolicy(provider="openai", model="llava", local_only=True),
+    )
+    assert client_kwargs == [{"trust_env": False, "follow_redirects": False}]
+    assert res.regions[0].accepted is True
+
+
+def test_collect_difficult_regions_skips_degenerate_line_box():
+    bad_line = _line(0, [_word("bad", 0.2, box=None, risk_score=0.9)], box=(10, 10, 10, 20), conf=0.2)
+    good_line = _line(1, [_word("good", 0.3, box=(10, 40, 50, 60), risk_score=0.8)], box=(5, 35, 60, 65), conf=0.3)
+    selected = V.select_difficult_regions([bad_line, good_line], V.FallbackPolicy(max_crops_per_page=1))
+    assert len(selected) == 1
+    assert selected[0].line_id == 1

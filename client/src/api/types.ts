@@ -16,6 +16,7 @@ export interface Health {
   llm: { provider: 'gemini' | 'openai'; gemini_key_configured: boolean; gemini_model: string;
          openai_base_url: string; openai_model: string | null };
   limits: { max_upload_mb: number; max_pdf_pages: number;
+            max_batch_files?: number; max_batch_mb?: number;
             max_image_pixels?: number; max_image_dimension?: number;
             require_cloud_consent?: boolean; max_ocr_workers?: number };
 }
@@ -64,6 +65,9 @@ export interface Page {
   lines: Line[];
   structure?: Record<string, unknown> | null;
   tables?: Record<string, unknown>[];
+  profile?: { page_index: number; total_ms: number; peak_mem_kb: number | null;
+              stages: { stage: string; wall_ms: number; cpu_ms: number; peak_mem_kb: number | null }[];
+              cold_start: boolean } | null;
 }
 
 export type DiffOp =
@@ -180,7 +184,7 @@ export type RunEvent =
   | { type: 'accepted'; run_id: string }    // first event: the id the run will have (cancel with it)
   | { type: 'progress'; stage: string; status: 'start' | 'done' | 'skip'; page?: number; ms?: number;
       lines?: number; detector?: string; skew_deg?: number; reason?: string; pages?: number }
-  // stage: queued | preprocess | detect | read:<engine> | rover
+  // stage: queued | preprocess | detect | read:<engine> | rover | tables
   | { type: 'result'; run: Run }
   | { type: 'cancelled'; run_id: string }   // POST /api/runs/{id}/cancel stopped it; nothing was saved
   | { type: 'error'; status: number; error: string };
@@ -191,9 +195,14 @@ export type RunEvent =
 // GET    /api/runs/active -> ActiveRun[]   POST /api/runs/{id}/cancel -> 202 (404 if not running)
 // POST   /api/runs/{id}/review  JSON {ops: ReviewOp[]} -> Run (422 if any op is bad; nothing saved)
 // DELETE /api/runs/{id}/review -> Run
-// POST   /api/runs/{id}/correct  JSON {mode, preset, provider?, model?, vision} (+ header X-Gemini-Key) -> Run
+// POST   /api/runs/{id}/correct  JSON {mode, preset, provider?, model?, vision, strategy?, local_only?, cloud_consent?} (+ header X-Gemini-Key) -> Run
 // DELETE /api/runs/{id}/correct -> Run
+// POST   /api/runs/{id}/vlm-fallback  JSON {provider?, model?, local_only?, cloud_consent?, ...} (+ header X-Gemini-Key) -> {run_id, pages}
 // POST   /api/runs/{id}/score    JSON {ground_truth} -> Run
-// GET    /api/runs/{id}/export/{txt|md|json|alto|page|pdf} -> file download (page: .xml, or .zip for several pages)
+// GET    /api/runs/{id}/export/{txt|md|json|alto|page|pdf|csv} -> file download (page: .xml, or .zip for several pages)
+// POST   /api/batches (multipart files[], options?, dedupe?) -> 202 BatchJob
+// GET    /api/batches -> BatchJob[]      GET /api/batches/{id} -> BatchJob
+// POST   /api/batches/{id}/cancel -> 202 BatchJob    POST /api/batches/{id}/retry -> 202 BatchJob
+// GET    /api/batches/{id}/export/{json|csv|txt} -> file download
 // GET    /api/eval -> EvalResults (same file as src/data/results.json)
 // Errors: JSON {error: string} with 4xx/5xx; show the message, it says how to fix the problem.

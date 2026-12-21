@@ -21,10 +21,12 @@ import logging
 import math
 import re
 import time
+import urllib.parse
 from dataclasses import dataclass
 
 import httpx
 
+from . import security
 from .config import settings
 from .errors import InputError
 from .model import ConsensusLine, Word
@@ -128,6 +130,36 @@ def flagged_context(lines: list[ConsensusLine]) -> str:
 
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _MAX_RETRIES = 2
+_MAX_TIMEOUT_S = 300.0
+
+
+def _safe_timeout(val: object, default: float = 60.0) -> float:
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or not (0.0 < float(val) <= _MAX_TIMEOUT_S)
+    ):
+        return default
+    return float(val)
+
+
+def _safe_endpoint_label(raw_url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+    except ValueError:
+        return "configured LLM endpoint"
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme not in ("http", "https") or not host:
+        return "configured LLM endpoint"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
 
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9_.:/\-]{1,100}$")
@@ -168,42 +200,41 @@ def _post_with_retry(
     json_body: dict,
     timeout: float,
     max_retries: int = _MAX_RETRIES,
+    local_only: bool = False,
 ) -> httpx.Response:
+    retries = max(0, min(max_retries, 5))
     last_exc: Exception | None = None
-    for attempt in range(max_retries + 1):
+    for attempt in range(retries + 1):
         try:
-            r = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+            if local_only:
+                with httpx.Client(trust_env=False, follow_redirects=False) as client:
+                    r = client.post(url, headers=headers, json=json_body, timeout=timeout)
+            else:
+                r = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
         except httpx.ReadTimeout as ex:
             raise InputError(f"LLM request timed out: {type(ex).__name__}") from ex
         except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as ex:
             last_exc = ex
-            if attempt < max_retries:
+            if attempt < retries:
                 time.sleep(_retry_delay(attempt))
                 continue
-            raise InputError(f"LLM request failed after {max_retries + 1} attempts: {type(ex).__name__}") from ex
-        if r.status_code in _RETRY_STATUSES and attempt < max_retries:
+            raise InputError(f"LLM request failed after {retries + 1} attempts: {type(ex).__name__}") from ex
+        if r.status_code in _RETRY_STATUSES and attempt < retries:
             time.sleep(_retry_delay(attempt, r))
             continue
         return r
-    raise InputError(f"LLM request failed after {max_retries + 1} attempts: {last_exc}")
-
-
-def _redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
-    out = text
-    for secret in secrets:
-        if secret and len(secret) >= 4 and secret in out:
-            out = out.replace(secret, "[REDACTED]")
-    return out
+    raise InputError(f"LLM request failed after {retries + 1} attempts: {last_exc}")
 
 
 def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> tuple[str, str, str]:
     from .vlm import is_cloud_provider
 
-    provider = req.provider or settings.llm_provider
+    provider = (req.provider or settings.llm_provider).strip().lower()
     if provider not in ("gemini", "openai"):
         raise InputError(f"Unknown LLM provider {provider!r} (use gemini or openai).")
 
-    cloud = is_cloud_provider(provider, settings.openai_base_url)
+    base_url = settings.openai_base_url.strip()
+    cloud = is_cloud_provider(provider, base_url)
     if req.local_only and cloud:
         raise InputError("Cloud LLM processing is disabled in local-only mode.")
     if cloud and (
@@ -213,7 +244,8 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
         raise InputError("Cloud LLM processing requires explicit consent.")
 
     max_retries = min(max(0, req.max_retries), 5) if req.max_retries is not None else _MAX_RETRIES
-    timeout = req.timeout_s if (req.timeout_s is not None and req.timeout_s > 0) else settings.llm_timeout_s
+    default_timeout = _safe_timeout(settings.llm_timeout_s, 60.0)
+    timeout = _safe_timeout(req.timeout_s, default_timeout)
 
     if provider == "gemini":
         key = req.api_key or settings.gemini_api_key
@@ -232,21 +264,40 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
             json_body=body,
             timeout=timeout,
             max_retries=max_retries,
+            local_only=req.local_only,
         )
         if r.status_code != 200:
             raise InputError(
                 f"Gemini returned HTTP {r.status_code}: "
                 f"{_error_message(r, redact=(key, settings.gemini_api_key, settings.openai_api_key))}"
             )
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError as ex:
+            raise InputError("Gemini returned invalid JSON.") from ex
+        if not isinstance(data, dict):
+            raise InputError("Gemini returned a non-object JSON payload.")
         finish = _finish(data)
         if finish == "MAX_TOKENS":
             raise InputError("The LLM response was truncated (token limit reached).")
-        try:
-            text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
-        except (KeyError, IndexError) as ex:
-            raise InputError(f"Gemini returned no text (finish reason: {finish}).") from ex
-        return text, "gemini", model
+        cands = data.get("candidates")
+        if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
+            raise InputError(f"Gemini returned no text (finish reason: {finish}).")
+        content_obj = cands[0].get("content")
+        cand_parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+        if not isinstance(cand_parts, list):
+            raise InputError(f"Gemini returned no text (finish reason: {finish}).")
+        text_chunks: list[str] = []
+        for p in cand_parts:
+            if not isinstance(p, dict):
+                raise InputError(f"Gemini returned malformed part (finish reason: {finish}).")
+            t = p.get("text", "")
+            if t is None:
+                continue
+            if not isinstance(t, str):
+                raise InputError(f"Gemini returned invalid text (finish reason: {finish}).")
+            text_chunks.append(t)
+        return "".join(text_chunks), "gemini", model
     model = req.model or settings.openai_model
     if not model:
         raise InputError("Set OPENAI_MODEL (e.g. an Ollama model you have pulled) to use a local LLM.")
@@ -258,39 +309,74 @@ def _complete(prompt: str, req: CorrectionRequest, image_jpeg: bytes | None) -> 
     headers = {"Authorization": f"Bearer {settings.openai_api_key}"} if settings.openai_api_key else {}
     try:
         r = _post_with_retry(
-            settings.openai_base_url.rstrip("/") + "/chat/completions",
+            base_url.rstrip("/") + "/chat/completions",
             headers=headers,
             json_body={"model": model, "temperature": 0, "response_format": {"type": "json_object"},
                        "messages": [{"role": "user", "content": content}]},
             timeout=timeout,
             max_retries=max_retries,
+            local_only=req.local_only,
         )
     except httpx.ConnectError as ex:
-        raise InputError(f"Couldn't reach {settings.openai_base_url}. Is Ollama (or your server) running?") from ex
+        raise InputError(f"Couldn't reach {_safe_endpoint_label(base_url)}. Is Ollama (or your server) running?") from ex
     if r.status_code != 200:
         raise InputError(
             f"LLM server returned HTTP {r.status_code}: "
             f"{_error_message(r, redact=(settings.openai_api_key, settings.gemini_api_key))}"
         )
-    choice = r.json()["choices"][0]
+    try:
+        data = r.json()
+    except ValueError as ex:
+        raise InputError("LLM server returned invalid JSON.") from ex
+    if not isinstance(data, dict):
+        raise InputError("LLM server returned a non-object JSON payload.")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise InputError("LLM server returned no choices.")
+    choice = choices[0]
     if choice.get("finish_reason") == "length":
         raise InputError("The LLM response was truncated (token limit reached).")
-    return choice["message"]["content"], "openai", model
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise InputError("LLM server returned invalid message.")
+    msg_content = message.get("content")
+    if not isinstance(msg_content, str):
+        raise InputError("LLM server returned invalid message content.")
+    return msg_content, "openai", model
 
 
 def _error_message(r: httpx.Response, redact: tuple[str, ...] = ()) -> str:
     try:
-        msg = str(r.json().get("error", {}).get("message", r.text))[:300]
+        payload = r.json()
     except ValueError:
         msg = r.text[:300]
-    return _redact_secrets(msg, redact)
+    else:
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                raw_msg = err.get("message")
+                msg = str(raw_msg if raw_msg is not None else r.text)[:300]
+            else:
+                msg = str(err or r.text)[:300]
+        else:
+            msg = r.text[:300]
+    return security.redact_secrets(msg, extra_secrets=redact)
 
 
-def _finish(data: dict) -> str:
-    try:
-        return data["candidates"][0].get("finishReason", "unknown")
-    except (KeyError, IndexError):
-        return str(data.get("promptFeedback", {}).get("blockReason", "unknown"))
+def _finish(data: object) -> str:
+    if not isinstance(data, dict):
+        return "unknown"
+    cands = data.get("candidates")
+    if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+        reason = cands[0].get("finishReason")
+        if reason is not None:
+            return str(reason)
+    fb = data.get("promptFeedback")
+    if isinstance(fb, dict):
+        block = fb.get("blockReason")
+        if block is not None:
+            return str(block)
+    return "unknown"
 
 
 def _is_truncated_json(raw: str) -> bool:
@@ -385,12 +471,12 @@ def _strip_line_prefix(index: int, proposed: str, original: str) -> str:
     return proposed
 
 
-_OCR_CHAR_MAP = {
-    "0": "0", "o": "0", "O": "0",
-    "1": "1", "l": "1", "I": "1", "i": "1", "|": "1",
-    "2": "2", "z": "2", "Z": "2",
-    "5": "5", "s": "5", "S": "5",
-    "8": "8", "b": "8", "B": "8",
+_OCR_LETTER_TO_DIGIT = {
+    "o": "0", "O": "0",
+    "l": "1", "I": "1", "i": "1", "|": "1",
+    "z": "2", "Z": "2",
+    "s": "5", "S": "5",
+    "b": "8", "B": "8",
 }
 
 
@@ -400,11 +486,18 @@ def _is_ocr_digit_confusion(old_text: str, new_text: str) -> bool:
     for c1, c2 in zip(old_text, new_text):
         if c1 == c2:
             continue
-        g1 = _OCR_CHAR_MAP.get(c1)
-        g2 = _OCR_CHAR_MAP.get(c2)
-        if g1 is None or g1 != g2:
+        if _OCR_LETTER_TO_DIGIT.get(c1) != c2:
             return False
     return True
+
+
+def _numeric_signature(text: str) -> tuple[list[str], list[str], int, list[str], int]:
+    digits = re.findall(r"\d", text)
+    currencies = re.findall(r"[$€£¥%]", text)
+    decimals = len(re.findall(r"\d\.\d", text))
+    signs = re.findall(r"(?:^|[\s(\[$€£¥])([+-])(?=\d)", text)
+    fractions = len(re.findall(r"\d/\d", text))
+    return digits, currencies, decimals, signs, fractions
 
 
 def _is_number_or_date_change_rejected(
@@ -413,18 +506,30 @@ def _is_number_or_date_change_rejected(
     span_votes: set[str],
 ) -> bool:
     old_text = " ".join(old_span)
-    old_digits = re.findall(r"\d", old_text)
-    if not old_digits:
-        return False
     new_text = " ".join(new_span)
-    new_digits = re.findall(r"\d", new_text)
-    if old_digits == new_digits:
-        return False
     if new_text.casefold() in span_votes:
         return False
-    if new_span and _is_ocr_digit_confusion(old_text, new_text):
+    old_digits, old_curr, old_dec, old_signs, old_frac = _numeric_signature(old_text)
+    new_digits, new_curr, new_dec, new_signs, new_frac = _numeric_signature(new_text)
+    if not old_digits:
+        return bool(new_digits)
+    if not new_span:
+        return True
+    if old_curr != new_curr or old_signs != new_signs:
+        return True
+    if _is_ocr_digit_confusion(old_text, new_text):
         return False
-    return True
+    if old_dec != new_dec or old_frac != new_frac:
+        return True
+    return old_digits != new_digits
+
+
+_STRIP_PUNCT = ".,;:!?\"'()[]{}"
+
+
+def _is_proper_noun_token(tok: str) -> bool:
+    clean = tok.strip(_STRIP_PUNCT)
+    return len(clean) >= 3 and clean[0].isupper() and not clean.isupper()
 
 
 def _is_proper_noun_change_rejected(
@@ -432,40 +537,103 @@ def _is_proper_noun_change_rejected(
     new_span: list[str],
     word_index: int,
     span_votes: set[str],
+    *,
+    exact_votes: set[str] | None = None,
 ) -> bool:
-    if len(old_span) != 1 or len(new_span) != 1 or word_index <= 0:
+    evotes = exact_votes if exact_votes is not None else set()
+    if not new_span:
+        return any(
+            word_index + offset > 0 and _is_proper_noun_token(tok)
+            for offset, tok in enumerate(old_span)
+        )
+    new_joined = " ".join(new_span)
+    if len(old_span) == len(new_span):
+        for offset, (orig_tok, new_tok) in enumerate(zip(old_span, new_span)):
+            if word_index + offset <= 0 or not _is_proper_noun_token(orig_tok):
+                continue
+            orig_clean = orig_tok.strip(_STRIP_PUNCT)
+            new_clean = new_tok.strip(_STRIP_PUNCT)
+            if orig_clean == new_clean:
+                continue
+            if orig_clean.casefold() == new_clean.casefold():
+                # Reject lowercasing a proper noun unless the exact casing was voted.
+                if new_clean and not new_clean[0].isupper():
+                    if new_tok not in evotes and new_clean not in evotes and new_joined not in evotes:
+                        return True
+                continue
+            if new_tok.casefold() in span_votes or new_clean.casefold() in span_votes or new_joined.casefold() in span_votes:
+                continue
+            sim = difflib.SequenceMatcher(None, orig_clean.casefold(), new_clean.casefold()).ratio()
+            if sim < 0.70:
+                return True
         return False
-    orig_clean = old_span[0].strip(".,;:!?\"'()[]{}")
-    new_clean = new_span[0].strip(".,;:!?\"'()[]{}")
-    if len(orig_clean) < 3 or not orig_clean[0].isupper() or orig_clean.isupper():
-        return False
-    if new_span[0].casefold() in span_votes or new_clean.casefold() in span_votes:
-        return False
-    sim = difflib.SequenceMatcher(None, orig_clean.casefold(), new_clean.casefold()).ratio()
-    return sim < 0.70
+    # Length-changing multi-word replace: check each mid-sentence proper noun.
+    new_cleans = [t.strip(_STRIP_PUNCT) for t in new_span]
+    for offset, orig_tok in enumerate(old_span):
+        if word_index + offset <= 0 or not _is_proper_noun_token(orig_tok):
+            continue
+        orig_clean = orig_tok.strip(_STRIP_PUNCT)
+        if new_joined.casefold() in span_votes:
+            # Still reject pure lowercasing unless exact-cased full span was voted.
+            if any(nc.casefold() == orig_clean.casefold() and nc and not nc[0].isupper() for nc in new_cleans):
+                if new_joined not in evotes:
+                    return True
+            continue
+        matched = False
+        for nc in new_cleans:
+            if not nc:
+                continue
+            if nc.casefold() == orig_clean.casefold():
+                if not nc[0].isupper() and new_joined not in evotes:
+                    return True
+                matched = True
+                break
+            sim = difflib.SequenceMatcher(None, orig_clean.casefold(), nc.casefold()).ratio()
+            if sim >= 0.70 and nc[0].isupper():
+                matched = True
+                break
+        if not matched:
+            return True
+    return False
 
 
-def _span_votes_and_alts(span_words: list[Word], orig_text: str) -> tuple[set[str], list[str]]:
-    votes = {v.casefold() for w in span_words for v in w.votes.values() if v}
+def _span_exact_votes(span_words: list[Word]) -> set[str]:
+    if len(span_words) == 1:
+        return {v.strip() for v in span_words[0].votes.values() if isinstance(v, str) and v.strip()}
     engines: list[str] = []
     for w in span_words:
         for eng in w.votes:
             if eng not in engines:
                 engines.append(eng)
-    joined_candidates: list[str] = []
+    exact: set[str] = set()
     for eng in engines:
-        joined = " ".join(w.votes[eng] for w in span_words if w.votes.get(eng))
-        if joined:
-            votes.add(joined.casefold())
-            joined_candidates.append(joined)
+        per_word = [w.votes.get(eng) for w in span_words]
+        if all(isinstance(v, str) and v.strip() for v in per_word):
+            exact.add(" ".join(v.strip() for v in per_word))
+    return exact
+
+
+def _span_votes_and_alts(span_words: list[Word], orig_text: str) -> tuple[set[str], list[str]]:
+    if len(span_words) == 1:
+        sources = [v.strip() for v in span_words[0].votes.values() if isinstance(v, str) and v.strip()]
+        votes = {v.casefold() for v in sources}
+    else:
+        engines: list[str] = []
+        for w in span_words:
+            for eng in w.votes:
+                if eng not in engines:
+                    engines.append(eng)
+        sources = []
+        votes = set()
+        for eng in engines:
+            per_word = [w.votes.get(eng) for w in span_words]
+            if all(isinstance(v, str) and v.strip() for v in per_word):
+                joined = " ".join(v.strip() for v in per_word)
+                votes.add(joined.casefold())
+                sources.append(joined)
     orig_cf = orig_text.casefold()
     alts: list[str] = []
     seen: set[str] = {orig_cf}
-    sources = (
-        [v for v in span_words[0].votes.values() if v]
-        if len(span_words) == 1
-        else joined_candidates
-    )
     for cand in sources:
         cf = cand.casefold()
         if cf not in seen:
@@ -489,9 +657,10 @@ def _audit_entry(
     rejection_reason: str | None,
     ocr_conf: float,
     correction_conf: float | None = None,
+    word_id: str | None = None,
 ) -> dict:
     return {
-        "word_id": f"line_{line.id}_word_{word_index}",
+        "word_id": word_id if word_id is not None else f"line_{line.id}_word_{word_index}",
         "line_id": line.id,
         "word_index": word_index,
         "original": original,
@@ -563,6 +732,7 @@ def enforce_with_audit(
                 new_span = new_words[j1:j2]
                 span_words = line.words[i1:i2]
                 span_votes, span_alts = _span_votes_and_alts(span_words, " ".join(old_span))
+                exact_votes = _span_exact_votes(span_words)
                 new_joined = " ".join(new_span)
                 reason: str | None = None
                 if any((line.id, wi) in locked for wi in range(i1, i2)):
@@ -573,7 +743,7 @@ def enforce_with_audit(
                     reason = "not_in_ocr_votes"
                 elif _is_number_or_date_change_rejected(old_span, new_span, span_votes):
                     reason = "number_or_date_protected"
-                elif _is_proper_noun_change_rejected(old_span, new_span, i1, span_votes):
+                elif _is_proper_noun_change_rejected(old_span, new_span, i1, span_votes, exact_votes=exact_votes):
                     reason = "proper_noun_protected"
                 elif not _replacement_is_plausible(old_span, new_span, span_votes):
                     reason = "grammar_rewrite_rejected"
@@ -632,8 +802,10 @@ def enforce_with_audit(
                     reason = "unflagged_word"
                 elif _is_number_or_date_change_rejected(old_span, [], span_votes):
                     reason = "number_or_date_protected"
-                elif strategy == "votes_only" and not any(
-                    v is None for w in span_words for v in w.votes.values()
+                elif _is_proper_noun_change_rejected(old_span, [], i1, span_votes):
+                    reason = "proper_noun_protected"
+                elif strategy == "votes_only" and not all(
+                    any(v is None for v in w.votes.values()) for w in span_words
                 ):
                     reason = "not_in_ocr_votes"
 
@@ -691,6 +863,7 @@ def enforce_with_audit(
                     status="rejected",
                     rejection_reason="unauthorized_insertion",
                     ocr_conf=ocr_conf,
+                    word_id=f"line_{line.id}_ins_{i1}",
                 ))
         out.append(" ".join(result))
     return out, reverted, audit
@@ -837,6 +1010,7 @@ def _apply_free_mode(
                     status="accepted",
                     rejection_reason=None,
                     ocr_conf=ocr_conf,
+                    word_id=f"line_{line.id}_ins_{i1}",
                 ))
         out.append(" ".join(result))
     return out, reverted, audit

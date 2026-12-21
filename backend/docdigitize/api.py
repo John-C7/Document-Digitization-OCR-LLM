@@ -37,8 +37,19 @@ from .pipeline import RunOptions, run_page
 log = logging.getLogger("docdigitize.api")
 
 
+_batch_stores: dict[str, batch.BatchStore] = {}
+_batch_stores_lock = threading.Lock()
+
+
 def _batch_store() -> batch.BatchStore:
-    return batch.BatchStore(settings.runs_dir / "batches")
+    root = (settings.runs_dir / "batches").resolve()
+    key = str(root)
+    with _batch_stores_lock:
+        store = _batch_stores.get(key)
+        if store is None:
+            store = batch.BatchStore(root)
+            _batch_stores[key] = store
+        return store
 
 
 def _warm_up_engines() -> None:
@@ -92,6 +103,8 @@ def health() -> dict:
                     "gemini_model": settings.gemini_model, "openai_base_url": settings.openai_base_url,
                     "openai_model": settings.openai_model or None},
             "limits": {"max_upload_mb": settings.max_upload_mb, "max_pdf_pages": settings.max_pdf_pages,
+                       "max_batch_files": settings.max_batch_files,
+                       "max_batch_mb": settings.max_batch_mb,
                        "max_image_pixels": settings.max_image_pixels,
                        "max_image_dimension": settings.max_image_dimension,
                        "require_cloud_consent": settings.require_cloud_consent,
@@ -122,16 +135,34 @@ def _options(raw: str | None) -> RunOptions:
         o = json.loads(raw) if raw else {}
     except json.JSONDecodeError as ex:
         raise InputError("options must be JSON") from ex
-    pre = o.get("preprocess") or {}
+    if not isinstance(o, dict):
+        raise InputError("options must be a JSON object")
+    pre = o.get("preprocess")
+    if pre is None:
+        pre = {}
+    elif not isinstance(pre, dict):
+        raise InputError("preprocess must be a JSON object")
     if pre.get("binarization", "sauvola") not in ("sauvola", "otsu"):
         raise InputError("binarization must be sauvola or otsu")
+    raw_weights = o.get("weights")
+    if raw_weights is None:
+        raw_weights = {}
+    elif not isinstance(raw_weights, dict):
+        raise InputError("weights must be a JSON object")
     weights = dict(DEFAULT_WEIGHTS)
-    for k, v in (o.get("weights") or {}).items():
+    for k, v in raw_weights.items():
         if k in weights:
-            if not isinstance(v, (int, float)) or not 0 <= v <= 5:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 5:
                 raise InputError(f"weight for {k} must be a number from 0 to 5")
             weights[k] = float(v)
-    chosen = [e for e in (o.get("engines") or list(DEFAULT_WEIGHTS)) if e in engines.REGISTRY]
+    raw_engines = o.get("engines")
+    if raw_engines is None:
+        engine_list = list(DEFAULT_WEIGHTS)
+    elif isinstance(raw_engines, list) and all(isinstance(x, str) for x in raw_engines):
+        engine_list = list(dict.fromkeys(raw_engines))
+    else:
+        raise InputError("engines must be a list of engine names")
+    chosen = [e for e in engine_list if e in engines.REGISTRY]
     if not chosen:
         raise InputError("Pick at least one engine.")
     detector = o.get("detector", "auto")
@@ -289,6 +320,17 @@ def page_image(run_id: str, index: int, stage: str):
                         headers={"Cache-Control": "max-age=31536000, immutable"})
 
 
+def _validate_api_model(v: str, provider: str) -> str:
+    if ".." in v or v.startswith("/") or "\\" in v:
+        raise ValueError("model must not contain path traversal sequences")
+    effective = (provider or settings.llm_provider).strip().lower()
+    if effective == "gemini" and v:
+        cleaned = v.removeprefix("models/")
+        if "/" in cleaned:
+            raise ValueError("Gemini model name must not contain '/'")
+    return v
+
+
 class CorrectBody(BaseModel):
     mode: str = Field("constrained", pattern="^(constrained|free|disabled)$")
     preset: str = "standard"
@@ -309,11 +351,7 @@ class CorrectBody(BaseModel):
         return v
 
     def model_post_init(self, __context) -> None:
-        effective = self.provider or settings.llm_provider
-        if effective == "gemini" and self.model:
-            cleaned = self.model.removeprefix("models/")
-            if "/" in cleaned:
-                raise ValueError("Gemini model name must not contain '/'")
+        _validate_api_model(self.model, self.provider)
 
 
 def _lines_of(page: dict) -> list[ConsensusLine]:
@@ -425,6 +463,16 @@ class VLMFallbackBody(BaseModel):
     timeout_s: float = Field(30.0, gt=0, le=300)
     max_retries: int = Field(2, ge=0, le=5)
 
+    @field_validator("model")
+    @classmethod
+    def _reject_traversal(cls, v: str) -> str:
+        if ".." in v or v.startswith("/") or "\\" in v:
+            raise ValueError("model must not contain path traversal sequences")
+        return v
+
+    def model_post_init(self, __context) -> None:
+        _validate_api_model(self.model, self.provider)
+
 
 @app.post("/api/runs/{run_id}/vlm-fallback")
 def vlm_fallback_run(run_id: str, body: VLMFallbackBody, x_gemini_key: str | None = Header(None)) -> dict:
@@ -445,7 +493,8 @@ def vlm_fallback_run(run_id: str, body: VLMFallbackBody, x_gemini_key: str | Non
         timeout_s=body.timeout_s,
         max_retries=body.max_retries,
     )
-    api_key = (x_gemini_key or "").strip()
+    effective_provider = (policy.provider or settings.llm_provider).strip().lower()
+    api_key = (x_gemini_key or "").strip() if effective_provider == "gemini" else ""
     page_results: dict[str, dict] = {}
     for p in run["pages"]:
         try:
@@ -533,6 +582,8 @@ def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check
         acquired = True
         cancel_check()
         job.check()
+        with jobs._lock:
+            job.state = "running"
         t = time.perf_counter()
         pages = [run_page(i, img, opts, job.progress, cancel_check=lambda: (cancel_check(), job.check()))
                  for i, img in enumerate(pages_bgr)]
@@ -561,6 +612,8 @@ async def create_batch(
 ) -> dict:
     if not files:
         raise InputError("Upload at least one file for batch processing.")
+    if len(files) > settings.max_batch_files:
+        raise InputError(f"Batch exceeds maximum of {settings.max_batch_files} files.")
     try:
         opts_dict = json.loads(options) if options else {}
     except json.JSONDecodeError as ex:
@@ -569,6 +622,7 @@ async def create_batch(
         raise InputError("options must be a JSON object")
     _options(json.dumps(opts_dict) if opts_dict else None)
     max_bytes = settings.max_upload_mb * 1024 * 1024
+    max_batch_bytes = settings.max_batch_mb * 1024 * 1024
     limits = security.UploadLimits(
         max_upload_bytes=max_bytes,
         max_pdf_pages=settings.max_pdf_pages,
@@ -576,19 +630,29 @@ async def create_batch(
         max_image_dimension=settings.max_image_dimension,
     )
     payloads: list[tuple[str, bytes]] = []
+    total_bytes = 0
     for f in files:
         data = await f.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise InputError(f"A file exceeds the {settings.max_upload_mb} MB upload limit.")
+        total_bytes += len(data)
+        if total_bytes > max_batch_bytes:
+            raise InputError(f"Batch exceeds the {settings.max_batch_mb} MB total size limit.")
         safe_name, _ = security.validate_upload(data, f.filename, limits=limits)
         payloads.append((safe_name, data))
     store = _batch_store()
     bjob = store.create_batch(payloads, options=opts_dict, dedupe=dedupe)
-    threading.Thread(
-        target=store.run_batch,
-        args=(bjob.batch_id, _process_batch_file),
-        daemon=True,
-    ).start()
+    cancel_ev = store.reserve_run(bjob.batch_id)
+    try:
+        threading.Thread(
+            target=store.run_batch,
+            args=(bjob.batch_id, _process_batch_file),
+            kwargs={"reserved_event": cancel_ev},
+            daemon=True,
+        ).start()
+    except BaseException:
+        store.release_run(bjob.batch_id, cancel_ev)
+        raise
     return bjob.to_dict()
 
 
@@ -608,14 +672,27 @@ def cancel_batch(batch_id: str) -> dict:
 
 
 @app.post("/api/batches/{batch_id}/retry", status_code=202)
-def retry_batch(batch_id: str) -> dict:
+def retry_batch(batch_id: str):
     store = _batch_store()
     bjob = store.get_batch(batch_id)
-    threading.Thread(
-        target=store.retry_failed,
-        args=(bjob.batch_id, _process_batch_file),
-        daemon=True,
-    ).start()
+    if store.is_running(batch_id):
+        return JSONResponse({"error": "Batch is already running."}, status_code=409)
+    if not store.has_eligible_items(batch_id, retry_failed_only=True):
+        return bjob.to_dict()
+    try:
+        cancel_ev = store.reserve_run(bjob.batch_id, retry_failed_only=True)
+    except InputError as ex:
+        return JSONResponse({"error": str(ex)}, status_code=409)
+    try:
+        threading.Thread(
+            target=store.retry_failed,
+            args=(bjob.batch_id, _process_batch_file),
+            kwargs={"reserved_event": cancel_ev},
+            daemon=True,
+        ).start()
+    except BaseException:
+        store.release_run(bjob.batch_id, cancel_ev)
+        raise
     return bjob.to_dict()
 
 
@@ -665,14 +742,18 @@ def eval_results():
 
 
 if settings.client_dist.exists():
-    app.mount("/assets", StaticFiles(directory=settings.client_dist / "assets"), name="assets")
+    if (settings.client_dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=settings.client_dist / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str):
-        if path.startswith("api/") or not (settings.client_dist / "index.html").exists():
+        if path == "api" or path.startswith("api/") or not (settings.client_dist / "index.html").exists():
             raise NotFound("Not found.")  # unknown API paths stay JSON 404s, never the HTML app
         dist_root = settings.client_dist.resolve()
-        f = (dist_root / path).resolve()
+        try:
+            f = (dist_root / path).resolve()
+        except (OSError, ValueError):
+            raise NotFound("Not found.") from None
         if path and f.is_file() and dist_root in f.parents:
             return FileResponse(f)
         return FileResponse(dist_root / "index.html")

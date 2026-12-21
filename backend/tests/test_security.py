@@ -11,10 +11,12 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+import docdigitize.security as security
 from docdigitize.errors import InputError
 from docdigitize.security import (
     UploadLimits,
     detect_file_type,
+    neutralize_csv_cell,
     purge_expired_runs,
     redact_secrets,
     safe_temp_dir,
@@ -47,6 +49,35 @@ def _tiny_real_png() -> bytes:
 def _minimal_bmp_bytes() -> bytes:
     # 14-byte file header + 12-byte OS/2 BITMAPCOREHEADER = 26 bytes.
     return b"BM" + struct.pack("<IHHI", 26, 0, 0, 26) + struct.pack("<IHHHH", 12, 1, 1, 1, 24)
+
+
+def _synthetic_bmp(width: int, height: int) -> bytes:
+    # 14-byte file header + 40-byte BITMAPINFOHEADER = 54 bytes (no pixel payload).
+    return (
+        b"BM"
+        + struct.pack("<IHHI", 54, 0, 0, 54)
+        + struct.pack("<IIIHHIIIIII", 40, width, height, 1, 24, 0, 0, 0, 0, 0, 0)
+    )
+
+
+def _synthetic_tiff(width: int, height: int) -> bytes:
+    # Little-endian TIFF with 6 sorted IFD tags and no pixel payload.
+    header = b"II" + struct.pack("<HI", 42, 8)
+    entries = (
+        struct.pack("<HHII", 256, 4, 1, width)  # ImageWidth
+        + struct.pack("<HHII", 257, 4, 1, height)  # ImageLength
+        + struct.pack("<HHII", 258, 3, 1, 8)  # BitsPerSample
+        + struct.pack("<HHII", 259, 3, 1, 1)  # Compression = none
+        + struct.pack("<HHII", 262, 3, 1, 1)  # PhotometricInterpretation = BlackIsZero
+        + struct.pack("<HHII", 277, 3, 1, 1)  # SamplesPerPixel = 1
+    )
+    return header + struct.pack("<H", 6) + entries + struct.pack("<I", 0)
+
+
+def _tiny_real_image(fmt: str, size: tuple[int, int] = (4, 4)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=(255, 255, 255)).save(buf, format=fmt)
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +143,44 @@ def test_sanitize_filename_truncates_long_names_preserving_extension() -> None:
     result_no_ext = sanitize_filename(no_ext)
     assert len(result_no_ext) == 120
 
+    # Trailing dots/spaces after stem truncation are removed.
+    spaced_stem = "c" * 114 + " . " + ".png"
+    trimmed = sanitize_filename(spaced_stem)
+    assert trimmed == "c" * 114 + ".png"
+
+    # No-extension truncation strips trailing spaces/dots too.
+    spaced_no_ext = "d" * 118 + "   " + "e" * 10
+    assert sanitize_filename(spaced_no_ext) == "d" * 118
+
+
+def test_sanitize_filename_strips_trailing_dots_spaces_quotes_and_bidi() -> None:
+    assert sanitize_filename("report.pdf. ") == "report.pdf"
+    assert sanitize_filename("  .hidden.png..  ") == "hidden.png"
+    assert sanitize_filename('my"quoted"file.png') == "myquotedfile.png"
+    assert sanitize_filename("\u202efdp.exe\u202c") == "fdp.exe"
+    assert sanitize_filename("\u2066scan\u2069.png") == "scan.png"
+    assert sanitize_filename('". . ."') == "document"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("hello", "hello"),
+        ("=SUM(A1)", "'=SUM(A1)"),
+        ("+1", "'+1"),
+        ("-1", "'-1"),
+        ("@foo", "'@foo"),
+        ("\n=1", "'\n=1"),
+        (" =1+1", "' =1+1"),
+        ("\t@foo", "'\t@foo"),
+        ("\r-1", "'\r-1"),
+    ],
+)
+def test_neutralize_csv_cell(raw: object, expected: str) -> None:
+    assert neutralize_csv_cell(raw) == expected
+
 
 # ---------------------------------------------------------------------------
 # validate_upload
@@ -144,6 +213,23 @@ def test_validate_upload_rejects_decompression_bomb_header() -> None:
     bomb = _synthetic_png(20_000, 20_000)
     with pytest.raises(InputError, match="Couldn't read"):
         validate_upload(bomb, "bomb.png")
+
+
+def test_validate_upload_rejects_bmp_tiff_webp_oversized_headers() -> None:
+    with pytest.raises(InputError, match="Couldn't read"):
+        validate_upload(_synthetic_bmp(20_000, 20_000), "bomb.bmp")
+    with pytest.raises(InputError, match="Couldn't read"):
+        validate_upload(_synthetic_tiff(20_000, 20_000), "bomb.tiff")
+
+    # Enforce tight dimension/pixel limits against real BMP, TIFF, and WEBP headers.
+    dim_limits = UploadLimits(max_image_dimension=2, max_image_pixels=100)
+    px_limits = UploadLimits(max_image_dimension=16, max_image_pixels=10)
+    for fmt, ext in (("BMP", "bmp"), ("TIFF", "tiff"), ("WEBP", "webp")):
+        payload = _tiny_real_image(fmt, (4, 4))
+        with pytest.raises(InputError, match="2px limit"):
+            validate_upload(payload, f"big.{ext}", limits=dim_limits)
+        with pytest.raises(InputError, match="pixel limit"):
+            validate_upload(payload, f"area.{ext}", limits=px_limits)
 
 
 def test_validate_upload_rejects_pixel_area_limit_with_sides_within_max_dim() -> None:
@@ -296,3 +382,60 @@ def test_purge_expired_runs_lifecycle(tmp_path: Path) -> None:
         assert outside_target.exists()
         symlink_path.unlink()
     outside_target.rmdir()
+
+
+def test_purge_expired_runs_rejects_trailing_newline_and_continues_on_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_700_000_000.0
+    old_ts = now - 10 * 86_400.0
+
+    # Strict regex rejects trailing newline even though `$` would match it.
+    assert security._RUN_ID_RE.match("0123456789ab\n") is None
+
+    locked_id = "aaaaaaaaaaaa"
+    removable_id = "bbbbbbbbbbbb"
+    locked_dir = tmp_path / locked_id
+    removable_dir = tmp_path / removable_id
+    for d in (locked_dir, removable_dir):
+        d.mkdir()
+        (d / "run.json").write_text("{}", encoding="utf-8")
+        os.utime(d, (old_ts, old_ts))
+
+    real_rmtree = security.shutil.rmtree
+
+    def flaky_rmtree(path: Path) -> None:
+        if Path(path).name == locked_id:
+            raise PermissionError("file in use")
+        real_rmtree(path)
+
+    monkeypatch.setattr(security.shutil, "rmtree", flaky_rmtree)
+
+    # Also verify an iterdir entry whose name has a trailing newline is ignored.
+    class _FakeNewlineEntry:
+        name = "0123456789ab\n"
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_junction(self) -> bool:
+            return False
+
+        def resolve(self) -> Path:
+            raise AssertionError("Should not inspect entry with trailing newline")
+
+    real_iterdir = Path.iterdir
+
+    def patched_iterdir(self: Path):
+        if self == tmp_path:
+            yield _FakeNewlineEntry()
+            yield from real_iterdir(self)
+        else:
+            yield from real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", patched_iterdir)
+
+    purged = purge_expired_runs(tmp_path, 7, now=now)
+    assert purged == [removable_id]
+    assert locked_dir.exists()
+    assert not removable_dir.exists()

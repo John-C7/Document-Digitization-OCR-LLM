@@ -19,9 +19,12 @@ from PIL import Image
 
 from .errors import InputError
 
-_RUN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+_RUN_ID_RE = re.compile(r"\A[0-9a-f]{12}\Z")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_BIDI_CHARS_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_CSV_FORMULA_CHARS = ("=", "+", "-", "@")
 _VALID_BMP_DIB_SIZES = frozenset({12, 16, 40, 52, 56, 64, 108, 124})
 
 _GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
@@ -64,14 +67,16 @@ def detect_file_type(data: bytes) -> str | None:
 
 
 def sanitize_filename(filename: str | None, default: str = "document") -> str:
-    """Strip path components, drive letters, control chars, and bound filename length."""
+    """Strip path components, drive letters, control/bidi chars, quotes, and bound filename length."""
     if not filename:
         return default
-    cleaned = _CONTROL_CHARS_RE.sub("", filename)
+    cleaned = _CONTROL_CHARS_RE.sub("", str(filename))
+    cleaned = _BIDI_CHARS_RE.sub("", cleaned)
+    cleaned = cleaned.replace('"', "")
     cleaned = _DRIVE_PREFIX_RE.sub("", cleaned)
     # Extract basename across both POSIX and Windows separators.
     base = cleaned.replace("\\", "/").rsplit("/", 1)[-1]
-    base = base.strip().lstrip(".").strip()
+    base = base.strip(" .")
     if not base or base in (".", ".."):
         return default
     if len(base) > _MAX_FILENAME_LEN:
@@ -79,10 +84,22 @@ def sanitize_filename(filename: str | None, default: str = "document") -> str:
         if ext and 1 < len(ext) <= 16 and len(ext) < _MAX_FILENAME_LEN:
             keep = _MAX_FILENAME_LEN - len(ext)
             trimmed_stem = stem[:keep].rstrip(". ")
-            base = f"{trimmed_stem}{ext}" if trimmed_stem else base[:_MAX_FILENAME_LEN]
+            base = f"{trimmed_stem}{ext}" if trimmed_stem else base[:_MAX_FILENAME_LEN].rstrip(". ")
         else:
-            base = base[:_MAX_FILENAME_LEN]
+            base = base[:_MAX_FILENAME_LEN].rstrip(". ")
     return base or default
+
+
+def neutralize_csv_cell(value: object) -> str:
+    """Prefix potential spreadsheet formula payloads with a leading apostrophe."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    if text[0] in _CSV_FORMULA_PREFIXES or text.lstrip()[:1] in _CSV_FORMULA_CHARS:
+        return "'" + text
+    return text
 
 
 def validate_upload(
@@ -201,9 +218,9 @@ def purge_expired_runs(
     for entry in runs_dir.iterdir():
         if not _RUN_ID_RE.match(entry.name):
             continue
-        if entry.is_symlink():
-            continue
         try:
+            if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
+                continue
             resolved = entry.resolve()
             if resolved.parent != root or not entry.is_dir():
                 continue
@@ -211,6 +228,9 @@ def purge_expired_runs(
         except OSError:
             continue
         if mtime < cutoff:
-            shutil.rmtree(entry)
+            try:
+                shutil.rmtree(entry)
+            except OSError:
+                continue
             purged.append(entry.name)
     return sorted(purged)
