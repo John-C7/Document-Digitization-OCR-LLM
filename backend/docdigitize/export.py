@@ -14,6 +14,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
+import re
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
@@ -60,6 +62,32 @@ def to_markdown(run: dict) -> str:
     return "\n".join(head + body) + "\n"
 
 
+def _safe_region_box(raw, w: int, h: int) -> tuple[int, int, int, int]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return (0, 0, w, h)
+    vals: list[int] = []
+    for v in raw:
+        if isinstance(v, bool):
+            return (0, 0, w, h)
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return (0, 0, w, h)
+        if not math.isfinite(fv):
+            return (0, 0, w, h)
+        vals.append(int(round(fv)))
+    x0, y0, x1, y1 = vals
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return (x0, y0, x1, y1)
+
+
+def _escape_md_cell(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", text).strip().replace("|", r"\|")
+
+
 def _table_dict_to_csv_rows(tbl: dict) -> list[list[str]]:
     rows = int(tbl.get("rows") or 0)
     cols = int(tbl.get("cols") or 0)
@@ -70,21 +98,22 @@ def _table_dict_to_csv_rows(tbl: dict) -> list[list[str]]:
         r = int(cell.get("row", 0))
         c = int(cell.get("col", 0))
         if 0 <= r < rows and 0 <= c < cols:
-            grid[r][c] = str(cell.get("text", ""))
+            raw_text = cell.get("text")
+            grid[r][c] = "" if raw_text is None else str(raw_text)
     return grid
 
 
 def _table_dict_to_markdown(tbl: dict) -> str:
-    grid = _table_dict_to_csv_rows(tbl)
-    if not grid:
-        return ""
     lines: list[str] = []
     if not tbl.get("supported", True):
         warnings = "; ".join(str(w).replace("-->", "-- >") for w in (tbl.get("warnings") or ["irregular structure"]))
         lines.append(f"<!-- unsupported table structure: {warnings} -->")
+    grid = _table_dict_to_csv_rows(tbl)
+    if not grid:
+        return "\n".join(lines)
 
     def _fmt(row: list[str]) -> str:
-        return "| " + " | ".join(cell.replace("\r\n", " ").replace("\n", " ").replace("|", r"\|") for cell in row) + " |"
+        return "| " + " | ".join(_escape_md_cell(cell) for cell in row) + " |"
 
     lines.append(_fmt(grid[0]))
     lines.append("| " + " | ".join("---" for _ in grid[0]) + " |")
@@ -116,16 +145,25 @@ def _ordered_regions(page: dict) -> list[dict]:
     if not struct:
         return []
     regions = struct.get("regions") or []
-    if len(regions) <= 1:
+    valid_regions = [r for r in regions if isinstance(r.get("id"), str) and r["id"]]
+    if len(valid_regions) <= 1:
         return []
-    by_id = {r["id"]: r for r in regions if "id" in r}
+    by_id = {r["id"]: r for r in valid_regions}
     ro = struct.get("reading_order") or []
     if ro:
-        ordered = [by_id[e["region_id"]] for e in sorted(ro, key=lambda x: x.get("index", 0)) if e.get("region_id") in by_id]
-        seen = {r["id"] for r in ordered}
-        ordered.extend(r for r in regions if r.get("id") not in seen)
+        ordered: list[dict] = []
+        seen: set[str] = set()
+        for e in sorted(ro, key=lambda x: x.get("index", 0)):
+            rid = e.get("region_id")
+            if rid in by_id and rid not in seen:
+                ordered.append(by_id[rid])
+                seen.add(rid)
+        for r in valid_regions:
+            if r["id"] not in seen:
+                ordered.append(r)
+                seen.add(r["id"])
         return ordered
-    return sorted(regions, key=lambda r: r.get("reading_order", 0))
+    return sorted(valid_regions, key=lambda r: r.get("reading_order", 0))
 
 
 def to_json(run: dict) -> str:
@@ -157,7 +195,7 @@ def to_alto(run: dict) -> str:
                     continue
                 for line, _ in r_rows:
                     used_lids.add(line["id"])
-                rx0, ry0, rx1, ry1 = r.get("box") or (0, 0, p["width"], p["height"])
+                rx0, ry0, rx1, ry1 = _safe_region_box(r.get("box"), p["width"], p["height"])
                 out.append(f'        <TextBlock ID={quoteattr(r["id"])} HPOS="{rx0}" VPOS="{ry0}" WIDTH="{rx1 - rx0}" HEIGHT="{ry1 - ry0}">')
                 for line, words in r_rows:
                     x0, y0, x1, y1 = line["box"]
@@ -243,16 +281,17 @@ def to_page_xml(run: dict, page: dict, image_name: str) -> str:
         leftover = [item for item in zip(lines, texts) if item[0][0]["id"] not in used_lids]
         if leftover:
             emitted_regions.append(({"id": f"{pid}_r_other", "region_type": "paragraph", "box": [0, 0, w, h]}, leftover))
-        out.append("    <ReadingOrder>")
-        out.append(f'      <OrderedGroup id="{pid}_ro">')
-        for idx, (r, _) in enumerate(emitted_regions):
-            out.append(f'        <RegionRefIndexed index="{idx}" regionRef={quoteattr(r["id"])}/>')
-        out.append("      </OrderedGroup>")
-        out.append("    </ReadingOrder>")
+        if emitted_regions:
+            out.append("    <ReadingOrder>")
+            out.append(f'      <OrderedGroup id="{pid}_ro">')
+            for idx, (r, _) in enumerate(emitted_regions):
+                out.append(f'        <RegionRefIndexed index="{idx}" regionRef={quoteattr(r["id"])}/>')
+            out.append("      </OrderedGroup>")
+            out.append("    </ReadingOrder>")
         for r, r_items in emitted_regions:
             rtype = r.get("region_type") or "paragraph"
             page_type = rtype if rtype in ("heading", "paragraph", "footnote") else ("marginalia" if rtype == "marginal" else "paragraph")
-            rbox = r.get("box") or [0, 0, w, h]
+            rbox = _safe_region_box(r.get("box"), w, h)
             out.append(f'    <TextRegion id={quoteattr(r["id"])} type="{page_type}">')
             out.append(f'      <Coords points="{_box_points(rbox, w, h)}"/>')
             for (line, words), text in r_items:

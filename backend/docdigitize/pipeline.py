@@ -179,14 +179,20 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
         result_lines.append(ConsensusLine(id=line.id, box=line.box, quad=line.quad, hypotheses=per_line,
                                           words=words, text=" ".join(w.text for w in words), conf=round(conf, 3),
                                           region_id=line.region_id, reading_order=line.reading_order))
+    timings["rover"] = (time.perf_counter() - t) * 1000
+    progress("rover", "done", {"page": index, "ms": round(timings["rover"])})
     page_tables: list[dict] = []
     if opts.detect_tables:
+        _check()
+        t_tbl = time.perf_counter()
+        progress("tables", "start", {"page": index})
         detected = tables.detect_tables(prep.gray, lines=lines, page_w=w, page_h=h)
+        _check()
         if detected:
             associated = tables.associate_lines_to_tables(detected, result_lines)
             page_tables = [tables.table_to_dict(tbl) for tbl in associated]
-    timings["rover"] = (time.perf_counter() - t) * 1000
-    progress("rover", "done", {"page": index, "ms": round(timings["rover"])})
+        timings["tables"] = (time.perf_counter() - t_tbl) * 1000
+        progress("tables", "done", {"page": index, "ms": round(timings["tables"]), "tables": len(page_tables)})
     return PageResult(index=index, width=w, height=h, skew_deg=prep.skew_deg, detector=detector,
                       lines=result_lines, timings_ms={k: round(v, 1) for k, v in timings.items()}, prepared=prep,
                       detection_report=detection_report, quality=prep.quality,

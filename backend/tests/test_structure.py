@@ -427,3 +427,78 @@ def test_structure_json_round_trip() -> None:
     bad["regions"][0]["region_type"] = "bogus_type"
     with pytest.raises(ValueError, match="Invalid region_type"):
         structure_from_dict(bad)
+
+
+def test_structure_review_regression_guards() -> None:
+    import math
+
+    # Overlapping mid-page spanning dividers and a line inside divider y-span
+    # must preserve every line exactly once.
+    lines = [
+        _line(0, 60, 100, 440, 124),
+        _line(1, 560, 100, 940, 124),
+        _line(2, 60, 136, 440, 160),
+        _line(3, 560, 136, 940, 160),
+        _line(10, 60, 165, 940, 215),  # tall spanning divider 1
+        _line(11, 60, 185, 940, 235),  # overlapping spanning divider 2
+        _line(4, 60, 180, 440, 204),   # cy inside divider y-span
+        _line(5, 560, 180, 940, 204),  # cy inside divider y-span
+        _line(6, 60, 260, 440, 284),
+        _line(7, 560, 260, 940, 284),
+    ]
+    st = analyze_page_structure(lines, 1000, 400)
+    assert sorted(st.line_order) == sorted(ln.id for ln in lines)
+    assert len(st.line_order) == len(lines)
+
+    # Huge coordinate span must not trigger unbounded array allocation.
+    huge = [
+        _line(0, 0, 100, 1000, 124),
+        _line(1, 0, 136, 1000, 160),
+        _line(2, 10_000_000, 100, 10_001_000, 124),
+        _line(3, 10_000_000, 136, 10_001_000, 160),
+    ]
+    st_huge = analyze_page_structure(huge, 0, 0)
+    assert sorted(st_huge.line_order) == [0, 1, 2, 3]
+    assert st_huge.columns == 2
+
+    # Non-finite box is skipped safely; inverted box is normalized.
+    mixed = [
+        Line(id=99, box=(0, 0, math.inf, 20), quad=[]),  # type: ignore[arg-type]
+        _line(0, 440, 124, 60, 100),  # inverted
+    ]
+    st_mixed = analyze_page_structure(mixed, 800, 600)
+    assert st_mixed.line_order == [0]
+    assert st_mixed.regions[0].box == (60, 100, 440, 124)
+
+    # structure_to_dict sanitizes non-finite confidence and structure_from_dict validates boxes.
+    bad_box = structure_to_dict(st_mixed)
+    bad_box["regions"][0]["confidence"] = math.nan
+    st_nan = PageStructure(
+        page_index=0,
+        width=800,
+        height=600,
+        columns=1,
+        regions=[
+            Region(
+                id="p0_r0",
+                parent_id=None,
+                region_type="column",
+                box=(0, 0, 10, 10),
+                line_ids=[0],
+                confidence=math.nan,
+            )
+        ],
+        reading_order=[],
+        line_order=[0],
+        line_regions={0: "p0_r0"},
+    )
+    assert structure_to_dict(st_nan)["regions"][0]["confidence"] is None
+    bad_box["regions"][0]["box"] = [100, 100, 10, 10]
+    with pytest.raises(ValueError, match="Inverted box"):
+        structure_from_dict(bad_box)
+    bad_box["regions"][0]["box"] = [True, 0, 10, 10]
+    with pytest.raises(ValueError, match="boolean"):
+        structure_from_dict(bad_box)
+    bad_box["regions"][0]["box"] = [0, 0, math.inf, 10]
+    with pytest.raises(ValueError, match="Non-finite"):
+        structure_from_dict(bad_box)

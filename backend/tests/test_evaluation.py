@@ -275,3 +275,51 @@ def test_run_controlled_ablation_and_test_guard():
     )
     assert allowed["split"] == "test"
     assert len(allowed["results"]) == 1
+
+
+def test_evaluation_review_regression_guards():
+    from docdigitize.evaluation import box_iou, reading_order_accuracy, validate_dataset_splits
+
+    # Disjoint non-empty reading orders score 0.0, not 1.0; empty-vs-empty scores 1.0.
+    disjoint = reading_order_accuracy(["x", "y"], ["a", "b"])
+    assert disjoint["exact_match"] is False
+    assert disjoint["matched_count"] == 0
+    assert disjoint["pairwise_accuracy"] == 0.0
+    assert disjoint["kendall_tau"] == 0.0
+    both_empty = reading_order_accuracy([], [])
+    assert both_empty["exact_match"] is True
+    assert both_empty["pairwise_accuracy"] == 1.0
+    assert both_empty["kendall_tau"] == 1.0
+
+    # Case-insensitive split normalization and stripped sample IDs.
+    report = validate_dataset_splits([
+        DatasetSample(id="s1 ", split="Train", ground_truth="hello"),
+        DatasetSample(id="s1", split="train", ground_truth="world"),
+    ])
+    assert report["splits"] == {"train": 2}
+    assert report["duplicate_ids"] == ["s1"]
+    assert report["cross_split_leaks"] == []
+
+    # Non-finite coordinates rejected by box_iou.
+    with pytest.raises(ValueError):
+        box_iou((0, 0, math.inf, 10), (0, 0, math.inf, 10))
+    with pytest.raises(ValueError):
+        box_iou((0, 0, math.nan, 10), (0, 0, 10, 10))
+
+    # tracemalloc cleanup on exception and pre-active tracing preservation.
+    def boom(_cfg: dict) -> dict:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_controlled_ablation([{"name": "err"}], boom, dataset_name="b", dataset_version="v1")
+    assert not tracemalloc.is_tracing()
+
+    tracemalloc.start()
+    try:
+        res = run_controlled_ablation(
+            [{"name": "ok"}], lambda _c: {"cer": 0.1}, dataset_name="b", dataset_version="v1"
+        )
+        assert tracemalloc.is_tracing()
+        assert res["results"][0]["peak_memory_kb"] is None
+    finally:
+        tracemalloc.stop()

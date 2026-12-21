@@ -356,3 +356,44 @@ def test_exporters_csv_markdown_and_dict_roundtrip() -> None:
     assert round_tripped == as_dict
     assert round_tripped["id"] == "t0"
     assert round_tripped["cells"][0]["col_span"] == 2
+
+
+def test_tables_review_regression_guards() -> None:
+    import math
+
+    from docdigitize.tables import _as_box, _extract_item_conf, _quad_to_box
+
+    assert _as_box((0, 0, math.inf, 10)) is None
+    assert _as_box((math.nan, 0, 10, 10)) is None
+    assert _quad_to_box([[0, 0], [math.inf, 0], [10, 10], [0, 10]]) is None
+    assert _extract_item_conf({"conf": math.nan}) is None
+    assert _extract_item_conf({"conf": math.inf}) is None
+    assert _extract_item_conf({"conf": True}) is None
+
+    # Dict-based lines retain id/words and nested correction_history stays isolated.
+    nested = [{"old": "a", "new": "b", "meta": {"note": "orig"}}]
+    table = Table(
+        id="t0",
+        box=(0, 0, 200, 60),
+        rows=1,
+        cols=2,
+        cells=[
+            TableCell(id="t0_r0_c0", row=0, col=0, box=(0, 0, 100, 60), correction_history=nested),
+            TableCell(id="t0_r0_c1", row=0, col=1, box=(100, 0, 200, 60)),
+        ],
+    )
+    dict_line = {
+        "id": 7,
+        "box": [10, 10, 180, 40],
+        "words": [
+            {"box": [10, 10, 80, 40], "text": "Alpha", "conf": 0.9},
+            {"box": [120, 10, 180, 40], "text": "Beta", "conf": math.nan},
+        ],
+    }
+    res = associate_lines_to_tables([table], [dict_line])
+    res[0].cells[0].correction_history[0]["meta"]["note"] = "changed"
+    assert table.cells[0].correction_history[0]["meta"]["note"] == "orig"
+    assert res[0].cells[0].text == "Alpha"
+    assert res[0].cells[0].line_ids == [7]
+    assert res[0].cells[1].text == "Beta"
+    assert res[0].cells[1].conf is None

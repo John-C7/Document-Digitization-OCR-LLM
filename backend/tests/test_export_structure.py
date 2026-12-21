@@ -131,3 +131,45 @@ def test_markdown_and_csv_table_export():
 
     csv_text = export.to_tables_csv(run)
     assert csv_text.strip() == "Name,Score\nAlice,98"
+
+
+def test_export_edge_cases_xml_and_table_sanitization():
+    run = _make_run(multi_region=True, with_table=True)
+    # Duplicate reading_order ref and missing-id region must not produce duplicate xs:IDs or crash.
+    struct = run["pages"][0]["structure"]
+    first_rid = struct["reading_order"][0]["region_id"]
+    struct["reading_order"].append({"region_id": first_rid, "index": 99})
+    struct["regions"].append({"region_type": "paragraph", "box": [10, 10, 5, 5], "line_ids": []})
+    # Inverted region box must not emit negative WIDTH/HEIGHT in ALTO.
+    struct["regions"][0]["box"] = [100, 100, 20, 20]
+
+    alto_root = ET.fromstring(export.to_alto(run))
+    for blk in alto_root.findall(".//{http://www.loc.gov/standards/alto/ns-v4#}TextBlock"):
+        if "WIDTH" in blk.attrib:
+            assert int(blk.attrib["WIDTH"]) >= 0
+            assert int(blk.attrib["HEIGHT"]) >= 0
+
+    page_root = ET.fromstring(export.to_page_xml(run, run["pages"][0], "sample.png"))
+    ns = {"p": export.PAGE_NS}
+    refs = [el.attrib["regionRef"] for el in page_root.findall(".//p:RegionRefIndexed", ns)]
+    assert len(refs) == len(set(refs))
+
+    # All-empty regions must not emit an empty <OrderedGroup>.
+    empty_run = _make_run(multi_region=True)
+    empty_run["pages"][0]["lines"] = []
+    empty_root = ET.fromstring(export.to_page_xml(empty_run, empty_run["pages"][0], "sample.png"))
+    assert empty_root.find(".//p:ReadingOrder", ns) is None
+
+    # Table cell text=None, bare \r, pipes, and empty unsupported table comment.
+    run["pages"][0]["tables"] = [
+        {"rows": 1, "cols": 2, "supported": True, "cells": [
+            {"row": 0, "col": 0, "text": None},
+            {"row": 0, "col": 1, "text": "a\rb|c"},
+        ]},
+        {"rows": 0, "cols": 0, "supported": False, "warnings": ["bad grid"], "cells": []},
+    ]
+    md = export.to_markdown(run)
+    assert "None" not in md
+    assert r"|  | a b\|c |" in md
+    assert "<!-- unsupported table structure: bad grid -->" in md
+    assert export.to_tables_csv(run).strip() == ',"a\rb|c"'

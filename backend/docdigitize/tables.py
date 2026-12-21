@@ -1,8 +1,10 @@
 """Table detection, line/word association, manual overrides, and exporters."""
 from __future__ import annotations
 
+import copy
 import csv
 import io
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -86,9 +88,12 @@ def _as_box(raw: Any) -> Box | None:
         return None
     if isinstance(raw, (tuple, list)) and len(raw) == 4:
         try:
-            x0, y0, x1, y1 = (int(round(float(v))) for v in raw)
+            vals = [float(v) for v in raw]
         except (TypeError, ValueError):
             return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        x0, y0, x1, y1 = (int(round(v)) for v in vals)
         if x1 <= x0 or y1 <= y0:
             return None
         return (x0, y0, x1, y1)
@@ -102,6 +107,8 @@ def _quad_to_box(quad: Any) -> Box | None:
         xs = [float(pt[0]) for pt in quad]
         ys = [float(pt[1]) for pt in quad]
     except (TypeError, ValueError, IndexError):
+        return None
+    if not (all(math.isfinite(v) for v in xs) and all(math.isfinite(v) for v in ys)):
         return None
     x0, x1 = int(round(min(xs))), int(round(max(xs)))
     y0, y1 = int(round(min(ys))), int(round(max(ys)))
@@ -222,7 +229,7 @@ def _reindex_tables(tables: list[Table]) -> list[Table]:
                 conf=c.conf,
                 line_ids=list(c.line_ids),
                 manual_edit=c.manual_edit,
-                correction_history=[dict(h) for h in c.correction_history],
+                correction_history=copy.deepcopy(c.correction_history),
             )
             for c in sorted(t.cells, key=lambda c: (c.row, c.col))
         ]
@@ -261,7 +268,7 @@ def _copy_table(table: Table) -> Table:
                 conf=c.conf,
                 line_ids=list(c.line_ids),
                 manual_edit=c.manual_edit,
-                correction_history=[dict(h) for h in c.correction_history],
+                correction_history=copy.deepcopy(c.correction_history),
             )
             for c in table.cells
         ],
@@ -478,23 +485,30 @@ def _extract_item_conf(item: Any) -> float | None:
         val = item.get("conf")
     else:
         val = getattr(item, "conf", None)
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
-        return float(val)
+        fv = float(val)
     except (TypeError, ValueError):
         return None
+    return fv if math.isfinite(fv) else None
+
+
+def _line_attr(line: Any, name: str) -> Any:
+    if isinstance(line, dict):
+        return line.get(name)
+    return getattr(line, name, None)
 
 
 def _line_sub_boxes(line: Any) -> list[Box]:
     """Return word/segment boxes for a line, or the line box itself if none are available."""
-    words = getattr(line, "words", None)
+    words = _line_attr(line, "words")
     if words:
         wboxes = [b for b in (_extract_item_box(w) for w in words) if b is not None]
         if wboxes:
             return sorted(wboxes, key=lambda b: (b[0], b[1]))
 
-    segments = getattr(line, "segments", None)
+    segments = _line_attr(line, "segments")
     if segments:
         sboxes = [b for b in (_extract_item_box(s) for s in segments) if b is not None]
         if sboxes:
@@ -578,7 +592,6 @@ def _build_borderless_candidate(
 
     # Require consistent horizontal gutters between adjacent column bands.
     min_gutter = max(8.0, 0.8 * med_h) if page_w >= 200 else 4.0
-    gutters = [col_bands[i + 1][0] - col_bands[i][1] for i in range(len(col_bands) - 1)]
     # Drop spurious tiny bands with very few hits? Instead check that columns have support.
     valid_cols: list[tuple[int, int, list[Box]]] = []
     for x0, x1 in col_bands:
@@ -659,7 +672,7 @@ def _build_borderless_candidate(
                 )
             )
 
-    gutter_score = min(1.0, float(np.median(gutters)) / max(1.0, 2.0 * min_gutter)) if gutters else 0.5
+    gutter_score = min(1.0, float(np.median(col_gutters)) / max(1.0, 2.0 * min_gutter)) if col_gutters else 0.5
     align_score = max(0.0, 1.0 - float(np.mean(jitters)) / max(1.0, align_tol))
     confidence = max(0.35, min(0.92, 0.40 * fill_ratio + 0.35 * align_score + 0.25 * gutter_score))
 
@@ -785,11 +798,11 @@ def detect_tables(
 
 
 def _line_atomic_units(line: Any) -> list[tuple[Box, str, float | None, int | None]]:
-    """Extract (box, text, conf, line_id) items from a ConsensusLine or Line via duck typing."""
-    lid_raw = getattr(line, "id", None)
-    lid = int(lid_raw) if isinstance(lid_raw, int) else None
+    """Extract (box, text, conf, line_id) items from a ConsensusLine, Line, or dict via duck typing."""
+    lid_raw = _line_attr(line, "id")
+    lid = int(lid_raw) if isinstance(lid_raw, int) and not isinstance(lid_raw, bool) else None
 
-    words = getattr(line, "words", None)
+    words = _line_attr(line, "words")
     if words:
         units: list[tuple[Box, str, float | None, int | None]] = []
         for w in words:
@@ -799,7 +812,7 @@ def _line_atomic_units(line: Any) -> list[tuple[Box, str, float | None, int | No
         if units:
             return units
 
-    segments = getattr(line, "segments", None)
+    segments = _line_attr(line, "segments")
     if segments:
         units = []
         for seg in segments:
@@ -976,13 +989,14 @@ def table_to_markdown(table: Table) -> str:
 
 def table_to_dict(table: Table) -> dict:
     """Export table to a JSON-serializable dictionary with boxes represented as lists."""
+    safe_conf = table.confidence if (isinstance(table.confidence, (int, float)) and not isinstance(table.confidence, bool) and math.isfinite(table.confidence)) else 0.0
     return {
         "id": table.id,
         "box": list(table.box),
         "rows": table.rows,
         "cols": table.cols,
         "kind": table.kind,
-        "confidence": table.confidence,
+        "confidence": float(safe_conf),
         "supported": table.supported,
         "warnings": list(table.warnings),
         "reading_order": table.reading_order,
@@ -995,10 +1009,10 @@ def table_to_dict(table: Table) -> dict:
                 "col_span": c.col_span,
                 "box": list(c.box),
                 "text": c.text,
-                "conf": c.conf,
+                "conf": c.conf if (c.conf is not None and not isinstance(c.conf, bool) and math.isfinite(c.conf)) else None,
                 "line_ids": list(c.line_ids),
                 "manual_edit": c.manual_edit,
-                "correction_history": [dict(h) for h in c.correction_history],
+                "correction_history": copy.deepcopy(c.correction_history),
             }
             for c in table.cells
         ],

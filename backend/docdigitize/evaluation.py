@@ -71,11 +71,12 @@ def validate_dataset_splits(samples: Sequence[DatasetSample]) -> dict[str, Any]:
     text_splits: dict[str, set[str]] = defaultdict(set)
 
     for sample in samples:
-        split = sample.split.strip()
+        split = sample.split.strip().casefold()
+        sample_id = sample.id.strip()
         split_counts[split] += 1
 
-        id_counts[sample.id] += 1
-        id_splits[sample.id].add(split)
+        id_counts[sample_id] += 1
+        id_splits[sample_id].add(split)
 
         if sample.image_sha256:
             norm_hash = sample.image_sha256.strip().casefold()
@@ -130,6 +131,8 @@ def _intersection_area(a: Box, b: Box) -> int:
 
 def box_iou(a: Box, b: Box) -> float:
     """Compute Intersection-over-Union for two axis-aligned (x1, y1, x2, y2) boxes."""
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (*a, *b)):
+        raise ValueError(f"Box coordinates must be finite numbers, got a={a!r}, b={b!r}")
     inter = _intersection_area(a, b)
     if inter <= 0:
         return 0.0
@@ -248,10 +251,19 @@ def reading_order_accuracy(pred_ids: Sequence[Any], gt_ids: Sequence[Any]) -> di
     common = [item for item in gt_ids if item in pred_pos]
     matched_count = len(common)
 
-    if matched_count <= 1:
+    if matched_count == 0:
+        both_empty = not pred_ids and not gt_ids
         return {
             "exact_match": exact_match,
-            "matched_count": matched_count,
+            "matched_count": 0,
+            "pairwise_accuracy": 1.0 if both_empty else 0.0,
+            "kendall_tau": 1.0 if both_empty else 0.0,
+        }
+
+    if matched_count == 1:
+        return {
+            "exact_match": exact_match,
+            "matched_count": 1,
             "pairwise_accuracy": 1.0,
             "kendall_tau": 1.0,
         }
@@ -342,7 +354,12 @@ def run_controlled_ablation(
     seed: int = 42,
     allow_test_tuning: bool = False,
 ) -> dict[str, Any]:
-    """Run controlled ablations with config hashing, timing, memory tracking, and split guard."""
+    """Run controlled ablations with config hashing, timing, memory tracking, and split guard.
+
+    `seed` is recorded as provenance metadata; `eval_fn` owns RNG seeding.
+    When `tracemalloc` is already active, the caller's global peak watermark is
+    left untouched and `peak_memory_kb` is reported as `None`.
+    """
     if split.strip().lower() == "test" and not allow_test_tuning:
         raise ValueError("Refusing to run ablation on split='test' without allow_test_tuning=True")
 
@@ -352,16 +369,17 @@ def run_controlled_ablation(
         cfg_digest = config_hash(cfg)
 
         was_tracing = tracemalloc.is_tracing()
-        if was_tracing:
-            tracemalloc.reset_peak()
-        else:
+        if not was_tracing:
             tracemalloc.start()
 
         start = time.perf_counter()
+        peak_kb: float | None = None
         try:
             metrics = eval_fn(cfg)
             elapsed_ms = (time.perf_counter() - start) * 1000.0
-            _, peak_bytes = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                peak_kb = round(peak_bytes / 1024.0, 4)
         finally:
             if not was_tracing:
                 tracemalloc.stop()
@@ -371,7 +389,7 @@ def run_controlled_ablation(
                 "name": name,
                 "config_hash": cfg_digest,
                 "latency_ms": round(elapsed_ms, 4),
-                "peak_memory_kb": round(peak_bytes / 1024.0, 4),
+                "peak_memory_kb": peak_kb,
                 "metrics": metrics,
             }
         )

@@ -7,11 +7,10 @@ manual reading-order overrides, and JSON-serializable round-trip helpers.
 from __future__ import annotations
 
 import copy
+import math
 import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-
-import numpy as np
 
 from .model import Box, Line
 
@@ -87,12 +86,37 @@ class _RegionSpec:
     column_index: int | None = None
 
 
+def _normalize_box(box: Box) -> Box | None:
+    """Return canonical (x0, y0, x1, y1) with finite integer coords and x0<=x1, y0<=y1, else None."""
+    if not isinstance(box, (tuple, list)) or len(box) != 4:
+        return None
+    vals = []
+    for v in box:
+        if isinstance(v, bool):
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fv):
+            return None
+        vals.append(int(round(fv)))
+    x0, y0, x1, y1 = vals
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return (x0, y0, x1, y1)
+
+
 def _line_height(ln: Line) -> int:
-    return max(1, ln.box[3] - ln.box[1])
+    b = _normalize_box(ln.box)
+    return max(1, b[3] - b[1]) if b is not None else 1
 
 
 def _line_width(ln: Line) -> int:
-    return max(1, ln.box[2] - ln.box[0])
+    b = _normalize_box(ln.box)
+    return max(1, b[2] - b[0]) if b is not None else 1
 
 
 def _line_cy(ln: Line) -> float:
@@ -100,11 +124,14 @@ def _line_cy(ln: Line) -> float:
 
 
 def _union_box(lines: list[Line]) -> Box:
+    norm = [b for b in (_normalize_box(ln.box) for ln in lines) if b is not None]
+    if not norm:
+        return (0, 0, 0, 0)
     return (
-        min(ln.box[0] for ln in lines),
-        min(ln.box[1] for ln in lines),
-        max(ln.box[2] for ln in lines),
-        max(ln.box[3] for ln in lines),
+        min(b[0] for b in norm),
+        min(b[1] for b in norm),
+        max(b[2] for b in norm),
+        max(b[3] for b in norm),
     )
 
 
@@ -158,45 +185,49 @@ def _split_spanning(lines: list[Line], eff_w: int) -> tuple[list[Line], list[Lin
 def _x_clusters(lines: list[Line], min_gap: float) -> list[tuple[list[Line], list[float]]]:
     """Partition lines into left-to-right clusters separated by empty x-gutters >= min_gap.
 
+    Uses an O(n log n) interval-merge sweep so huge or floating-point coordinates
+    cannot trigger unbounded allocations.
     Returns (clusters, gutter_widths) where len(gutter_widths) == max(0, len(clusters) - 1).
     """
     if not lines:
         return [], []
-    min_x = min(ln.box[0] for ln in lines)
-    max_x = max(ln.box[2] for ln in lines)
-    span = max_x - min_x
-    if span <= 1:
+    intervals: list[tuple[float, float]] = []
+    for ln in lines:
+        nb = _normalize_box(ln.box)
+        if nb is not None:
+            x0, _, x1, _ = nb
+            intervals.append((float(x0), float(max(x1, x0))))
+    if not intervals:
+        return [_sort_top_to_bottom(lines)], []
+    intervals.sort(key=lambda iv: (iv[0], iv[1]))
+    if intervals[-1][1] - intervals[0][0] <= 1:
         return [_sort_top_to_bottom(lines)], []
 
-    cov = np.zeros(span, dtype=np.int32)
-    for ln in lines:
-        sx0 = max(0, ln.box[0] - min_x)
-        sx1 = min(span, ln.box[2] - min_x)
-        if sx1 > sx0:
-            cov[sx0:sx1] += 1
+    # Merge overlapping/touching x-intervals and record interior empty gaps >= min_gap.
+    merged: list[tuple[float, float]] = [intervals[0]]
+    for start, end in intervals[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
 
-    # Find zero-coverage interior runs.
-    gutters: list[tuple[int, int]] = []
-    in_zero = False
-    z_start = 0
-    for idx, val in enumerate(cov):
-        if val == 0 and not in_zero:
-            in_zero = True
-            z_start = idx
-        elif val != 0 and in_zero:
-            in_zero = False
-            if z_start > 0 and (idx - z_start) >= min_gap:
-                gutters.append((z_start, idx))
+    gutters: list[tuple[float, float]] = [
+        (merged[i][1], merged[i + 1][0])
+        for i in range(len(merged) - 1)
+        if (merged[i + 1][0] - merged[i][1]) >= min_gap
+    ]
 
     if not gutters:
         return [_sort_top_to_bottom(lines)], []
 
-    # Cut points are midpoints of each valid empty gutter (in original x coords).
-    cuts = [min_x + (g0 + g1) / 2.0 for g0, g1 in gutters]
+    cuts = [(g0 + g1) / 2.0 for g0, g1 in gutters]
     gutter_widths = [float(g1 - g0) for g0, g1 in gutters]
     buckets: list[list[Line]] = [[] for _ in range(len(cuts) + 1)]
     for ln in lines:
-        cx = (ln.box[0] + ln.box[2]) / 2.0
+        nb = _normalize_box(ln.box)
+        cx = (nb[0] + nb[2]) / 2.0 if nb is not None else 0.0
         bucket_idx = 0
         for cut in cuts:
             if cx > cut:
@@ -318,6 +349,20 @@ def detect_columns(lines: list[Line], page_w: int, page_h: int) -> list[list[Lin
     """
     if not lines:
         return []
+    eff_lines: list[Line] = []
+    for ln in lines:
+        nb = _normalize_box(ln.box)
+        if nb is None:
+            continue
+        if nb != tuple(ln.box):
+            cp = _copy_line(ln)
+            cp.box = nb
+            eff_lines.append(cp)
+        else:
+            eff_lines.append(ln)
+    if not eff_lines:
+        return []
+    lines = eff_lines
     eff_w, eff_h = _effective_dims(lines, page_w, page_h)
     col_groups, _ = _detect_column_groups(lines, eff_w, eff_h)
     return col_groups
@@ -634,30 +679,34 @@ def _build_body_region_specs(
         ))
 
     if mid_span:
-        # Handle mid-page spanning dividers by emitting vertical bands cleanly.
+        # Handle mid-page spanning dividers by partitioning strictly by divider center
+        # so every column line is emitted exactly once even if dividers overlap.
         mid_ordered = _sort_top_to_bottom(mid_span)
-        band_y_start: float | None = None
+        emitted_ids: set[int] = set()
         for divider in mid_ordered:
-            dy0 = float(divider.box[1])
+            cut_y = _line_cy(divider)
             upper_cols = [
-                [ln for ln in col if (band_y_start is None or _line_cy(ln) >= band_y_start) and _line_cy(ln) < dy0]
+                [ln for ln in col if ln.id not in emitted_ids and _line_cy(ln) < cut_y]
                 for col in col_groups
             ]
             for c_idx, u_lines in enumerate(upper_cols):
                 if u_lines:
+                    for ln in u_lines:
+                        emitted_ids.add(ln.id)
                     specs.append(_RegionSpec(
                         region_type="column",
                         lines=_sort_top_to_bottom(u_lines),
                         column_index=c_idx,
                     ))
             specs.append(_RegionSpec(region_type="spanning", lines=[divider]))
-            band_y_start = float(divider.box[3])
         lower_cols = [
-            [ln for ln in col if band_y_start is not None and _line_cy(ln) >= band_y_start]
+            [ln for ln in col if ln.id not in emitted_ids]
             for col in col_groups
         ]
         for c_idx, l_lines in enumerate(lower_cols):
             if l_lines:
+                for ln in l_lines:
+                    emitted_ids.add(ln.id)
                 specs.append(_RegionSpec(
                     region_type="column",
                     lines=_sort_top_to_bottom(l_lines),
@@ -698,6 +747,30 @@ def analyze_page_structure(
             manual_override=False,
         )
 
+    eff_lines: list[Line] = []
+    for ln in lines:
+        nb = _normalize_box(ln.box)
+        if nb is None:
+            continue
+        if nb != tuple(ln.box):
+            cp = _copy_line(ln)
+            cp.box = nb
+            eff_lines.append(cp)
+        else:
+            eff_lines.append(ln)
+    if not eff_lines:
+        return PageStructure(
+            page_index=page_index,
+            width=page_w,
+            height=page_h,
+            columns=0,
+            regions=[],
+            reading_order=[],
+            line_order=[],
+            line_regions={},
+            manual_override=False,
+        )
+    lines = eff_lines
     eff_w, eff_h = _effective_dims(lines, page_w, page_h)
     med_h = float(statistics.median(_line_height(ln) for ln in lines))
 
@@ -872,10 +945,31 @@ def apply_reading_order_override(
     )
 
 
+def _finite_float(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    fv = float(val)  # type: ignore[arg-type]
+    return fv if math.isfinite(fv) else None
+
+
 def _to_box(raw: object) -> Box:
     if not isinstance(raw, (list, tuple)) or len(raw) != 4:
         raise ValueError(f"Expected 4-element box, got {raw!r}")
-    return (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
+    vals: list[int] = []
+    for v in raw:
+        if isinstance(v, bool):
+            raise ValueError(f"Invalid boolean coordinate in box: {raw!r}")
+        try:
+            fv = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid coordinate in box: {raw!r}") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite coordinate in box: {raw!r}")
+        vals.append(int(round(fv)))
+    x0, y0, x1, y1 = vals
+    if x1 < x0 or y1 < y0:
+        raise ValueError(f"Inverted box coordinates: {raw!r}")
+    return (x0, y0, x1, y1)
 
 
 def structure_to_dict(structure: PageStructure) -> dict:
@@ -895,7 +989,7 @@ def structure_to_dict(structure: PageStructure) -> dict:
                 "line_ids": [int(lid) for lid in r.line_ids],
                 "reading_order": int(r.reading_order),
                 "column_index": int(r.column_index) if r.column_index is not None else None,
-                "confidence": float(r.confidence) if r.confidence is not None else None,
+                "confidence": _finite_float(r.confidence),
                 "source_engine": r.source_engine,
                 "correction_history": copy.deepcopy(r.correction_history),
                 "paragraphs": [
@@ -905,7 +999,7 @@ def structure_to_dict(structure: PageStructure) -> dict:
                         "box": [int(v) for v in p.box],
                         "line_ids": [int(lid) for lid in p.line_ids],
                         "reading_order": int(p.reading_order),
-                        "confidence": float(p.confidence) if p.confidence is not None else None,
+                        "confidence": _finite_float(p.confidence),
                         "source_engine": p.source_engine,
                         "correction_history": copy.deepcopy(p.correction_history),
                     }
