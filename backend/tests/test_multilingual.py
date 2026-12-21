@@ -1,0 +1,185 @@
+"""Tests for docdigitize.multilingual (Section 17) and non-Latin export round-trips."""
+from __future__ import annotations
+
+import json
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from docdigitize import export, multilingual, review
+from docdigitize.errors import InputError
+
+
+def test_detect_scripts_single_and_mixed() -> None:
+    kn = multilingual.detect_scripts("ಕನ್ನಡ ದಾಖಲೆ 123!")
+    assert kn["primary_script"] == "Kannada"
+    assert kn["mixed_script"] is False
+    assert kn["scripts"]["Kannada"]["ratio"] == 1.0
+
+    mixed = multilingual.detect_scripts("ಕನ್ನಡ ದಾಖಲೆ English Document")
+    assert mixed["mixed_script"] is True
+    assert set(mixed["scripts"].keys()) == {"Kannada", "Latin"}
+
+    deva = multilingual.detect_scripts("हिन्दी दस्तावेज़")
+    assert deva["primary_script"] == "Devanagari"
+
+    cyr = multilingual.detect_scripts("Привет мир")
+    assert cyr["primary_script"] == "Cyrillic"
+
+    arab = multilingual.detect_scripts("مرحبا بالعالم")
+    assert arab["primary_script"] == "Arabic"
+
+    empty = multilingual.detect_scripts("12345 !?.,")
+    assert empty["primary_script"] == "Unknown"
+    assert empty["total_script_chars"] == 0
+    assert empty["mixed_script"] is False
+
+
+def test_normalize_unicode_preserves_scripts_and_newlines() -> None:
+    # Decomposed Latin 'e' + combining acute should compose to NFC 'é'
+    decomposed = "cafe\u0301   Strasse\r\n  next\t\tline  "
+    norm = multilingual.normalize_unicode(decomposed)
+    assert norm == "café Strasse\nnext line"
+
+    # Kannada combining vowel signs and virama preserved
+    kannada = "ಕನ್ನಡ   ದಾಖಲೆ\nಬೆಂಗಳೂರು"
+    assert multilingual.normalize_unicode(kannada, script="Kannada") == "ಕನ್ನಡ ದಾಖಲೆ\nಬೆಂಗಳೂರು"
+
+    # Devanagari matras preserved
+    devanagari = "हिन्दी   दस्तावेज़"
+    assert multilingual.normalize_unicode(devanagari, script="Devanagari") == "हिन्दी दस्तावेज़"
+
+
+def test_language_packs_mark_non_english_experimental() -> None:
+    assert multilingual.LANGUAGE_PACKS["en"].evaluated is True
+    assert multilingual.LANGUAGE_PACKS["en"].experimental is False
+    assert multilingual.LANGUAGE_PACKS["en"].supports_crnn is True
+
+    for code in ("kn", "en+kn", "hi", "fr", "de", "es", "ru", "ar"):
+        pack = multilingual.LANGUAGE_PACKS[code]
+        assert pack.experimental is True
+        assert pack.evaluated is False
+        assert pack.supports_crnn is False
+
+
+def test_route_engines_excludes_crnn_for_non_latin_and_non_english() -> None:
+    engines = ["paddle", "crnn", "tesseract", "easyocr"]
+
+    det_en = multilingual.detect_scripts("Hello World")
+    res_en = multilingual.route_engines_for_script(det_en, engines)
+    assert "crnn" in res_en["recommended_engines"]
+    assert res_en["excluded_engines"] == []
+    assert res_en["suggested_pack"] == "en"
+
+    det_kn = multilingual.detect_scripts("ಕನ್ನಡ ದಾಖಲೆ English text")
+    res_kn = multilingual.route_engines_for_script(det_kn, engines)
+    assert "crnn" not in res_kn["recommended_engines"]
+    assert any(e["engine"] == "crnn" for e in res_kn["excluded_engines"])
+    assert res_kn["suggested_pack"] == "en+kn"
+    assert any("experimental" in n.lower() for n in res_kn["notes"])
+
+    # Explicit non-English Latin pack excludes CRNN
+    res_fr = multilingual.route_engines_for_script(det_en, engines, language_pack="fr")
+    assert "crnn" not in res_fr["recommended_engines"]
+    assert res_fr["suggested_pack"] == "fr"
+
+    with pytest.raises(InputError):
+        multilingual.route_engines_for_script(det_en, engines, language_pack="zz")
+
+
+def test_evaluate_multilingual_readiness() -> None:
+    pages_en = [{"lines": [{"text": "Plain English OCR line"}]}]
+    r_en = multilingual.evaluate_multilingual_readiness(pages_en)
+    assert r_en["primary_script"] == "Latin"
+    assert r_en["mixed_script"] is False
+    assert r_en["experimental"] is False
+    assert "crnn" in r_en["recommended_engines"]
+
+    pages_accent = [{"lines": [{"text": "café Straße"}]}]
+    r_acc = multilingual.evaluate_multilingual_readiness(pages_accent)
+    assert r_acc["experimental"] is True
+    assert "crnn" not in r_acc["recommended_engines"]
+
+    pages_kn = [{"lines": [{"text": "ಕನ್ನಡ ದಾಖಲೆ"}]}]
+    r_kn = multilingual.evaluate_multilingual_readiness(pages_kn)
+    assert r_kn["primary_script"] == "Kannada"
+    assert r_kn["experimental"] is True
+    assert "crnn" not in r_kn["recommended_engines"]
+
+
+@pytest.mark.parametrize(
+    "sample_text",
+    [
+        "ಕನ್ನಡ ದಾಖಲೆ",
+        "हिन्दी दस्तावेज़",
+        "café Straße",
+        "Привет мир",
+    ],
+)
+def test_non_latin_export_round_trip(sample_text: str) -> None:
+    words = [
+        {"text": tok, "conf": 0.91, "box": [10 + i * 100, 20, 90 + i * 100, 60], "flagged": False, "votes": {}}
+        for i, tok in enumerate(sample_text.split())
+    ]
+    run = {
+        "id": "deadbeef1234",
+        "version": "3.1.0",
+        "created_at": "2026-12-21T10:00:00",
+        "source": {"name": "multilingual.png", "kind": "upload", "sample_id": None, "pages": 1},
+        "engines_used": ["tesseract"],
+        "pages": [
+            {
+                "index": 0,
+                "width": 800,
+                "height": 600,
+                "skew_deg": 0.0,
+                "detector": "db",
+                "timings_ms": {},
+                "images": {"original": "/api/runs/deadbeef1234/pages/0/original.jpg"},
+                "lines": [
+                    {
+                        "id": 0,
+                        "box": [10, 20, 400, 60],
+                        "quad": [[10, 20], [400, 20], [400, 60], [10, 60]],
+                        "text": sample_text,
+                        "conf": 0.91,
+                        "hypotheses": {"tesseract": {"text": sample_text, "conf": 0.91}},
+                        "words": words,
+                    }
+                ],
+            }
+        ],
+        "summary": {"lines": 1, "words": len(words), "flagged": 0, "mean_conf": 0.91, "seconds": 0.5},
+        "text": sample_text,
+        "correction": None,
+        "review": None,
+    }
+    review.refresh(run)
+
+    # Plain text
+    txt = export.to_text(run)
+    assert sample_text in txt
+
+    # Markdown
+    md = export.to_markdown(run)
+    assert sample_text in md
+
+    # JSON round-trip
+    parsed_json = json.loads(export.to_json(run))
+    assert parsed_json["pages"][0]["lines"][0]["text"] == sample_text
+
+    # ALTO XML round-trip
+    alto_xml = export.to_alto(run)
+    alto_root = ET.fromstring(alto_xml)
+    alto_ns = {"a": "http://www.loc.gov/standards/alto/ns-v4#"}
+    alto_words = [el.attrib["CONTENT"] for el in alto_root.findall(".//a:String", alto_ns)]
+    assert " ".join(alto_words) == sample_text
+
+    # PAGE XML round-trip
+    page_xml = export.to_page_xml(run, run["pages"][0], "multilingual.png")
+    page_root = ET.fromstring(page_xml)
+    page_ns = {"p": export.PAGE_NS}
+    line_unicode = page_root.find(".//p:TextLine/p:TextEquiv/p:Unicode", page_ns)
+    assert line_unicode is not None and line_unicode.text == sample_text
+    word_unicodes = [el.text for el in page_root.findall(".//p:Word/p:TextEquiv/p:Unicode", page_ns)]
+    assert " ".join(word_unicodes) == sample_text

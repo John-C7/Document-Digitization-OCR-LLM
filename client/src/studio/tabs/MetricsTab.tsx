@@ -1,5 +1,5 @@
 import { CircleAlert, LoaderCircle } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../api/client';
 import type { Run, Score } from '../../api/types';
 import { CerBars } from '../../components/charts/CerBars';
@@ -23,15 +23,23 @@ function ScoreForm({ run, onRun, initial, label }: Props & { initial: string; la
   const [text, setText] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const runIdRef = useRef(run.id);
+  useEffect(() => {
+    runIdRef.current = run.id;
+  }, [run.id]);
   const submit = async () => {
+    const targetId = run.id;
     setBusy(true);
     setError(null);
     try {
-      onRun(await api.score(run.id, text));
+      const updated = await api.score(targetId, text);
+      if (runIdRef.current === targetId) onRun(updated);
     } catch (ex) {
-      setError(ex instanceof ApiError ? ex.message : ex instanceof Error ? ex.message : String(ex));
+      if (runIdRef.current === targetId) {
+        setError(ex instanceof ApiError ? ex.message : ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      setBusy(false);
+      if (runIdRef.current === targetId) setBusy(false);
     }
   };
   return (

@@ -1,5 +1,5 @@
 import { CircleAlert, LoaderCircle, SpellCheck, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, BackendDown } from '../../api/client';
 import type { DiffOp, Health, Run } from '../../api/types';
 
@@ -73,6 +73,11 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState<'correct' | 'clear' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const runIdRef = useRef(run.id);
+
+  useEffect(() => {
+    runIdRef.current = run.id;
+  }, [run.id]);
 
   const defaultModel = provider === 'gemini' ? llm?.gemini_model ?? '' : llm?.openai_model ?? '';
   const modelValue = model ?? defaultModel;
@@ -80,35 +85,44 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
   const presets = health?.presets ?? ['standard', 'historical', 'form', 'tabular'];
 
   const submit = async () => {
+    const targetRunId = run.id;
     setBusy('correct');
     setError(null);
     try {
       const next = await api.correct(
-        run.id,
+        targetRunId,
         { mode, preset, provider, model: modelValue.trim(), vision },
         provider === 'gemini' ? key.trim() || undefined : undefined,
       );
+      if (runIdRef.current !== targetRunId) return;
       onRun(next);
     } catch (ex) {
+      if (runIdRef.current !== targetRunId) return;
       setError(ex instanceof BackendDown ? "Can't reach the backend." : ex instanceof ApiError ? ex.message : String(ex));
     } finally {
-      setBusy(null);
+      if (runIdRef.current === targetRunId) setBusy(null);
     }
   };
 
   const clear = async () => {
+    const targetRunId = run.id;
     setBusy('clear');
     setError(null);
     try {
-      onRun(await api.clearCorrection(run.id));
+      const next = await api.clearCorrection(targetRunId);
+      if (runIdRef.current !== targetRunId) return;
+      onRun(next);
     } catch (ex) {
+      if (runIdRef.current !== targetRunId) return;
       setError(ex instanceof Error ? ex.message : String(ex));
     } finally {
-      setBusy(null);
+      if (runIdRef.current === targetRunId) setBusy(null);
     }
   };
 
   const ops = c?.diffs[String(pageIndex)] ?? [];
+  const rejectedReasons = Object.entries(c?.rejected_reasons ?? {}).filter(([, count]) => count > 0);
+  const pageAudit = c?.audit?.[String(pageIndex)] ?? [];
 
   return (
     <div className="tab-body correction-tab">
@@ -270,6 +284,18 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
             </li>
           </ul>
           {c.reverted > 0 && <p className="hint">Reverted: edits to unflagged words, undone because constrained mode doesn’t allow them.</p>}
+          {rejectedReasons.length > 0 && (
+            <div className="audit-reasons">
+              <span className="field-label">Rejected reasons</span>
+              <ul className="chips" aria-label="Rejected reasons">
+                {rejectedReasons.map(([reason, count]) => (
+                  <li key={reason} className="chip reason-chip">
+                    {reason.replace(/_/g, ' ')} <b className="num">{count}</b>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {c.notes.length > 0 && (
             <ul className="notes">
               {c.notes.map((n, i) => (
@@ -295,6 +321,43 @@ export function CorrectionTab({ run, health, pageIndex, onRun }: Props) {
               replaced
             </li>
           </ul>
+          {pageAudit.length > 0 && (
+            <details className="audit-details">
+              <summary className="audit-summary">
+                Correction audit trail <span className="hint num">({pageAudit.length})</span>
+              </summary>
+              <div className="audit-table-wrap">
+                <table className="audit-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Word ID</th>
+                      <th scope="col">Original</th>
+                      <th scope="col">Suggested</th>
+                      <th scope="col">Applied</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pageAudit.map((entry, idx) => (
+                      <tr key={`${entry.word_id}-${idx}`}>
+                        <td className="num audit-id">{entry.word_id}</td>
+                        <td>{entry.original || '—'}</td>
+                        <td>{entry.suggested || '—'}</td>
+                        <td>{entry.applied || '—'}</td>
+                        <td>
+                          <span className={`audit-status s-${entry.status}`}>
+                            {entry.status.replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td className="hint">{entry.rejection_reason ? entry.rejection_reason.replace(/_/g, ' ') : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
         </section>
       )}
     </div>

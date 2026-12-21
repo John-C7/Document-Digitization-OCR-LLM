@@ -7,6 +7,8 @@ const GROUPS: { title: string; keys: [string, string][] }[] = [
     keys: [
       ['/', 'find in this document'],
       ['Ctrl/⌘ Shift F', 'find in this document'],
+      ['Ctrl/⌘ Z', 'undo last edit'],
+      ['Ctrl/⌘ Shift Z', 'redo last edit'],
       ['?', 'this list'],
     ],
   },
@@ -36,7 +38,9 @@ const GROUPS: { title: string; keys: [string, string][] }[] = [
       ['Arrows', 'pan'],
       ['+ / −', 'zoom'],
       ['0', 'fit'],
+      ['W', 'fit width'],
       ['1', 'actual size'],
+      ['F', 'fullscreen'],
     ],
   },
 ];

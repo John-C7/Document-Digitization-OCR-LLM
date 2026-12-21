@@ -1,38 +1,85 @@
 import { CircleAlert, LoaderCircle, Search, Square, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { ActiveRun, RunSummary } from '../api/types';
+import type { ActiveRun, CollectionSearchHit, RunSummary, SearchMatchLocation } from '../api/types';
 import { confClass, dateTime, pct } from '../lib/format';
+
+type SearchMode = 'hybrid' | 'lexical' | 'semantic';
 
 interface Props {
   open: boolean;
   onClose: () => void;
   currentId: string | null;
   onOpenRun: (id: string) => void;
+  onOpenLocation?: (runId: string, loc: SearchMatchLocation) => void;
   onDeleted: (id: string) => void;
 }
 
-export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onDeleted }: Props) {
+export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocation, onDeleted }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [runs, setRuns] = useState<RunSummary[] | null>(null);
+  const [runs, setRuns] = useState<(RunSummary | CollectionSearchHit)[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [q, setQ] = useState('');
+  const [mode, setMode] = useState<SearchMode>('hybrid');
+  const [onlyCorrected, setOnlyCorrected] = useState(false);
+  const [onlyReviewed, setOnlyReviewed] = useState(false);
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [totalIndexed, setTotalIndexed] = useState<number | null>(null);
   const [active, setActive] = useState<ActiveRun[]>([]);
+  const reqIdRef = useRef(0);
   const query = useRef(q);
   useEffect(() => {
     query.current = q;
   }, [q]);
 
-  const load = useCallback((query: string, signal?: AbortSignal) => {
-    setError(null);
-    api
-      .runs(query, signal)
-      .then(setRuns)
-      .catch((ex: Error) => {
-        if (ex.name !== 'AbortError') setError(ex.message);
-      });
-  }, []);
+  const useCollectionSearch = Boolean(
+    q.trim() || onlyCorrected || onlyReviewed || dateFrom || dateTo || mode !== 'hybrid',
+  );
+
+  const load = useCallback(
+    (searchQuery: string, signal?: AbortSignal) => {
+      const myReq = ++reqIdRef.current;
+      setError(null);
+      if (useCollectionSearch) {
+        api
+          .search(
+            {
+              q: searchQuery,
+              mode,
+              corrected: onlyCorrected ? true : undefined,
+              reviewed: onlyReviewed ? true : undefined,
+              date_from: dateFrom || undefined,
+              date_to: dateTo || undefined,
+            },
+            signal,
+          )
+          .then((res) => {
+            if (reqIdRef.current !== myReq) return;
+            setRuns(res.results);
+            setTotalIndexed(res.total_indexed);
+          })
+          .catch((ex: Error) => {
+            if (reqIdRef.current !== myReq || ex.name === 'AbortError') return;
+            setError(ex.message);
+          });
+      } else {
+        setTotalIndexed(null);
+        api
+          .runs('', signal)
+          .then((list) => {
+            if (reqIdRef.current !== myReq) return;
+            setRuns(list);
+          })
+          .catch((ex: Error) => {
+            if (reqIdRef.current !== myReq || ex.name === 'AbortError') return;
+            setError(ex.message);
+          });
+      }
+    },
+    [useCollectionSearch, mode, onlyCorrected, onlyReviewed, dateFrom, dateTo],
+  );
 
   useEffect(() => {
     const d = dialog.current;
@@ -120,6 +167,44 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onDeleted }
             spellCheck={false}
           />
         </div>
+        <div className="history-filters" aria-label="Search options">
+          <div className="seg" role="radiogroup" aria-label="Search mode">
+            {(['hybrid', 'lexical', 'semantic'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="radio"
+                aria-checked={mode === m}
+                onClick={() => setMode(m)}
+              >
+                {m[0].toUpperCase() + m.slice(1)}
+              </button>
+            ))}
+          </div>
+          <div className="history-filter-row">
+            <label className="history-chip-toggle">
+              <input type="checkbox" checked={onlyCorrected} onChange={(e) => setOnlyCorrected(e.target.checked)} />
+              Corrected
+            </label>
+            <label className="history-chip-toggle">
+              <input type="checkbox" checked={onlyReviewed} onChange={(e) => setOnlyReviewed(e.target.checked)} />
+              Reviewed
+            </label>
+            <label className="history-date">
+              <span className="visually-hidden">From date</span>
+              <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} aria-label="From date" />
+            </label>
+            <label className="history-date">
+              <span className="visually-hidden">To date</span>
+              <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} aria-label="To date" />
+            </label>
+          </div>
+          {totalIndexed != null && (
+            <p className="hint history-count">
+              Searched {totalIndexed} indexed {totalIndexed === 1 ? 'document' : 'documents'} ({mode}).
+            </p>
+          )}
+        </div>
         {active.length > 0 && (
           <section className="history-active" aria-label="In progress">
             <h3 className="field-label">In progress</h3>
@@ -196,6 +281,23 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onDeleted }
                     )}
                   </span>
                 </button>
+                {'locations' in r && r.locations.length > 0 && onOpenLocation && (
+                  <div className="history-locations" aria-label="Match locations">
+                    {r.locations.slice(0, 3).map((loc, idx) => (
+                      <button
+                        key={`${r.id}-${loc.page}-${loc.line_id}-${loc.word_index}-${idx}`}
+                        type="button"
+                        className="btn btn-small btn-quiet"
+                        onClick={() => {
+                          onOpenLocation(r.id, loc);
+                          onClose();
+                        }}
+                      >
+                        Page {loc.page + 1} · Line {loc.li + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {confirm === r.id ? (
                   <div className="history-confirm">
                     <button type="button" className="btn btn-small btn-danger" onClick={() => remove(r.id)}>

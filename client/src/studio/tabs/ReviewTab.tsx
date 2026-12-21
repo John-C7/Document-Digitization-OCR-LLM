@@ -4,6 +4,7 @@ import { api, ApiError } from '../../api/client';
 import type { ReviewOp, Run, Stage } from '../../api/types';
 import { engineClass } from '../../lib/engines';
 import { pct } from '../../lib/format';
+import { clearDraft, dirtyCount, setDraft as setDraftEntry, type EditHistoryEntry } from '../../lib/history';
 import {
   addrKey,
   describe,
@@ -24,6 +25,10 @@ interface Props {
   focus: WordAddr | null;
   onFocus: (a: WordAddr | null) => void;
   labels: (e: string) => string;
+  /** Phase 4 optional controlled draft map & unified history callback. */
+  drafts?: Record<string, string>;
+  onDraftChange?: (key: string, text: string | null) => void;
+  onPushHistory?: (entry: EditHistoryEntry) => void;
 }
 
 const KEYS: [string, string][] = [
@@ -41,20 +46,40 @@ const typing = (t: EventTarget | null) =>
   t instanceof HTMLElement &&
   (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || !!t.closest('.viewport, dialog, [role="tablist"]'));
 
-export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) {
+export function ReviewTab({
+  run,
+  stage,
+  onRun,
+  focus,
+  onFocus,
+  labels,
+  drafts: controlledDrafts,
+  onDraftChange,
+  onPushHistory,
+}: Props) {
   const [all, setAll] = useState(false);
   const queue = useMemo(() => reviewQueue(run, all), [run, all]);
   const decisions = useMemo(() => run.review?.decisions ?? {}, [run.review]);
   const index = focus ? queue.findIndex((a) => addrKey(a) === addrKey(focus)) : -1;
   const cur = index >= 0 ? queue[index] : null;
-  // what's typed in the field, for the word it was typed for (moving on starts from that word's text)
-  const [typed, setTyped] = useState<{ key: string; text: string } | null>(null);
+  // Uncontrolled fallback per-word drafts keyed by run id so switching words/pages never loses unsaved edits.
+  const [internalDraftsByRun, setInternalDraftsByRun] = useState<Record<string, Record<string, string>>>({});
+  const drafts = useMemo(
+    () => controlledDrafts ?? internalDraftsByRun[run.id] ?? {},
+    [controlledDrafts, internalDraftsByRun, run.id],
+  );
   const [saving, setSaving] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const runIdRef = useRef(run.id);
+  const saveChain = useRef<Promise<void>>(Promise.resolve());
   const p = progress(run);
+
+  useEffect(() => {
+    runIdRef.current = run.id;
+  }, [run.id]);
 
   // open on the first word not yet checked
   useEffect(() => {
@@ -65,8 +90,45 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
 
   const current = cur ? finalWord(run, cur) : '';
   const curKey = cur ? addrKey(cur) : '';
-  const draft = typed && typed.key === curKey ? typed.text : current;
-  const setDraft = (text: string) => setTyped({ key: curKey, text });
+  const hasCurDraft = curKey !== '' && curKey in drafts && drafts[curKey] !== current;
+  const draft = curKey && curKey in drafts ? drafts[curKey] : current;
+  const totalDrafts = dirtyCount(drafts);
+
+  const updateDraft = useCallback(
+    (key: string, text: string, savedText: string) => {
+      if (!key) return;
+      if (onDraftChange) {
+        onDraftChange(key, text === savedText ? null : text);
+        return;
+      }
+      setInternalDraftsByRun((prev) => {
+        const curMap = prev[run.id] ?? {};
+        const nextMap = setDraftEntry(curMap, key, text, savedText);
+        if (nextMap === curMap) return prev;
+        return { ...prev, [run.id]: nextMap };
+      });
+    },
+    [onDraftChange, run.id],
+  );
+
+  const removeDraft = useCallback(
+    (key: string) => {
+      if (!key) return;
+      if (onDraftChange) {
+        onDraftChange(key, null);
+        return;
+      }
+      setInternalDraftsByRun((prev) => {
+        const curMap = prev[run.id] ?? {};
+        const nextMap = clearDraft(curMap, key);
+        if (nextMap === curMap) return prev;
+        return { ...prev, [run.id]: nextMap };
+      });
+    },
+    [onDraftChange, run.id],
+  );
+
+  const setDraft = (text: string) => updateDraft(curKey, text, current);
 
   const go = useCallback(
     (dir: 1 | -1) => {
@@ -80,38 +142,73 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
   const save = useCallback(
     async (op: Omit<ReviewOp, 'page' | 'line' | 'word'>, advance = true) => {
       if (!cur) return;
+      const targetRunId = run.id;
       const at = cur;
+      const key = addrKey(at);
+      const savedWord = finalWord(run, at);
+      const prevDecision = decisions[key];
+      const fullOp: ReviewOp = { page: at.page, line: at.line, word: at.word, ...op };
+      const inverse: ReviewOp = prevDecision
+        ? {
+            page: at.page,
+            line: at.line,
+            word: at.word,
+            action: prevDecision.action,
+            ...(prevDecision.action === 'edit' ? { text: prevDecision.text } : {}),
+          }
+        : { page: at.page, line: at.line, word: at.word, action: 'clear' };
+
       setError(null);
       if (advance) {
         // move on at once; the decision is saved behind the scenes and undone in the panel if it fails
-        const pending = { ...decisions, [addrKey(at)]: { action: 'accept' as const, text: '', at: '' } };
+        const pending = { ...decisions, [key]: { action: 'accept' as const, text: '', at: '' } };
         const next = nextUndecided(queue, pending, index);
         if (next >= 0) onFocus(queue[next]);
       }
+
       setSaving((n) => n + 1);
-      try {
-        const updated = await api.review(run.id, [{ page: at.page, line: at.line, word: at.word, ...op }]);
-        onRun(updated);
-        const said = describe(updated, at);
-        setStatus(`${said === 'Not checked yet' ? 'Undone' : said}. ${progress(updated).checked} of ${progress(updated).flagged} flagged words checked.`);
-      } catch (ex) {
-        setError(`Couldn't save the decision on “${finalWord(run, at) || '(removed)'}”: ${ex instanceof ApiError || ex instanceof Error ? ex.message : String(ex)}`);
-        onFocus(at);
-      } finally {
-        setSaving((n) => n - 1);
-      }
+      const task = saveChain.current.then(async () => {
+        if (runIdRef.current !== targetRunId) {
+          setSaving((n) => Math.max(0, n - 1));
+          return;
+        }
+        try {
+          const updated = await api.review(targetRunId, [fullOp]);
+          if (runIdRef.current !== targetRunId) return;
+          onRun(updated);
+          const label =
+            op.action === 'clear'
+              ? `Undo “${savedWord || '(removed)'}”`
+              : op.action === 'accept'
+                ? `Confirm “${savedWord || '(removed)'}”`
+                : op.text === ''
+                  ? `Remove “${savedWord || '(removed)'}”`
+                  : `Edit “${savedWord || '(removed)'}” → “${op.text}”`;
+          onPushHistory?.({ op: fullOp, inverse, label, at: new Date().toISOString() });
+          const said = describe(updated, at);
+          setStatus(`${said === 'Not checked yet' ? 'Undone' : said}. ${progress(updated).checked} of ${progress(updated).flagged} flagged words checked.`);
+        } catch (ex) {
+          if (runIdRef.current !== targetRunId) return;
+          setError(`Couldn't save the decision on “${savedWord || '(removed)'}”: ${ex instanceof ApiError || ex instanceof Error ? ex.message : String(ex)}`);
+          onFocus(at);
+        } finally {
+          setSaving((n) => Math.max(0, n - 1));
+        }
+      });
+      saveChain.current = task.catch(() => {});
+      await task;
     },
-    [cur, decisions, queue, index, onFocus, run, onRun],
+    [cur, decisions, queue, index, onFocus, run, onRun, onPushHistory],
   );
 
   const choose = useCallback(
     (text: string) => {
       if (!cur) return;
       const t = text.trim().replace(/\s+/g, ' ');
-      setTyped(null);
+      removeDraft(curKey);
       void save(t === current ? { action: 'accept' } : { action: 'edit', text: t });
     },
-    [cur, current, save],
+    [cur, curKey, current, removeDraft, save],
   );
 
   const options = useMemo(
@@ -150,11 +247,15 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
   }, [cur, options, save, choose, go]);
 
   const discard = async () => {
+    const targetRunId = run.id;
     try {
-      onRun(await api.clearReview(run.id));
+      const updated = await api.clearReview(targetRunId);
+      if (runIdRef.current !== targetRunId) return;
+      onRun(updated);
       setConfirmDiscard(false);
       setStatus('Review discarded.');
     } catch (ex) {
+      if (runIdRef.current !== targetRunId) return;
       setError(ex instanceof Error ? ex.message : String(ex));
     }
   };
@@ -165,6 +266,8 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
   const finals = cur ? run.final[String(cur.page)]?.[cur.li] ?? [] : [];
   const done = p.flagged > 0 && p.checked === p.flagged;
   const decided = cur ? decisions[addrKey(cur)] : undefined;
+  const flagReasons = word?.flag_reasons ?? [];
+  const hasUncertaintyMeta = word != null && (word.calibrated_conf != null || word.risk_score != null || flagReasons.length > 0);
 
   return (
     <div className="tab-body review-tab">
@@ -176,6 +279,11 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
               <span className="hint">
                 {' '}
                 · {p.changed} changed
+              </span>
+            )}
+            {totalDrafts > 0 && (
+              <span className="draft-badge draft-badge-inline">
+                {totalDrafts} unsaved {totalDrafts === 1 ? 'draft' : 'drafts'}
               </span>
             )}
             {saving > 0 && <LoaderCircle className="spin inline-icon" aria-label="Saving" />}
@@ -247,21 +355,21 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
 
             <p className="review-context" aria-label="The line">
               {finals.map((t, wi) => (
-                  <span key={wi}>
-                    <button
-                      type="button"
-                      className={`ctx-w${wi === cur.word ? ' cur' : ''}${decisions[addrKey({ ...cur, word: wi })] ? ' rev' : ''}${line.words[wi]?.flagged ? ' flag' : ''}${t ? '' : ' gone'}`}
-                      title={t ? undefined : `removed (was “${line.words[wi]?.text}”)`}
-                      onClick={() => {
-                        const a = { ...cur, word: wi };
-                        if (!all && !line.words[wi]?.flagged) setAll(true);
-                        onFocus(a);
-                      }}
-                      aria-current={wi === cur.word ? 'true' : undefined}
-                    >
-                      {t || line.words[wi]?.text}
-                    </button>{' '}
-                  </span>
+                <span key={wi}>
+                  <button
+                    type="button"
+                    className={`ctx-w${wi === cur.word ? ' cur' : ''}${decisions[addrKey({ ...cur, word: wi })] ? ' rev' : ''}${line.words[wi]?.flagged ? ' flag' : ''}${t ? '' : ' gone'}${addrKey({ ...cur, word: wi }) in drafts ? ' has-draft' : ''}`}
+                    title={t ? undefined : `removed (was “${line.words[wi]?.text}”)`}
+                    onClick={() => {
+                      const a = { ...cur, word: wi };
+                      if (!all && !line.words[wi]?.flagged) setAll(true);
+                      onFocus(a);
+                    }}
+                    aria-current={wi === cur.word ? 'true' : undefined}
+                  >
+                    {t || line.words[wi]?.text}
+                  </button>{' '}
+                </span>
               ))}
             </p>
 
@@ -269,6 +377,26 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
               {current ? <span lang="en">{current}</span> : <span className="hint">(no word)</span>}
               <span className="hint num"> · vote share {pct(word.conf, 0)}%</span>
             </h3>
+
+            {hasUncertaintyMeta && (
+              <ul className="uncertainty-pills" aria-label="Uncertainty signals">
+                {word.calibrated_conf != null && (
+                  <li className="chip num">
+                    calibrated <b>{pct(word.calibrated_conf, 0)}%</b>
+                  </li>
+                )}
+                {word.risk_score != null && (
+                  <li className={`chip risk-pill num${word.risk_score >= 0.6 ? ' high' : word.risk_score >= 0.3 ? ' mid' : ''}`}>
+                    risk <b>{pct(word.risk_score, 0)}%</b>
+                  </li>
+                )}
+                {flagReasons.map((reason) => (
+                  <li key={reason} className="reason-chip">
+                    {reason.replace(/_/g, ' ')}
+                  </li>
+                ))}
+              </ul>
+            )}
 
             <ol className="review-options" aria-label="Readings">
               {options.map((o, i) => (
@@ -296,9 +424,12 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
                 input.current?.blur();
               }}
             >
-              <label className="field-label" htmlFor="review-input">
-                Or type it <kbd>E</kbd>
-              </label>
+              <div className="wi-edit-head">
+                <label className="field-label" htmlFor="review-input">
+                  Or type it <kbd>E</kbd>
+                </label>
+                {hasCurDraft && <span className="draft-badge">Unsaved draft</span>}
+              </div>
               <div className="review-edit-row">
                 <input
                   ref={input}
@@ -310,7 +441,7 @@ export function ReviewTab({ run, stage, onRun, focus, onFocus, labels }: Props) 
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
-                      setDraft(current);
+                      removeDraft(curKey);
                       e.currentTarget.blur();
                     }
                   }}

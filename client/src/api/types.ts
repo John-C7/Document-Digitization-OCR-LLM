@@ -151,6 +151,99 @@ export interface Review {
 }
 export interface ReviewOp { page: number; line: number; word: number; action: ReviewAction; text?: string }
 
+export type ExtractionFieldType = 'name' | 'date' | 'address' | 'reference_number' | 'title' | 'table' | 'key_value' | 'custom';
+export type VerificationStatus = 'unverified' | 'verified' | 'rejected' | 'edited';
+
+export interface SourceLocation {
+  page: number;
+  line_id: number | null;
+  word_indices: number[];
+  box: Box | null;
+}
+
+export interface ExtractedField {
+  field_id: string;
+  field_type: ExtractionFieldType;
+  label: string;
+  value: string;
+  source_text: string;
+  source_location: SourceLocation;
+  confidence: number;
+  uncertainty: number;
+  extraction_method: string;
+  verification_status: VerificationStatus;
+  verified_value?: string | null;
+}
+
+export interface CustomFieldSpec {
+  label: string;
+  pattern: string;
+  field_type?: ExtractionFieldType;
+}
+
+export interface ExtractionResult {
+  fields: ExtractedField[];
+  custom_specs?: CustomFieldSpec[];
+  extracted_at: string;
+  summary: {
+    total: number;
+    verified: number;
+    rejected: number;
+    edited: number;
+    unverified: number;
+    by_type: Record<string, number>;
+  };
+}
+
+export interface SearchMatchLocation {
+  page: number;
+  line_id: number;
+  li: number;
+  word_index: number;
+  last_word: number;
+  box: Box | null;
+  text: string;
+  snippet: { before: string; hit: string; after: string };
+}
+
+export interface CollectionSearchHit extends RunSummary {
+  score: number;
+  match_mode: 'lexical' | 'semantic' | 'hybrid';
+  engines_used: string[];
+  locations: SearchMatchLocation[];
+}
+
+export interface CollectionSearchResponse {
+  query: string;
+  mode: 'lexical' | 'semantic' | 'hybrid';
+  total_indexed: number;
+  results: CollectionSearchHit[];
+}
+
+export interface SearchFilters {
+  q?: string;
+  mode?: 'lexical' | 'semantic' | 'hybrid';
+  doc_id?: string;
+  name?: string;
+  date_from?: string;
+  date_to?: string;
+  corrected?: boolean;
+  reviewed?: boolean;
+  engine?: string;
+  min_conf?: number;
+  limit?: number;
+}
+
+export interface ScriptAnalysis {
+  primary_script: string;
+  mixed_script: boolean;
+  experimental: boolean;
+  scripts: Record<string, { chars: number; ratio: number }>;
+  recommended_engines: string[];
+  excluded_engines: { engine: string; reason: string }[];
+  notes: string[];
+}
+
 export interface Run {
   id: string; version: string; created_at: string;
   source: { name: string; kind: 'upload' | 'sample'; sample_id: string | null; pages: number };
@@ -162,6 +255,7 @@ export interface Run {
   text: string;                              // ROVER consensus, pages separated by a blank line
   correction: Correction | null;
   review: Review | null;
+  extraction?: ExtractionResult | null;
   // The text every export uses, per page index, per line, per consensus word: the reviewer's decision,
   // else the correction's reading of that word, else the consensus word ("" = removed).
   final: Record<string, string[][]>;
@@ -205,4 +299,9 @@ export type RunEvent =
 // POST   /api/batches/{id}/cancel -> 202 BatchJob    POST /api/batches/{id}/retry -> 202 BatchJob
 // GET    /api/batches/{id}/export/{json|csv|txt} -> file download
 // GET    /api/eval -> EvalResults (same file as src/data/results.json)
+// GET    /api/search?q=&mode=&doc_id=&name=&date_from=&date_to=&corrected=&reviewed=&engine=&min_conf=&limit= -> CollectionSearchResponse
+// POST   /api/search/reindex -> {indexed: number}
+// POST   /api/runs/{id}/extract JSON {custom_fields?, include_tables?} -> Run
+// POST   /api/runs/{id}/extract/verify JSON {field_id, status, value?} -> Run
+// GET    /api/runs/{id}/scripts -> ScriptAnalysis
 // Errors: JSON {error: string} with 4xx/5xx; show the message, it says how to fix the problem.

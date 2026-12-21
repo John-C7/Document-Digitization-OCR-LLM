@@ -2,11 +2,23 @@ import { CircleAlert, History, Keyboard, LoaderCircle, TriangleAlert } from 'luc
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useMatch, useNavigate, useSearchParams } from 'react-router';
 import { api, ApiError, BackendDown, RunCancelled, streamRun } from '../api/client';
-import type { Health, Run, Sample, Stage } from '../api/types';
+import type { Health, Run, Sample, SearchMatchLocation, SourceLocation, Stage } from '../api/types';
 import type { WordRef } from '../components/PageOverlay';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { ENGINES, engineLabel } from '../lib/engines';
 import { findInRun, matchKeys, type Match } from '../lib/find';
+import {
+  clearDraft,
+  createHistory,
+  dirtyCount,
+  hasUnsavedDrafts,
+  pushHistory,
+  redoHistory,
+  setDraft as setDraftEntry,
+  undoHistory,
+  type EditHistoryEntry,
+  type HistoryStack,
+} from '../lib/history';
 import { lowest } from '../lib/lines';
 import { checkFile, enqueue, isPdf, nextWaiting, settle, summary, type QueueItem } from '../lib/queue';
 import { progress as reviewProgress, type WordAddr } from '../lib/review';
@@ -21,15 +33,17 @@ import { toOptions, useStudioSettings } from './settings';
 import { SettingsPanel } from './SettingsPanel';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import { TabList } from './Tabs';
+import { AnalyticsTab } from './tabs/AnalyticsTab';
 import { CorrectionTab } from './tabs/CorrectionTab';
 import { DetailsTab } from './tabs/DetailsTab';
 import { EnginesTab } from './tabs/EnginesTab';
+import { ExtractTab } from './tabs/ExtractTab';
 import { MetricsTab } from './tabs/MetricsTab';
 import { ReviewTab } from './tabs/ReviewTab';
 import { TranscriptTab } from './tabs/TranscriptTab';
 import { Viewer, type Overlays } from './Viewer';
 
-type TabKey = 'transcript' | 'review' | 'engines' | 'correction' | 'metrics' | 'details';
+type TabKey = 'transcript' | 'review' | 'engines' | 'correction' | 'metrics' | 'analytics' | 'extract' | 'details';
 type HotFrom = 'viewer' | 'transcript' | 'lattice';
 
 const DEFAULT_SAMPLE = 'sample_2_line';
@@ -96,8 +110,12 @@ export default function Studio() {
   // view state
   const [pageIndex, setPageIndex] = useState(0);
   const [stage, setStage] = useState<Stage>('original');
-  const [overlays, setOverlays] = useState<Overlays>({ lines: true, words: true, conf: true });
+  const [overlays, setOverlays] = useState<Overlays>({ lines: true, words: true, conf: true, enabled: true, heatmap: false });
   const [selectedLine, setSelectedLine] = useState<number | null>(null);
+  const [selectedWord, setSelectedWord] = useState<WordRef | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [editHistory, setEditHistory] = useState<HistoryStack<EditHistoryEntry>>(() => createHistory(50));
+  const pendingJumpRef = useRef<{ runId: string; page: number; lineId: number | null; wordIndex: number | null } | null>(null);
   const [hot, setHot] = useState<{ ref: WordRef; from: HotFrom } | null>(null);
   const [tab, setTab] = useState<TabKey>('transcript');
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -173,12 +191,36 @@ export default function Studio() {
   }, [healthy]);
 
   // ---------------------------------------------------------------- runs
+  const runRef = useRef<Run | null>(null);
+  useEffect(() => {
+    runRef.current = run;
+  }, [run]);
+
   const adopt = useCallback(
     (r: Run, fresh: boolean) => {
       setRun(r);
       if (fresh) {
-        setPageIndex(0);
-        setSelectedLine(lowest(r.pages[0]?.lines ?? [])?.id ?? null);
+        const pending = pendingJumpRef.current && pendingJumpRef.current.runId === r.id ? pendingJumpRef.current : null;
+        if (pending) pendingJumpRef.current = null;
+        const targetPage = pending && r.pages[pending.page] ? pending.page : 0;
+        const pageLines = r.pages[targetPage]?.lines ?? [];
+        const targetLineId =
+          pending && pending.lineId != null && pageLines.some((l) => l.id === pending.lineId)
+            ? pending.lineId
+            : lowest(pageLines)?.id ?? null;
+        setPageIndex(targetPage);
+        setSelectedLine(targetLineId);
+        setSelectedWord(
+          pending && targetLineId != null && pending.wordIndex != null
+            ? { line: targetLineId, word: pending.wordIndex }
+            : null,
+        );
+        if (pending) {
+          setFocusToken((n) => n + 1);
+          setRevealInPanel((n) => n + 1);
+        }
+        setDrafts({});
+        setEditHistory(createHistory(50));
         setHot(null);
         setReviewFocus(null);
         setFindIdx(-1);
@@ -196,7 +238,11 @@ export default function Studio() {
     const ac = new AbortController();
     api
       .run(runId, ac.signal)
-      .then((r) => adopt(r, true))
+      .then((r) => {
+        if (ac.signal.aborted || r.id !== runId) return;
+        setLoadError(null);
+        adopt(r, true);
+      })
       .catch((ex) => {
         if (ex instanceof DOMException && ex.name === 'AbortError') return;
         if (ex instanceof BackendDown) setDown(true);
@@ -416,21 +462,118 @@ export default function Studio() {
       : `Digitize ${qs.waiting} ${qs.waiting === 1 ? 'file' : 'files'}`
     : undefined;
 
-  // ---------------------------------------------------------------- selection sync
+  // ---------------------------------------------------------------- selection sync & editing history
   const selectFromViewer = (id: number) => {
     setSelectedLine(id);
+    setRevealInPanel((n) => n + 1);
+  };
+  const selectWordFromViewer = (ref: WordRef) => {
+    setSelectedLine(ref.line);
+    setSelectedWord(ref);
     setRevealInPanel((n) => n + 1);
   };
   const selectFromPanel = (id: number) => {
     setSelectedLine(id);
     setRevealInViewer((n) => n + 1);
   };
+  const selectWordFromPanel = (ref: WordRef | null) => {
+    setSelectedWord(ref);
+    if (ref) {
+      setSelectedLine(ref.line);
+      setFocusToken((n) => n + 1);
+    }
+  };
   const hotFrom = (from: HotFrom) => (ref: WordRef | null) => setHot(ref ? { ref, from } : null);
   const changePage = (i: number) => {
     setPageIndex(i);
     setSelectedLine(lowest(shown?.pages[i]?.lines ?? [])?.id ?? null);
+    setSelectedWord(null);
     setHot(null);
   };
+
+  const handleDraftChange = useCallback((key: string, text: string | null) => {
+    setDrafts((cur) => (text == null ? clearDraft(cur, key) : setDraftEntry(cur, key, text, '')));
+  }, []);
+
+  const handlePushHistory = useCallback((entry: EditHistoryEntry) => {
+    setEditHistory((cur) => pushHistory(cur, entry));
+  }, []);
+
+  const handleUndo = useCallback(async () => {
+    const active = runRef.current;
+    if (!active) return;
+    const { stack, item } = undoHistory(editHistory);
+    if (!item) return;
+    setEditHistory(stack);
+    try {
+      const updated = await api.review(active.id, [item.inverse]);
+      if (runRef.current?.id === active.id) adopt(updated, false);
+    } catch {
+      if (runRef.current?.id === active.id) setEditHistory((s) => pushHistory(s, item));
+    }
+  }, [editHistory, adopt]);
+
+  const handleRedo = useCallback(async () => {
+    const active = runRef.current;
+    if (!active) return;
+    const { stack, item } = redoHistory(editHistory);
+    if (!item) return;
+    setEditHistory(stack);
+    try {
+      const updated = await api.review(active.id, [item.op]);
+      if (runRef.current?.id === active.id) adopt(updated, false);
+    } catch {
+      // keep stack state safely if server rejected
+    }
+  }, [editHistory, adopt]);
+
+  const confirmLeaveDirty = useCallback(
+    () => !hasUnsavedDrafts(drafts) || window.confirm(`You have ${dirtyCount(drafts)} unsaved draft edit(s). Switch runs and discard them?`),
+    [drafts],
+  );
+
+  const jumpToSourceLocation = useCallback(
+    (loc: SourceLocation) => {
+      if (!shown || !shown.pages[loc.page]) return;
+      setPageIndex(loc.page);
+      if (loc.line_id != null) {
+        setSelectedLine(loc.line_id);
+        const wi = loc.word_indices.length ? loc.word_indices[0] : null;
+        if (wi != null) setSelectedWord({ line: loc.line_id, word: wi });
+      }
+      setHot(null);
+      setFocusToken((n) => n + 1);
+      setRevealInViewer((n) => n + 1);
+      setRevealInPanel((n) => n + 1);
+    },
+    [shown],
+  );
+
+  const openSearchLocation = useCallback(
+    (targetRunId: string, loc: SearchMatchLocation) => {
+      if (shown && shown.id === targetRunId) {
+        setPageIndex(loc.page);
+        setSelectedLine(loc.line_id);
+        setSelectedWord({ line: loc.line_id, word: loc.word_index });
+        setHot(null);
+        setFocusToken((n) => n + 1);
+        setRevealInViewer((n) => n + 1);
+        setRevealInPanel((n) => n + 1);
+        setTab('transcript');
+        return;
+      }
+      if (!confirmLeaveDirty()) return;
+      pendingJumpRef.current = {
+        runId: targetRunId,
+        page: loc.page,
+        lineId: loc.line_id,
+        wordIndex: loc.word_index,
+      };
+      setTab('transcript');
+      navigate(`/studio/runs/${targetRunId}`);
+    },
+    [shown, confirmLeaveDirty, navigate],
+  );
 
   // ---------------------------------------------------------------- proofreading (008)
   const focusWord = useCallback((a: WordAddr | null) => {
@@ -479,10 +622,24 @@ export default function Studio() {
     [matches, findIdx, pageIndex],
   );
 
-  // "/" or Ctrl/Cmd+Shift+F opens find; "?" lists the shortcuts
+  // "/" or Ctrl/Cmd+Shift+F opens find; "?" lists the shortcuts; Ctrl/Cmd+Z/Y undo/redo
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (typingIn(e.target)) return;
+      if (typingIn(e.target) || historyOpen || shortcutsOpen) return;
+      if (e.target instanceof HTMLElement && e.target.closest('dialog')) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        if (!shown) return;
+        e.preventDefault();
+        if (e.shiftKey) void handleRedo();
+        else void handleUndo();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y' && !e.shiftKey) {
+        if (!shown) return;
+        e.preventDefault();
+        void handleRedo();
+        return;
+      }
       const findKey = (e.key === '/' && !e.metaKey && !e.ctrlKey) || ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f');
       if (findKey && shown) {
         e.preventDefault();
@@ -495,14 +652,16 @@ export default function Studio() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [shown]);
+  }, [shown, historyOpen, shortcutsOpen, handleUndo, handleRedo]);
 
   const viewerFocus =
     tab === 'review' && reviewFocus && reviewFocus.page === pageIndex
       ? { line: reviewFocus.line, word: reviewFocus.word }
       : findOpen && findIdx >= 0 && matches[findIdx]?.page === pageIndex
         ? { line: matches[findIdx].line, word: matches[findIdx].word }
-        : null;
+        : selectedWord && tab === 'transcript'
+          ? selectedWord
+          : null;
 
   const preview = useMemo(() => {
     if (!input) return { src: null, label: '' };
@@ -533,6 +692,8 @@ export default function Studio() {
       badge: shown?.correction ? <span className="tab-badge" aria-label="(has a correction)" /> : undefined,
     },
     { key: 'metrics' as const, label: 'Metrics' },
+    { key: 'analytics' as const, label: 'Analytics' },
+    { key: 'extract' as const, label: 'Extract' },
     { key: 'details' as const, label: 'Details' },
   ];
 
@@ -651,6 +812,7 @@ export default function Studio() {
             onOverlays={setOverlays}
             selectedLine={selectedLine}
             onSelectLine={selectFromViewer}
+            onWordClick={selectWordFromViewer}
             hot={hot?.ref ?? null}
             hotFromViewer={hot?.from === 'viewer'}
             onHot={hotFrom('viewer')}
@@ -741,6 +903,16 @@ export default function Studio() {
                                 setFindFocus((n) => n + 1);
                               }
                         }
+                        selectedWord={selectedWord}
+                        onSelectWord={selectWordFromPanel}
+                        onRun={(r) => adopt(r, false)}
+                        stage={stage}
+                        drafts={drafts}
+                        onDraftChange={handleDraftChange}
+                        history={editHistory}
+                        onPushHistory={handlePushHistory}
+                        onUndo={() => void handleUndo()}
+                        onRedo={() => void handleRedo()}
                       />
                     )}
                     {tab === 'review' && (
@@ -751,6 +923,9 @@ export default function Studio() {
                         focus={reviewFocus}
                         onFocus={focusWord}
                         labels={labels}
+                        drafts={drafts}
+                        onDraftChange={handleDraftChange}
+                        onPushHistory={handlePushHistory}
                       />
                     )}
                     {tab === 'engines' && (
@@ -769,6 +944,10 @@ export default function Studio() {
                       <CorrectionTab run={shown} health={health} pageIndex={pageIndex} onRun={(r) => adopt(r, false)} />
                     )}
                     {tab === 'metrics' && <MetricsTab run={shown} onRun={(r) => adopt(r, false)} labels={labels} />}
+                    {tab === 'analytics' && <AnalyticsTab run={shown} labels={labels} />}
+                    {tab === 'extract' && (
+                      <ExtractTab run={shown} onRun={(r) => adopt(r, false)} onJumpLocation={jumpToSourceLocation} />
+                    )}
                     {tab === 'details' && <DetailsTab run={shown} health={health} pageIndex={pageIndex} labels={labels} />}
                   </>
                 )}
@@ -814,7 +993,10 @@ export default function Studio() {
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
         currentId={shown?.id ?? null}
-        onOpenRun={(id) => navigate(`/studio/runs/${id}`)}
+        onOpenRun={(id) => {
+          if (id === shown?.id || confirmLeaveDirty()) navigate(`/studio/runs/${id}`);
+        }}
+        onOpenLocation={openSearchLocation}
         onDeleted={(id) => {
           if (id === runId) navigate('/studio');
         }}

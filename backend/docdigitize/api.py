@@ -26,7 +26,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, batch, engines, export, find, jobs, review, runs, security, vlm
+from . import (
+    __version__,
+    batch,
+    engines,
+    export,
+    extract,
+    find,
+    jobs,
+    multilingual,
+    review,
+    runs,
+    search_index,
+    security,
+    vlm,
+)
 from .config import DEFAULT_WEIGHTS, settings
 from .correct import PRESETS, CorrectionRequest, correct
 from .errors import InputError, NotFound
@@ -289,6 +303,41 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
 @app.get("/api/runs")
 def list_runs(q: str | None = None) -> list[dict]:
     return runs.recent(q=find.check_query(q))
+
+
+@app.get("/api/search")
+def search_runs(
+    q: str = "",
+    mode: str = "hybrid",
+    doc_id: str | None = None,
+    name: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    corrected: bool | None = None,
+    reviewed: bool | None = None,
+    engine: str | None = None,
+    min_conf: float | None = None,
+    limit: int = 30,
+) -> dict:
+    return search_index.search_collection(
+        settings.runs_dir,
+        q,
+        mode=mode,
+        doc_id=doc_id,
+        name_filter=name,
+        date_from=date_from,
+        date_to=date_to,
+        corrected=corrected,
+        reviewed=reviewed,
+        engine=engine,
+        min_conf=min_conf,
+        limit=limit,
+    )
+
+
+@app.post("/api/search/reindex")
+def reindex_search() -> dict:
+    return {"indexed": search_index.rebuild_index(settings.runs_dir)}
 
 
 @app.get("/api/runs/active")
@@ -560,6 +609,50 @@ def score_run(run_id: str, body: ScoreBody) -> dict:
     runs.rescore(run)
     runs.save(run)
     return run
+
+
+class CustomFieldBody(BaseModel):
+    label: str = Field(..., min_length=1, max_length=80)
+    pattern: str = Field(..., min_length=1, max_length=200)
+    field_type: str = "custom"
+
+
+class ExtractBody(BaseModel):
+    custom_fields: list[CustomFieldBody] = Field(default_factory=list, max_length=20)
+    include_tables: bool = True
+
+
+@app.post("/api/runs/{run_id}/extract")
+def extract_run_fields(run_id: str, body: ExtractBody | None = None) -> dict:
+    run = runs.load(run_id)
+    req = body or ExtractBody()
+    run["extraction"] = extract.extract_run(
+        run,
+        custom_fields=[cf.model_dump() for cf in req.custom_fields] if req.custom_fields else None,
+        include_tables=req.include_tables,
+    )
+    runs.save(run)
+    return run
+
+
+class VerifyFieldBody(BaseModel):
+    field_id: str = Field(..., min_length=1, max_length=64)
+    status: str = Field(..., pattern="^(unverified|verified|rejected|edited)$")
+    value: str | None = Field(None, max_length=500)
+
+
+@app.post("/api/runs/{run_id}/extract/verify")
+def verify_extracted_field(run_id: str, body: VerifyFieldBody) -> dict:
+    run = runs.load(run_id)
+    run["extraction"] = extract.verify_field(run, body.field_id, body.status, body.value)
+    runs.save(run)
+    return run
+
+
+@app.get("/api/runs/{run_id}/scripts")
+def run_scripts(run_id: str) -> dict:
+    run = runs.load(run_id)
+    return multilingual.evaluate_multilingual_readiness(run["pages"], list(engines.REGISTRY))
 
 
 def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check) -> str:
