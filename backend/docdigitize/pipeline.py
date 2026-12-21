@@ -108,7 +108,7 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
     t = time.perf_counter()
     progress("detect", "start", {"page": index})
     lines, detector = detect_lines(prep) if opts.detector == "auto" else detect_lines(prep, detector=opts.detector)
-    h, w = bgr.shape[:2]
+    h, w = prep.gray.shape[:2]
     all_boxes = [line.box for line in lines]
     detection_report = validate_lines(lines, w, h, prep.gray)
     flags_by_line: dict[int, list[str]] = {}

@@ -8,6 +8,7 @@ Line breaks count as spaces: a page read correctly but wrapped differently isn't
 """
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 
@@ -67,21 +68,29 @@ def pooled(pairs: list[tuple[str, str]]) -> dict:
             "ref_chars": length["c"], "ref_words": length["w"], "items": len(pairs)}
 
 
-def reliability_diagram(confs: list[float], correct: list[bool], n_bins: int = 10) -> list[dict]:
-    """Compute equal-width confidence bins with average confidence, accuracy, and abs gap."""
+def _bin_calibration(confs: list[float], correct: list[bool], n_bins: int = 10) -> tuple[list[int], list[float], list[float]]:
     if len(confs) != len(correct):
         raise ValueError("confs and correct must have the same length")
     if n_bins < 1:
         raise ValueError("n_bins must be >= 1")
     counts = [0] * n_bins
     sum_conf = [0.0] * n_bins
-    sum_ok = [0] * n_bins
+    sum_ok = [0.0] * n_bins
     for c, ok in zip(confs, correct):
-        p = max(0.0, min(1.0, float(c)))
+        raw = float(c)
+        if not math.isfinite(raw):
+            raise ValueError(f"confs entries must be finite, got {c!r}")
+        p = max(0.0, min(1.0, raw))
         idx = min(n_bins - 1, int(p * n_bins))
         counts[idx] += 1
         sum_conf[idx] += p
         sum_ok[idx] += int(bool(ok))
+    return counts, sum_conf, sum_ok
+
+
+def reliability_diagram(confs: list[float], correct: list[bool], n_bins: int = 10) -> list[dict]:
+    """Compute equal-width confidence bins with average confidence, accuracy, and abs gap."""
+    counts, sum_conf, sum_ok = _bin_calibration(confs, correct, n_bins=n_bins)
     bins: list[dict] = []
     for i in range(n_bins):
         cnt = counts[i]
@@ -104,21 +113,9 @@ def reliability_diagram(confs: list[float], correct: list[bool], n_bins: int = 1
 
 def expected_calibration_error(confs: list[float], correct: list[bool], n_bins: int = 10) -> float:
     """Weighted average |accuracy - avg_conf| across equal-width confidence bins."""
-    if len(confs) != len(correct):
-        raise ValueError("confs and correct must have the same length")
-    if n_bins < 1:
-        raise ValueError("n_bins must be >= 1")
+    counts, sum_conf, sum_ok = _bin_calibration(confs, correct, n_bins=n_bins)
     if not confs:
         return 0.0
-    counts = [0] * n_bins
-    sum_conf = [0.0] * n_bins
-    sum_ok = [0] * n_bins
-    for c, ok in zip(confs, correct):
-        p = max(0.0, min(1.0, float(c)))
-        idx = min(n_bins - 1, int(p * n_bins))
-        counts[idx] += 1
-        sum_conf[idx] += p
-        sum_ok[idx] += int(bool(ok))
     total = len(confs)
     ece = sum(abs(sum_ok[i] / counts[i] - sum_conf[i] / counts[i]) * counts[i] for i in range(n_bins) if counts[i])
     return round(ece / total, 4)
@@ -130,11 +127,13 @@ def brier_score(confs: list[float], correct: list[bool]) -> float:
         raise ValueError("confs and correct must have the same length")
     if not confs:
         return 0.0
-    total = sum(
-        (max(0.0, min(1.0, float(c))) - (1.0 if ok else 0.0)) ** 2
-        for c, ok in zip(confs, correct)
-    )
-    return round(total / len(confs), 4)
+    sq_err = 0.0
+    for c, ok in zip(confs, correct):
+        raw = float(c)
+        if not math.isfinite(raw):
+            raise ValueError(f"confs entries must be finite, got {c!r}")
+        sq_err += (max(0.0, min(1.0, raw)) - (1.0 if ok else 0.0)) ** 2
+    return round(sq_err / len(confs), 4)
 
 
 def review_metrics(flagged: list[bool], wrong: list[bool]) -> dict:

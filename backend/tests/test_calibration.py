@@ -204,3 +204,32 @@ def test_review_metrics_summary():
 
     with pytest.raises(ValueError):
         metrics.review_metrics([True], [True, False])
+
+
+def test_review_fixes_non_finite_and_benign_tokens():
+    lx = frozenset({"hello", "world", "first"})
+    # Benign alphanumeric tokens, multi-apostrophe names/contractions, and proper nouns.
+    for benign in ("1990s", "10kg", "12pm", "3D", "v2", "A4", "COVID-19", "1st-class", "O'Connor's", "couldn't've", "Shakespeare"):
+        w = Word(benign, 0.95, {"paddle": benign, "crnn": benign.upper()}, ["paddle", "crnn"])
+        reasons = rover.flag_word_reasons(w, lx, agreement=1.0)
+        assert "suspicious_chars" not in reasons, f"unexpected suspicious_chars for {benign}"
+        assert "unlikely_boundary" not in reasons, f"unexpected unlikely_boundary for {benign}"
+        assert "oov" not in reasons, f"unexpected oov for {benign}"
+
+    # Non-finite values are rejected instead of silently clamping to 1.0.
+    with pytest.raises(ValueError):
+        rover.calibrate_confidence(float("nan"))
+    with pytest.raises(ValueError):
+        rover.calibrate_confidence(0.8, temperature=0.0)
+    with pytest.raises(ValueError):
+        rover.calibrate_confidence(0.8, bias=float("nan"))
+    with pytest.raises(ValueError):
+        rover.word_risk_score(Word("hello", float("nan"), {}, []), [])
+    with pytest.raises(ValueError):
+        rover.fit_temperature([float("nan"), 0.5], [True, False])
+    with pytest.raises(ValueError):
+        metrics.reliability_diagram([float("nan")], [True])
+    with pytest.raises(ValueError):
+        metrics.expected_calibration_error([float("inf")], [True])
+    with pytest.raises(ValueError):
+        metrics.brier_score([float("nan")], [False])

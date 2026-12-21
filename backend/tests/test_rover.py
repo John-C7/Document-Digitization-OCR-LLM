@@ -201,6 +201,16 @@ def test_line_empty_engine_does_not_cast_null_votes():
     assert [w.text for w in words] == ["the", "next"]
     assert all(w.conf == 1.0 and not w.flagged for w in words)
     assert all(w.votes["tesseract"] is None for w in words)
+    # Inactive engine must not lower active agreement or trigger disagreement/unilateral flags.
+    assert all(w.agreement == 1.0 for w in words)
+    assert all("engine_disagreement" not in w.flag_reasons and "unilateral_insertion" not in w.flag_reasons for w in words)
+    # Non-finite token confidence is sanitized to None (valid JSON).
+    nan_hyps = {
+        "paddle": Hypothesis("paddle", "hello", 0.9, [Token("hello", float("nan"))]),
+        "crnn": h("crnn", "HELLO", None),
+    }
+    nan_words = rover.vote(nan_hyps, {"paddle": 1.0, "crnn": 0.7}, CASE)
+    assert nan_words[0].raw_confs["paddle"] is None
     # Single active engine with two blank engines still survives.
     single = {
         "paddle": h("paddle", "alone", 0.9),

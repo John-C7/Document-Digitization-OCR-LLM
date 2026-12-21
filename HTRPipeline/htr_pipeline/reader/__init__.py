@@ -18,7 +18,6 @@ _GPU_PROVIDERS = (
     'CUDAExecutionProvider',
     'DmlExecutionProvider',
     'ROCMExecutionProvider',
-    'CoreMLExecutionProvider',
 )
 _MAX_TRANSFORM_WIDTH = 2048
 
@@ -59,13 +58,18 @@ def model_sha256(path: Optional[Union[str, Path]] = None) -> Optional[str]:
 
 
 @lru_cache(maxsize=2)
-def _load_model(use_gpu: Optional[bool] = None):
-    """Loads model and model metadata on first use (not at import, so the package imports without weights)."""
+def _load_model_for_providers(providers: tuple[str, ...]):
+    """Loads model and model metadata once per resolved provider tuple."""
     ort_session = ort.InferenceSession(str(model_path('reader.onnx')),
-                                       providers=_select_providers(use_gpu=use_gpu))
+                                       providers=list(providers))
     with open(model_path('reader.json'), encoding='utf-8') as f:
         chars = json.load(f)['chars']
     return ort_session, chars
+
+
+def _load_model(use_gpu: Optional[bool] = None):
+    """Loads model and model metadata on first use (not at import, so the package imports without weights)."""
+    return _load_model_for_providers(tuple(_select_providers(use_gpu=use_gpu)))
 
 
 def transform(img: np.ndarray) -> np.ndarray:

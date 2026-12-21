@@ -67,7 +67,7 @@ def quad_angle_deg(quad: list[list[float]] | np.ndarray) -> float:
     vertex ordering and winding direction.
     """
     pts = np.asarray(quad, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+    if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2 or not np.all(np.isfinite(pts)):
         return 0.0
     n = pts.shape[0]
     if n == 2:
@@ -111,14 +111,38 @@ def _core_v_overlap(a: Box, b: Box) -> float:
 
 def _can_merge_vertical(a: Box, b: Box) -> bool:
     """Guard against merging closely spaced handwritten lines or mismatched heights."""
-    if _v_overlap(a, b) <= 0.5:
+    ov = _v_overlap(a, b)
+    if ov <= 0.5:
         return False
     ha = max(1, a[3] - a[1])
     hb = max(1, b[3] - b[1])
+    wa = max(1, a[2] - a[0])
+    wb = max(1, b[2] - b[0])
     min_h = min(ha, hb)
     max_h = max(ha, hb)
+    small, large = (a, b) if ha <= hb else (b, a)
+    small_w = wa if ha <= hb else wb
+    # Allow compact inline punctuation (., , , quotes) contained vertically within a line box.
+    if (
+        ov >= 0.85
+        and min_h <= 0.45 * max_h
+        and small_w <= 1.2 * max(min_h, 8)
+        and small[1] >= large[1] - 0.15 * max_h
+        and small[3] <= large[3] + 0.15 * max_h
+    ):
+        return True
     cy_a = (a[1] + a[3]) / 2.0
     cy_b = (b[1] + b[3]) / 2.0
+    # Allow compact x-height inline words aligned to the same baseline or capline.
+    if (
+        ov >= 0.95
+        and (max_h / min_h) <= 2.5
+        and min_h >= 0.4 * max_h
+        and small_w <= 2.0 * max_h
+        and abs(cy_a - cy_b) <= 0.65 * min_h
+        and min(abs(a[3] - b[3]), abs(a[1] - b[1])) <= 0.1 * max_h
+    ):
+        return True
     core_ov = _core_v_overlap(a, b)
     center_ok = abs(cy_a - cy_b) <= 0.55 * min_h
     ratio_ok = (max_h / min_h) <= 2.5
@@ -144,7 +168,8 @@ def group_lines(segments: list[dict], *, max_gap_heights: float = 4.0) -> list[L
         height = max(1, seg["box"][3] - seg["box"][1])
         for g in groups:
             gap = min(max(s["box"][0] - seg["box"][2], seg["box"][0] - s["box"][2]) for s in g)
-            if gap >= max_gap_heights * height:
+            ref_h = max(height, max(max(1, s["box"][3] - s["box"][1]) for s in g))
+            if gap >= max_gap_heights * ref_h:
                 continue
             ov = max(
                 (_v_overlap(seg["box"], s["box"]) for s in g if _can_merge_vertical(seg["box"], s["box"])),
@@ -189,35 +214,40 @@ def _split_band_at_valleys(
     valley_ratio: float,
     min_sub_height: int,
 ) -> list[tuple[int, int]]:
-    """Recursively split a horizontal projection band at deep interior valleys."""
-    length = y1 - y0
-    if length < 2 * min_sub_height + 2:
-        return [(y0, y1)]
-    prof = row_smooth[y0:y1]
-    lo = min_sub_height
-    hi = length - min_sub_height
-    if hi <= lo:
-        return [(y0, y1)]
-    window = prof[lo:hi]
-    min_val = float(window.min())
-    # Tie-break minima closest to the vertical center of the band.
-    candidates = np.flatnonzero(window == min_val)
-    mid_offset = (hi - lo) / 2.0
-    rel = int(candidates[int(np.argmin(np.abs(candidates - mid_offset)))])
-    idx = lo + rel
-    left_peak = float(prof[:idx].max())
-    right_peak = float(prof[idx + 1 :].max())
-    min_peak = min(left_peak, right_peak)
-    if min_peak > 0.0 and min_val <= valley_ratio * min_peak:
-        split_y = y0 + idx
-        left = _split_band_at_valleys(
-            row_raw, row_smooth, y0, split_y, valley_ratio=valley_ratio, min_sub_height=min_sub_height
-        )
-        right = _split_band_at_valleys(
-            row_raw, row_smooth, split_y + 1, y1, valley_ratio=valley_ratio, min_sub_height=min_sub_height
-        )
-        return left + right
-    return [(y0, y1)]
+    """Iteratively split a horizontal projection band at deep interior valleys."""
+    del row_raw  # kept in signature for caller stability
+    out: list[tuple[int, int]] = []
+    stack: list[tuple[int, int]] = [(y0, y1)]
+    while stack:
+        cy0, cy1 = stack.pop()
+        length = cy1 - cy0
+        if length < 2 * min_sub_height + 2:
+            out.append((cy0, cy1))
+            continue
+        prof = row_smooth[cy0:cy1]
+        lo = min_sub_height
+        hi = length - min_sub_height
+        if hi <= lo:
+            out.append((cy0, cy1))
+            continue
+        window = prof[lo:hi]
+        min_val = float(window.min())
+        # Tie-break minima closest to the vertical center of the band.
+        candidates = np.flatnonzero(window == min_val)
+        mid_offset = (hi - lo) / 2.0
+        rel = int(candidates[int(np.argmin(np.abs(candidates - mid_offset)))])
+        idx = lo + rel
+        left_peak = float(prof[:idx].max())
+        right_peak = float(prof[idx + 1 :].max())
+        min_peak = min(left_peak, right_peak)
+        if min_peak > 0.0 and min_val <= valley_ratio * min_peak:
+            split_y = cy0 + idx
+            # Push right first so left is popped and emitted first (top-to-bottom order).
+            stack.append((split_y + 1, cy1))
+            stack.append((cy0, split_y))
+        else:
+            out.append((cy0, cy1))
+    return out
 
 
 def _trim_band_y(row_raw: np.ndarray, y0: int, y1: int) -> tuple[int, int] | None:
@@ -255,7 +285,10 @@ class ProjectionFallbackDetector:
         src = prep.binary if self.use_binary else prep.enhanced
         if src is None or src.size == 0:
             return []
-        gray = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY) if src.ndim == 3 else src
+        if src.ndim == 3:
+            gray = src[:, :, 0] if src.shape[2] == 1 else cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = src
         h, w = gray.shape[:2]
         if h == 0 or w == 0:
             return []
@@ -424,7 +457,10 @@ def validate_lines(
     gray_2d: np.ndarray | None = None
     page_bg = 255.0
     if gray is not None and gray.size > 0:
-        gray_2d = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY) if gray.ndim == 3 else gray
+        if gray.ndim == 3:
+            gray_2d = gray[:, :, 0] if gray.shape[2] == 1 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+        else:
+            gray_2d = gray
         page_bg = float(np.percentile(gray_2d, 90))
 
     issues: list[DetectionIssue] = []
@@ -511,14 +547,18 @@ def validate_lines(
             is_large = gap > 2.0 * median_height
             is_very_large = gap > 3.5 * median_height
             ref_desc = f"2.0x median height ({median_height:.1f}px)"
+            vref_desc = f"3.5x median height ({median_height:.1f}px)"
         elif median_gap > 0.0:
-            is_large = gap > 2.5 * median_gap
-            is_very_large = gap > 3.5 * median_gap
-            ref_desc = f"2.5x median gap ({median_gap:.1f}px)"
+            eff_gap = max(median_gap, 0.25 * median_height)
+            is_large = gap > 2.5 * eff_gap
+            is_very_large = gap > 3.5 * eff_gap
+            ref_desc = f"2.5x reference gap ({eff_gap:.1f}px)"
+            vref_desc = f"3.5x reference gap ({eff_gap:.1f}px)"
         else:
             is_large = gap > 2.0 * median_height
             is_very_large = gap > 3.5 * median_height
             ref_desc = f"2.0x median height ({median_height:.1f}px)"
+            vref_desc = f"3.5x median height ({median_height:.1f}px)"
 
         if not is_large:
             continue
@@ -529,7 +569,7 @@ def validate_lines(
                 reason = f"gap {gap}px > {ref_desc} contains ink"
         elif is_very_large:
             flagged = True
-            reason = f"gap {gap}px > 3.5x reference"
+            reason = f"gap {gap}px > {vref_desc}"
         if flagged:
             gap_box: Box = (
                 max(0, min(prev.box[0], curr.box[0])),
@@ -568,6 +608,11 @@ def safe_crop_box(box: Box, all_boxes: list[Box], page_w: int, page_h: int, pad:
     Never shrinks the core `box` itself (except to fit within `[0, page_w]` / `[0, page_h]`).
     """
     bx0, by0, bx1, by1 = box
+    if bx0 > bx1:
+        bx0, bx1 = bx1, bx0
+    if by0 > by1:
+        by0, by1 = by1, by0
+    pad = max(0, int(pad))
     cx0 = max(0, min(page_w, bx0))
     cy0 = max(0, min(page_h, by0))
     cx1 = max(0, min(page_w, bx1))
@@ -671,36 +716,45 @@ def apply_manual_line_overrides(
     for ov in overrides:
         action = ov.get("action")
         if action == "delete":
-            if "id" not in ov:
-                raise ValueError("Line override 'delete' requires 'id'.")
+            if ov.get("id") is None:
+                raise ValueError("Line override 'delete' requires non-null 'id'.")
             by_id.pop(int(ov["id"]), None)
         elif action == "update":
-            if "id" not in ov:
-                raise ValueError("Line override 'update' requires 'id'.")
+            if ov.get("id") is None:
+                raise ValueError("Line override 'update' requires non-null 'id'.")
             line_id = int(ov["id"])
             if line_id not in by_id:
                 continue
             existing = by_id[line_id]
-            box = _clamp_box(ov["box"], page_w, page_h) if "box" in ov else existing.box
-            if "quad" in ov and ov["quad"] is not None:
+            has_box = ov.get("box") is not None
+            has_quad = ov.get("quad") is not None
+            if has_quad:
                 quad = _clamp_quad(ov["quad"], page_w, page_h)
-            elif "box" in ov:
-                quad = _axis_quad(box)
+            elif has_box:
+                quad = _axis_quad(_clamp_box(ov["box"], page_w, page_h))
             else:
                 quad = existing.quad
+            if has_box:
+                box = _clamp_box(ov["box"], page_w, page_h)
+            elif has_quad:
+                box = _clamp_box(quad_box(np.asarray(quad, dtype=np.float32)), page_w, page_h)
+            else:
+                box = existing.box
             segments = list(ov["segments"]) if "segments" in ov and ov["segments"] is not None else existing.segments
             by_id[line_id] = Line(id=line_id, box=box, quad=quad, segments=segments)
         elif action == "add":
-            if "box" not in ov:
-                raise ValueError("Line override 'add' requires 'box'.")
+            if ov.get("box") is None:
+                raise ValueError("Line override 'add' requires non-null 'box'.")
             box = _clamp_box(ov["box"], page_w, page_h)
-            if "quad" in ov and ov["quad"] is not None:
+            if ov.get("quad") is not None:
                 quad = _clamp_quad(ov["quad"], page_w, page_h)
             else:
                 quad = _axis_quad(box)
             segments = list(ov["segments"]) if ov.get("segments") is not None else []
-            if "id" in ov and ov["id"] is not None:
+            if ov.get("id") is not None:
                 line_id = int(ov["id"])
+                if line_id in by_id:
+                    raise ValueError(f"Line override 'add' id {line_id} already exists.")
                 next_id = max(next_id, line_id + 1)
             else:
                 line_id = next_id

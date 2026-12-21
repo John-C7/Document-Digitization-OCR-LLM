@@ -88,6 +88,13 @@ def test_group_lines_height_ratio_guard():
     assert len(lines) == 1
     assert [s["text"] for s in lines[0].segments] == ["hello", "-"]
 
+    # Baseline-aligned period and short x-height word stay on the same line.
+    word_box = seg(10, 100, 100, 145, "help")
+    period = seg(105, 135, 113, 145, ".")
+    assert len(group_lines([word_box, period])) == 1
+    short_word = seg(105, 125, 125, 145, "we")
+    assert len(group_lines([word_box, short_word])) == 1
+
 
 def test_group_lines_preserves_coords_and_quad_box_encloses_floats():
     fquad = np.array([[10.2, 20.4], [110.8, 20.4], [110.8, 50.7], [10.2, 50.7]], dtype=np.float32)
@@ -326,3 +333,15 @@ def test_apply_manual_line_overrides_errors():
         apply_manual_line_overrides(lines, [{"action": "update", "box": (0, 0, 10, 10)}])
     with pytest.raises(ValueError, match="box"):
         apply_manual_line_overrides(lines, [{"action": "add"}])
+    with pytest.raises(ValueError, match="id"):
+        apply_manual_line_overrides(lines, [{"action": "delete", "id": None}])
+    with pytest.raises(ValueError, match="id"):
+        apply_manual_line_overrides(lines, [{"action": "update", "id": None, "box": (0, 0, 10, 10)}])
+    with pytest.raises(ValueError, match="box"):
+        apply_manual_line_overrides(lines, [{"action": "add", "box": None}])
+    with pytest.raises(ValueError, match="already exists"):
+        apply_manual_line_overrides(lines, [{"action": "add", "id": 0, "box": (0, 0, 10, 10)}])
+    # Updating quad without box keeps box in sync.
+    quad = [[20.0, 30.0], [120.0, 30.0], [120.0, 60.0], [20.0, 60.0]]
+    synced = apply_manual_line_overrides(lines, [{"action": "update", "id": 0, "quad": quad}], page_w=300, page_h=200)
+    assert synced[0].box == (20, 30, 120, 60)

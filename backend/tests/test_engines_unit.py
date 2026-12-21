@@ -1,4 +1,6 @@
 """Engines with their models replaced by fakes: checks the glue, not the neural nets."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -451,3 +453,17 @@ def test_crnn_compare_decoders():
     assert compared["best_path"]["conf"] is not None
     assert compared["word_beam_search"]["text"] == "BAB"
     assert compared["word_beam_search"]["conf"] is None
+
+    # Lazy prefix tree builds from lexicon_path even when default decoder is best_path.
+    eng2 = CRNNEngine(decoder="best_path", lexicon_path=Path("nonexistent-lexicon-file.txt"))
+    eng2._session = FakeSession()
+    eng2._chars = chars
+    eng2._transform = lambda img: np.zeros((48, 32), np.float32)
+    assert eng2._tree is None
+    compared_pt = eng2.compare_decoders(word, prefix_tree=PrefixTree(["BAB"]))
+    assert compared_pt["word_beam_search"]["text"] == "BAB"
+    # Unknown decoder raises ValueError instead of silently falling through to beam search.
+    eng2.decoder = "invalid_decoder"
+    eng2._read_word = eng2._default_read = object()
+    with pytest.raises(ValueError, match="Unknown CRNN decoder"):
+        eng2._infer_word(word)

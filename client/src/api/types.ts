@@ -34,6 +34,11 @@ export interface Word {
   support: string[];                         // engines whose word won
   box: Box | null;                           // word box when the detector gave one
   flagged: boolean;                          // conf < 0.6: shown highlighted; the only words constrained correction may change
+  raw_confs?: Record<string, number | null>; // raw per-engine confidence values
+  agreement?: number;                        // fraction of active engines agreeing with the winner
+  calibrated_conf?: number | null;           // temperature-scaled confidence estimate
+  flag_reasons?: string[];                   // deterministic uncertainty reason codes
+  risk_score?: number;                       // 0..1 risk-aware review priority score
 }
 
 export interface Line {

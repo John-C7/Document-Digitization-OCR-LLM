@@ -244,6 +244,19 @@ def test_detect_page_quad_and_correct_perspective():
     # Plain white page with text should not falsely detect a page quad.
     assert detect_page_quad(text_page()) is None
 
+    # Steep trapezoid quad must produce 4 distinct ordered corners (no duplicate vertices).
+    from docdigitize.imaging import _order_quad_corners
+    trap = np.array([[10, 10], [90, 0], [80, 100], [0, 20]], dtype=np.float32)
+    ordered = _order_quad_corners(trap)
+    assert len({(float(x), float(y)) for x, y in ordered}) == 4
+
+    # Sparse clean white scan (bg=255, <5% ink) is not falsely overexposed or low-contrast.
+    sparse = np.full((600, 900, 3), 255, np.uint8)
+    cv2.putText(sparse, "Hi", (80, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2, cv2.LINE_AA)
+    q_sparse = analyze_image_quality(sparse)
+    assert q_sparse.exposure_issue == "none"
+    assert not q_sparse.low_contrast
+
 
 def test_preprocess_applied_stages_and_options():
     clean = np.full((200, 700, 3), 245, np.uint8)

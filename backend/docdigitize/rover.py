@@ -39,6 +39,10 @@ _EDGES = re.compile(r"^(\W*)(.*?)(\W*)$", re.S)
 _CONTRACTION = re.compile(r"^([a-z]+)'(t|s|d|m|ll|re|ve)$")
 _ALNUM = re.compile(r"[^a-z0-9]+")
 _ORDINAL = re.compile(r"^\d+(?:st|nd|rd|th)$", re.I)
+_BENIGN_ALNUM = re.compile(
+    r"^(?:\d{4}s|\d+(?:st|nd|rd|th|px|mm|cm|km|kg|mg|gb|mb|kb|tb|hz|khz|mhz|ghz|am|pm|hr|hrs|min|sec|deg|ft|in|lb|lbs|oz|ml|d)|[vV]\d+(?:\.\d+)*|[A-Za-z]\d{1,2})$",
+    re.I,
+)
 _REPEATED_PUNCT = re.compile(r"([,;:])\1+|(?<!\.)\.\.(?!\.)|\.{4,}")
 _INTERNAL_PUNCT = re.compile(r"[A-Za-z][,;:!?][A-Za-z]")
 _REASON_WEIGHTS = {
@@ -274,6 +278,29 @@ def _strength(engine: str, tok: Token | None, weights: dict[str, float]) -> floa
     return weights.get(engine, 1.0) * (ALPHA + (1 - ALPHA) * conf)
 
 
+def _build_annotated_word(
+    surface: str,
+    conf: float,
+    votes: dict[str, str | None],
+    active_votes: dict[str, str | None],
+    raw_confs: dict[str, float | None],
+    active_raw_confs: dict[str, float | None],
+    support: list[str],
+    box,
+    lexicon: frozenset[str] | set[str],
+    flag_below: float,
+) -> Word:
+    w = Word(text=surface, conf=conf, votes=votes, support=support, box=box, flagged=conf < flag_below)
+    active_view = Word(text=surface, conf=conf, votes=active_votes, support=support, box=box, flagged=w.flagged)
+    ann = annotate_word(active_view, lexicon, flag_below=flag_below, raw_confs=active_raw_confs)
+    w.raw_confs = raw_confs
+    w.agreement = ann["agreement"]
+    w.calibrated_conf = ann["calibrated_conf"]
+    w.flag_reasons = ann["flag_reasons"]
+    w.risk_score = ann["risk_score"]
+    return w
+
+
 def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dict[str, bool],
          lexicon: frozenset[str] | set[str] = frozenset(), lexicon_bonus: float = LEXICON_BONUS,
          flag_below: float = FLAG_BELOW) -> list[Word]:
@@ -324,38 +351,33 @@ def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dic
         total = non_null + null
         conf = round(scores[best] / total if total else 0.0, 3)
         votes = {e: (t.text if t else None) for e, t in slot.tokens.items()}
-        raw_confs = {e: (None if t is None or t.conf is None else round(float(t.conf), 4))
-                     for e, t in slot.tokens.items()}
+        raw_confs = {
+            e: (None if t is None or t.conf is None or not math.isfinite(float(t.conf)) else round(float(t.conf), 4))
+            for e, t in slot.tokens.items()
+        }
+        active_votes = {e: votes[e] for e in active if e in votes}
+        active_raw_confs = {e: raw_confs[e] for e in active if e in raw_confs}
         support = sorted(e for e, _ in backers[best])
         part_lists = [slot.parts.get(e, (t,)) for e, t in backers[best]]
         n_parts = len(part_lists[0])
+
         if n_parts > 1 and all(len(pl) == n_parts for pl in part_lists):
             for pi in range(n_parts):
                 sub_backers = [(e, pl[pi]) for (e, _), pl in zip(backers[best], part_lists)]
                 sub_slot = _Slot({e: t for e, t in sub_backers})
                 surface = _surface(sub_backers, sub_slot, weights, case_aware)
                 box = next((t.box for _, t in sorted(sub_backers, key=lambda b: -weights.get(b[0], 1.0)) if t.box), None)
-                w = Word(text=surface, conf=conf, votes=votes, support=support, box=box,
-                         flagged=conf < flag_below)
-                ann = annotate_word(w, lexicon, flag_below=flag_below, raw_confs=raw_confs)
-                w.raw_confs = ann["raw_confs"]
-                w.agreement = ann["agreement"]
-                w.calibrated_conf = ann["calibrated_conf"]
-                w.flag_reasons = ann["flag_reasons"]
-                w.risk_score = ann["risk_score"]
-                words.append(w)
+                words.append(_build_annotated_word(
+                    surface, conf, votes, active_votes, raw_confs, active_raw_confs,
+                    support, box, lexicon, flag_below,
+                ))
         else:
             surface = _surface(backers[best], slot, weights, case_aware)
             box = next((t.box for _, t in sorted(backers[best], key=lambda b: -weights.get(b[0], 1.0)) if t.box), None)
-            w = Word(text=surface, conf=conf, votes=votes, support=support, box=box,
-                     flagged=conf < flag_below)
-            ann = annotate_word(w, lexicon, flag_below=flag_below, raw_confs=raw_confs)
-            w.raw_confs = ann["raw_confs"]
-            w.agreement = ann["agreement"]
-            w.calibrated_conf = ann["calibrated_conf"]
-            w.flag_reasons = ann["flag_reasons"]
-            w.risk_score = ann["risk_score"]
-            words.append(w)
+            words.append(_build_annotated_word(
+                surface, conf, votes, active_votes, raw_confs, active_raw_confs,
+                support, box, lexicon, flag_below,
+            ))
     return words
 
 
@@ -447,10 +469,11 @@ def _has_suspicious_chars(text: str) -> bool:
     core = _EDGES.match(_norm_apo(text)).group(2)
     if not core:
         return False
-    has_alpha = any(c.isalpha() for c in core)
-    has_digit = any(c.isdigit() for c in core)
-    if has_alpha and has_digit and not _ORDINAL.match(core):
-        return True
+    for part in core.split("-"):
+        has_alpha = any(c.isalpha() for c in part)
+        has_digit = any(c.isdigit() for c in part)
+        if has_alpha and has_digit and not _ORDINAL.match(part) and not _BENIGN_ALNUM.match(part):
+            return True
     return False
 
 
@@ -462,7 +485,7 @@ def _has_unlikely_boundary(text: str) -> bool:
         return True
     if _INTERNAL_PUNCT.search(core):
         return True
-    if "''" in core or core.count("'") >= 2:
+    if "''" in core or core.count("'") >= 3:
         return True
     return False
 
@@ -484,7 +507,9 @@ def flag_word_reasons(
     if len(non_null_keys) >= 2 or (agreement is not None and agreement < 0.7):
         reasons.add("engine_disagreement")
     k = key(word.text)
-    if lexicon and len(k) >= 3 and k.isalpha() and not in_lexicon(k, lexicon):
+    core_word = _EDGES.match(_norm_apo(word.text)).group(2)
+    looks_proper_noun = len(core_word) >= 2 and core_word[:1].isupper() and core_word[1:].islower()
+    if lexicon and len(k) >= 3 and k.isalpha() and not looks_proper_noun and not in_lexicon(k, lexicon):
         reasons.add("oov")
     if _has_suspicious_chars(word.text):
         reasons.add("suspicious_chars")
@@ -497,19 +522,33 @@ def flag_word_reasons(
 
 def word_risk_score(word: Word, reasons: list[str], *, doc_importance: float = 1.0) -> float:
     """0..1 risk-aware review prioritization score combining confidence, reasons, and importance."""
-    conf = max(0.0, min(1.0, float(word.conf)))
+    raw = float(word.conf)
+    if not math.isfinite(raw):
+        raise ValueError(f"word.conf must be finite, got {word.conf!r}")
+    imp = float(doc_importance)
+    if not math.isfinite(imp):
+        raise ValueError(f"doc_importance must be finite, got {doc_importance!r}")
+    conf = max(0.0, min(1.0, raw))
     base = 0.5 * (1.0 - conf)
     penalty = sum(_REASON_WEIGHTS.get(r, 0.05) for r in set(reasons))
-    importance = max(0.0, float(doc_importance))
+    importance = max(0.0, imp)
     return round(max(0.0, min(1.0, (base + penalty) * importance)), 4)
 
 
 def calibrate_confidence(raw_conf: float, temperature: float = 1.0, bias: float = 0.0) -> float:
     """Platt / temperature logit scaling mapping raw confidence to calibrated probability."""
-    p = max(1e-6, min(1.0 - 1e-6, float(raw_conf)))
-    t = max(1e-6, float(temperature))
+    raw = float(raw_conf)
+    t = float(temperature)
+    b = float(bias)
+    if not math.isfinite(raw):
+        raise ValueError(f"raw_conf must be finite, got {raw_conf!r}")
+    if not math.isfinite(t) or t <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0, got {temperature!r}")
+    if not math.isfinite(b):
+        raise ValueError(f"bias must be finite, got {bias!r}")
+    p = max(1e-6, min(1.0 - 1e-6, raw))
     logit = math.log(p / (1.0 - p))
-    scaled = (logit + bias) / t
+    scaled = (logit + b) / t
     if scaled >= 0.0:
         z = math.exp(-scaled)
         out = 1.0 / (1.0 + z)
@@ -523,6 +562,9 @@ def fit_temperature(confs: list[float], correct: list[bool]) -> float:
     """Fit temperature `t` in [0.2, 5.0] minimizing binary log-loss (NLL) on a validation set."""
     if len(confs) != len(correct):
         raise ValueError("confs and correct must have the same length")
+    for c in confs:
+        if not math.isfinite(float(c)):
+            raise ValueError(f"confs entries must be finite, got {c!r}")
     if not confs or all(correct) or not any(correct):
         return 1.0
     logits = [
@@ -613,12 +655,18 @@ def adaptive_weights(
             degradations += 1
 
     if degradations == 0:
+        kw_groups = (
+            ("blur",),
+            ("noise", "noisy"),
+            ("uneven", "illumination", "shadow"),
+            ("contrast",),
+        )
         for list_attr in ("warnings", "issues"):
             items = getattr(quality_report, list_attr, None)
             if items and isinstance(items, (list, tuple, set, frozenset)):
                 joined = " ".join(str(x).lower() for x in items)
-                for kw in ("blur", "noise", "noisy", "uneven", "illumination", "contrast"):
-                    if kw in joined:
+                for group in kw_groups:
+                    if any(kw in joined for kw in group):
                         degradations += 1
 
     if degradations <= 0:
@@ -626,7 +674,8 @@ def adaptive_weights(
 
     if out.get("crnn", 0.0) > 0.0:
         boost = min(0.12, 0.04 * degradations)
-        cap = out.get("paddle", out["crnn"] + boost)
+        paddle_w = out.get("paddle", 0.0)
+        cap = paddle_w if paddle_w > 0.0 else out["crnn"] + boost
         out["crnn"] = round(min(max(out["crnn"], cap), out["crnn"] + boost), 4)
     damp = 0.85 ** min(degradations, 3)
     for weaker in ("tesseract", "easyocr"):

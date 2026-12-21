@@ -132,7 +132,13 @@ class Prepared:
 
 
 def _to_gray(img: np.ndarray) -> np.ndarray:
-    return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if img.size == 0 or img.ndim == 2:
+        return img
+    if img.ndim == 3 and img.shape[2] == 1:
+        return img[:, :, 0]
+    if img.ndim == 3 and img.shape[2] == 4:
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
 
 def _estimate_noise_sigma(gray: np.ndarray) -> float:
@@ -149,12 +155,12 @@ def _estimate_noise_sigma(gray: np.ndarray) -> float:
 
 
 def _order_quad_corners(pts: np.ndarray) -> np.ndarray:
-    """Order 4 points as [tl, tr, br, bl] float32."""
+    """Order 4 distinct points as [tl, tr, br, bl] float32 (top-2/bottom-2 by y, then by x)."""
     p = pts.reshape(4, 2).astype(np.float32)
-    s = p.sum(axis=1)
-    d = np.diff(p, axis=1).reshape(-1)
-    return np.array([p[int(np.argmin(s))], p[int(np.argmin(d))],
-                     p[int(np.argmax(s))], p[int(np.argmax(d))]], dtype=np.float32)
+    by_y = p[np.argsort(p[:, 1], kind="mergesort")]
+    top = by_y[:2][np.argsort(by_y[:2, 0], kind="mergesort")]
+    bottom = by_y[2:][np.argsort(by_y[2:, 0], kind="mergesort")]
+    return np.array([top[0], top[1], bottom[1], bottom[0]], dtype=np.float32)
 
 
 def detect_page_quad(bgr: np.ndarray) -> np.ndarray | None:
@@ -216,7 +222,11 @@ def _quad_perspective_score(quad: np.ndarray, w: int, h: int) -> float:
 
 def correct_perspective(bgr: np.ndarray, quad: np.ndarray) -> np.ndarray:
     """Four-point perspective warp to an upright rectangle."""
+    if bgr.size == 0:
+        return bgr.copy()
     ordered = _order_quad_corners(quad)
+    if not np.all(np.isfinite(ordered)) or abs(float(cv2.contourArea(ordered))) < 1.0:
+        return bgr.copy()
     tl, tr, br, bl = ordered
     out_w = max(1, int(round(max(float(np.linalg.norm(tr - tl)), float(np.linalg.norm(br - bl))))))
     out_h = max(1, int(round(max(float(np.linalg.norm(bl - tl)), float(np.linalg.norm(br - tr))))))
@@ -268,11 +278,18 @@ def _analyze_image_quality(
 
     low_res = min(w, h) < 400 or max(w, h) < 600
     lap_var = float(cv2.Laplacian(small, cv2.CV_64F).var()) if small.size else 0.0
-    p5, p95 = (float(v) for v in np.percentile(small, [5, 95])) if small.size else (0.0, 0.0)
+    p1, p5, p95, p99 = (float(v) for v in np.percentile(small, [1, 5, 95, 99])) if small.size else (0.0, 0.0, 0.0, 0.0)
     contrast_score = max(0.0, p95 - p5)
     noise_sigma = _estimate_noise_sigma(small)
     bg_std, bg_range, bg_median = _background_stats(small)
     uneven_illum = bg_std >= 8.0 or bg_range >= 25.0
+
+    # Sparse clean scans (<5% ink on white paper) have p5 == p95 == 255; check p1/p99 and ink pixels.
+    ink = small[small < bg_median - 40.0] if small.size else np.empty(0)
+    if contrast_score < 80.0 and ink.size >= max(1, int(0.0005 * small.size)):
+        contrast_score = max(contrast_score, bg_median - float(np.median(ink)), p99 - p1)
+    elif contrast_score < 80.0 and (p99 - p1) > contrast_score:
+        contrast_score = max(contrast_score, p99 - p1)
 
     skew = estimate_skew(small) if skew_deg is None else float(skew_deg)
 
@@ -446,7 +463,8 @@ def preprocess(bgr: np.ndarray, opts: PreprocessOptions) -> Prepared:
     gray0 = _to_gray(bgr)
     quad = detect_page_quad(bgr)
     skew_est = estimate_skew(gray0) if opts.deskew else 0.0
-    quality = _analyze_image_quality(bgr, gray=gray0, quad=quad, detect_quad=False, skew_deg=skew_est)
+    quality = _analyze_image_quality(bgr, gray=gray0, quad=quad, detect_quad=False,
+                                     skew_deg=skew_est if opts.deskew else None)
     applied_stages: list[str] = []
 
     working = bgr
