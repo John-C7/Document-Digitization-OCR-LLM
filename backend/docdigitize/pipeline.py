@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-from . import engines, rover
+from . import engines, rover, structure, tables
 from .config import DEFAULT_WEIGHTS, settings
 from .errors import InputError
 from .imaging import ImageQualityReport, Prepared, PreprocessOptions, preprocess
@@ -37,6 +37,8 @@ class RunOptions:
     detector: str = "auto"         # auto | paddle | htr | projection
     crop_pad: int = 4
     flag_below: float = rover.FLAG_BELOW
+    analyze_structure: bool = True
+    detect_tables: bool = False
 
 
 @dataclass
@@ -52,6 +54,8 @@ class PageResult:
     detection_report: DetectionReport | None = None
     quality: ImageQualityReport | None = None
     applied_stages: list[str] = field(default_factory=list)
+    structure: dict | None = None
+    tables: list[dict] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -120,6 +124,12 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
     for line in lines:
         line.crop_box = safe_crop_box(line.box, all_boxes, w, h, pad=opts.crop_pad)
         line.flags = flags_by_line.get(line.id, [])
+    page_structure = None
+    if opts.analyze_structure and lines:
+        lines, page_structure = structure.order_lines(lines, w, h, page_index=index)
+        for ro_idx, line in enumerate(lines):
+            line.region_id = page_structure.line_regions.get(line.id)
+            line.reading_order = ro_idx
     timings["detect"] = (time.perf_counter() - t) * 1000
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector})
 
@@ -167,10 +177,25 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
         rover.sentence_case_fix(words, case_aware)
         conf = sum(w.conf for w in words) / len(words) if words else 0.0
         result_lines.append(ConsensusLine(id=line.id, box=line.box, quad=line.quad, hypotheses=per_line,
-                                          words=words, text=" ".join(w.text for w in words), conf=round(conf, 3)))
+                                          words=words, text=" ".join(w.text for w in words), conf=round(conf, 3),
+                                          region_id=line.region_id, reading_order=line.reading_order))
     timings["rover"] = (time.perf_counter() - t) * 1000
     progress("rover", "done", {"page": index, "ms": round(timings["rover"])})
+    page_tables: list[dict] = []
+    if opts.detect_tables:
+        _check()
+        t_tbl = time.perf_counter()
+        progress("tables", "start", {"page": index})
+        detected = tables.detect_tables(prep.gray, lines=lines, page_w=w, page_h=h)
+        _check()
+        if detected:
+            associated = tables.associate_lines_to_tables(detected, result_lines)
+            page_tables = [tables.table_to_dict(tbl) for tbl in associated]
+        timings["tables"] = (time.perf_counter() - t_tbl) * 1000
+        progress("tables", "done", {"page": index, "ms": round(timings["tables"]), "tables": len(page_tables)})
     return PageResult(index=index, width=w, height=h, skew_deg=prep.skew_deg, detector=detector,
                       lines=result_lines, timings_ms={k: round(v, 1) for k, v in timings.items()}, prepared=prep,
                       detection_report=detection_report, quality=prep.quality,
-                      applied_stages=list(prep.applied_stages))
+                      applied_stages=list(prep.applied_stages),
+                      structure=structure.structure_to_dict(page_structure) if page_structure is not None else None,
+                      tables=page_tables)

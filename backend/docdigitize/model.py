@@ -22,6 +22,8 @@ class Line:
     segments: list[dict] = field(default_factory=list)   # detector pieces merged into this line
     crop_box: Box | None = None
     flags: list[str] = field(default_factory=list)
+    region_id: str | None = None
+    reading_order: int | None = None
 
 
 @dataclass
@@ -58,3 +60,5 @@ class ConsensusLine:
     words: list[Word]
     text: str
     conf: float
+    region_id: str | None = None
+    reading_order: int | None = None

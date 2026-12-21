@@ -104,3 +104,16 @@ for the setup in the papers, but the v2 code with today's dependencies does not 
   - Both `models/reader.json` and `HTRPipeline/htr_pipeline/models/reader.json` are byte-for-byte identical.
   - Added Unicode NFC normalization, extreme/1px crop guards (`_MAX_TRANSFORM_WIDTH = 2048`), UTF-8 safe `reader.json` loading, optional GPU ONNX Runtime provider selection (`DOCDIGITIZE_USE_GPU` with CPU fallback), `model_sha256` provenance, `vocab_summary()`, and `compare_decoders()`.
   - Research note: keep CRNN-CTC as the fast offline CPU second-opinion engine; TrOCR / Transformer-CTC are deferred as optional GPU-only experiments due to size/CPU latency.
+
+## Phase 2: structure, tables & evaluation rigor (2026-12-22)
+
+- **Multi-column reading order & hierarchy (`structure.py`, Section 6 — CONFIRMED LIMITATION → IMPLEMENTED AND TESTED):**
+  - Added `Paragraph`, `Region`, `ReadingOrderEntry`, and `PageStructure` with stable IDs (`p{idx}_r{i}`, `p{idx}_r{i}_p{j}`), parent refs, reading order, confidence/source metadata, and correction history.
+  - Added gutter-based `detect_columns()`, `analyze_page_structure()`, `order_lines()`, non-mutating `apply_reading_order_override()`, and `structure_to_dict()` / `structure_from_dict()`.
+  - Single-column pages preserve exact top-to-bottom order; multi-column pages emit top headings -> left-to-right columns -> footnotes -> marginals.
+  - Wired into `pipeline.py` (`RunOptions.analyze_structure = True`), `runs.py`, `export.py` (PAGE XML `<ReadingOrder>` + per-region `<TextRegion>` and ALTO XML per-region `<TextBlock>` when multi-region, preserving single-region fallback).
+- **Table recognition (`tables.py`, Section 7 — IMPROVEMENT OPPORTUNITY → IMPLEMENTED AND TESTED):**
+  - Added `TableCell`, `Table`, `detect_bordered_tables()` (OpenCV morphological grid + missing-divider union-find merged-cell detection; irregular non-rectangular merges flagged `supported=False` with warnings), `detect_borderless_tables()`, `detect_tables()`, non-mutating `associate_lines_to_tables()` and `apply_cell_override()`, plus `table_to_csv()`, `table_to_markdown()`, and `table_to_dict()`.
+  - Wired opt-in into `pipeline.py` (`RunOptions.detect_tables = False`), `runs.py`, and `export.py` (`to_markdown()` appends Markdown tables; `to_tables_csv()`).
+- **Trustworthy evaluation (`evaluation.py`, Section 18 — IMPROVEMENT OPPORTUNITY → IMPLEMENTED AND TESTED):**
+  - Added `DatasetSample`, `DatasetManifest`, `sha256_file()`, `validate_dataset_splits()` (duplicate IDs, hashes, normalized texts, cross-split leaks), `box_iou()` / `detection_metrics()` (precision/recall/F1/missed/merged/split), `reading_order_accuracy()` (exact match, pairwise, Kendall's tau), `bootstrap_ci()` (seeded local RNG + `math.isfinite()` guard), `config_hash()`, `hardware_snapshot()`, and `run_controlled_ablation()` (enforces no test-set tuning unless `allow_test_tuning=True`, records latency and `tracemalloc` peak memory).
