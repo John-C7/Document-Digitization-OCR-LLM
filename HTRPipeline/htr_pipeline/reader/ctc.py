@@ -226,3 +226,174 @@ def ctc_best_path_with_conf(predictions: np.ndarray, chars: List[str]) -> List[T
         conf = float(np.mean(run_confs)) if run_confs else None
         res.append((''.join(decoded), conf))
     return res
+
+
+def ctc_prefix_beam_search(
+    predictions: np.ndarray,
+    chars: List[str],
+    beam_width: int = 10,
+    *,
+    blank_skip_threshold: float = 0.995,
+    top_k_chars: int = 10,
+) -> List[Tuple[str, Optional[float]]]:
+    """Decode full multi-word lines with lexicon-free CTC prefix beam search in log space.
+
+    Accepts ``(T, B, C)`` probabilities or raw logits. Uses a blank-frame fast path and
+    per-timestep top-k non-blank character pruning for fast CPU inference.
+    """
+    bw = max(1, int(beam_width))
+    topk = max(1, int(top_k_chars))
+    num_timesteps = int(predictions.shape[0])
+    num_batches = int(predictions.shape[1])
+    num_classes = int(predictions.shape[2])
+    max_char_idx = min(len(chars), num_classes - 1)
+    char_to_idx = {c: i + 1 for i, c in enumerate(chars[:max_char_idx])}
+    log_blank_thresh = math.log(max(1e-12, min(1.0, float(blank_skip_threshold))))
+
+    res: List[Tuple[str, Optional[float]]] = []
+    for batch_idx in range(num_batches):
+        if num_timesteps == 0 or max_char_idx <= 0:
+            res.append(('', None))
+            continue
+
+        log_probs = _to_log_probs(predictions[:, batch_idx, :])
+        prev: Dict[str, List[float]] = {'': [0.0, _NEG_INF]}
+
+        for time_idx in range(num_timesteps):
+            row = log_probs[time_idx]
+            log_p_blank = float(row[0])
+
+            best_beams = sorted(
+                prev.items(),
+                key=lambda kv: _log_add(kv[1][0], kv[1][1]),
+                reverse=True,
+            )[:bw]
+
+            curr: Dict[str, List[float]] = {}
+            if log_p_blank >= log_blank_thresh:
+                for text, (lp_b, lp_nb) in best_beams:
+                    lp_total = _log_add(lp_b, lp_nb)
+                    _merge_beam(curr, text, lp_total + log_p_blank, _NEG_INF)
+                prev = curr
+                continue
+
+            non_blank_slice = row[1:max_char_idx + 1]
+            if non_blank_slice.size > topk:
+                top_offsets = np.argpartition(non_blank_slice, -topk)[-topk:]
+                top_indices = top_offsets[np.argsort(non_blank_slice[top_offsets])[::-1]] + 1
+            else:
+                top_indices = np.argsort(non_blank_slice)[::-1] + 1
+
+            candidates: List[Tuple[int, str, float]] = []
+            for raw_idx in top_indices:
+                idx = int(raw_idx)
+                if 1 <= idx <= max_char_idx:
+                    lp_c = float(row[idx])
+                    if lp_c > _NEG_INF:
+                        candidates.append((idx, chars[idx - 1], lp_c))
+
+            for text, (lp_b, lp_nb) in best_beams:
+                lp_total = _log_add(lp_b, lp_nb)
+
+                # Stay on prefix ending with blank.
+                new_lp_b = lp_total + log_p_blank
+
+                # Stay on prefix ending with non-blank (repeat last char).
+                new_lp_nb = _NEG_INF
+                if text:
+                    last_idx = char_to_idx.get(text[-1])
+                    if last_idx is not None:
+                        new_lp_nb = lp_nb + float(row[last_idx])
+
+                _merge_beam(curr, text, new_lp_b, new_lp_nb)
+
+                # Extend prefix with top-k non-blank characters.
+                last_ch = text[-1] if text else ''
+                for _idx, ch, lp_c in candidates:
+                    if last_ch == ch:
+                        ext_lp_nb = lp_b + lp_c
+                    else:
+                        ext_lp_nb = lp_total + lp_c
+                    _merge_beam(curr, text + ch, _NEG_INF, ext_lp_nb)
+
+            prev = curr
+
+        ranked = sorted(
+            prev.items(),
+            key=lambda kv: _log_add(kv[1][0], kv[1][1]),
+            reverse=True,
+        )
+        non_empty = [(text, _log_add(lps[0], lps[1])) for text, lps in ranked if text]
+        if non_empty:
+            best_text, best_lp = non_empty[0]
+            conf = float(min(1.0, max(0.0, math.exp(best_lp / max(1, num_timesteps)))))
+            res.append((best_text, conf))
+        else:
+            res.append(ctc_best_path_with_conf(predictions[:, batch_idx:batch_idx + 1, :], chars)[0])
+
+    return res
+
+
+def ctc_best_path_with_spans(
+    predictions: np.ndarray,
+    chars: List[str],
+) -> List[Tuple[str, Optional[float], List[Tuple[str, float, int, int]]]]:
+    """Decode CTC best path together with line confidence and word-level timestep spans.
+
+    Returns a list of ``(full_text, line_mean_conf, word_spans)`` per batch item, where each
+    word span is ``(word_text, word_mean_peak_conf, start_t, end_t)`` with exclusive ``end_t``.
+    """
+    num_batches = int(predictions.shape[1])
+    num_classes = int(predictions.shape[2])
+    max_char_idx = min(len(chars), num_classes - 1)
+    res: List[Tuple[str, Optional[float], List[Tuple[str, float, int, int]]]] = []
+
+    for batch_idx in range(num_batches):
+        if predictions.shape[0] == 0 or max_char_idx <= 0:
+            res.append(('', None, []))
+            continue
+
+        probs = _to_probs(predictions[:, batch_idx, :])
+        best_path = np.argmax(probs, axis=1)
+
+        decoded_chars: List[str] = []
+        char_confs: List[float] = []
+        word_spans: List[Tuple[str, float, int, int]] = []
+        cur_chars: List[str] = []
+        cur_confs: List[float] = []
+        cur_start: Optional[int] = None
+        cur_end: int = 0
+
+        pos = 0
+        for c, group in groupby(best_path):
+            length = sum(1 for _ in group)
+            start_t = pos
+            end_t = pos + length
+            pos = end_t
+            if c == 0 or c > max_char_idx:
+                continue
+            ch = chars[c - 1]
+            peak_prob = float(np.max(probs[start_t:end_t, c]))
+            decoded_chars.append(ch)
+            char_confs.append(peak_prob)
+            if ch.isspace():
+                if cur_chars and cur_start is not None:
+                    word_spans.append((''.join(cur_chars), float(np.mean(cur_confs)), cur_start, cur_end))
+                    cur_chars = []
+                    cur_confs = []
+                    cur_start = None
+            else:
+                if cur_start is None:
+                    cur_start = start_t
+                cur_chars.append(ch)
+                cur_confs.append(peak_prob)
+                cur_end = end_t
+
+        if cur_chars and cur_start is not None:
+            word_spans.append((''.join(cur_chars), float(np.mean(cur_confs)), cur_start, cur_end))
+
+        full_text = ''.join(decoded_chars).strip()
+        line_conf = float(np.mean(char_confs)) if char_confs else None
+        res.append((full_text, line_conf, word_spans))
+
+    return res

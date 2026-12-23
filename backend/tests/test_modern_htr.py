@@ -17,16 +17,31 @@ from docdigitize.layout import group_lines
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRAIN_HTR_PATH = REPO_ROOT / "models" / "train_htr.py"
+HTR_DATASETS_PATH = REPO_ROOT / "models" / "htr_datasets.py"
+TRAIN_TROCR_PATH = REPO_ROOT / "models" / "train_trocr.py"
 NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "train_modern_htr_colab.ipynb"
+V3_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "train_htr_v3_a100_colab.ipynb"
+
+
+def _load_module_by_path(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _load_train_htr():
-    spec = importlib.util.spec_from_file_location("train_htr_test_mod", TRAIN_HTR_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["train_htr_test_mod"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _load_module_by_path("train_htr_test_mod", TRAIN_HTR_PATH)
+
+
+def _load_htr_datasets():
+    return _load_module_by_path("htr_datasets_test_mod", HTR_DATASETS_PATH)
+
+
+def _load_train_trocr():
+    return _load_module_by_path("train_trocr_test_mod", TRAIN_TROCR_PATH)
 
 
 def _sample_page(w: int = 640, h: int = 96):
@@ -148,6 +163,9 @@ def test_modern_htr_model_forward_and_onnx_wrapper():
 
 
 def test_crnn_dynamic_case_aware_preserves_class_default(monkeypatch, tmp_path):
+    # Pre-import real submodule so monkeypatching htr_pipeline.reader keeps standalone tests isolated.
+    import htr_pipeline.reader.ctc  # noqa: F401
+
     # Class attribute must stay False for backwards compatibility (SC-001-08)
     assert CRNNEngine.case_aware is False
 
@@ -298,3 +316,430 @@ def test_colab_notebook_is_valid_nbformat_v4():
         "drive.mount",
     ):
         assert expected in joined, f"Expected {expected!r} in Colab notebook"
+
+
+# ---------------------------------------------------------------------------
+# HTR v3 Phase 2 tests: htr_datasets, Conformer-CTC, train_trocr, beam search,
+# line-mode CRNNEngine, and v3 A100 Colab notebook
+# ---------------------------------------------------------------------------
+
+
+def _make_one_hot_ctc(seq: list[int], chars: list[str], *, peak: float = 0.92) -> np.ndarray:
+    num_classes = len(chars) + 1
+    out = np.full((len(seq), 1, num_classes), (1.0 - peak) / max(1, num_classes - 1), dtype=np.float64)
+    for t, idx in enumerate(seq):
+        out[t, 0, idx] = peak
+    return out
+
+
+def test_htr_datasets_augment_v3_and_subline_crop():
+    import random
+
+    ds = _load_htr_datasets()
+    img = np.full((64, 320), 245, dtype=np.uint8)
+    # Paint three separated word-like dark ink blocks.
+    img[20:48, 20:90] = 25
+    img[20:48, 125:205] = 25
+    img[20:48, 240:300] = 25
+
+    aug1 = ds.augment_handwriting_v3(img, rng=random.Random(123))
+    aug2 = ds.augment_handwriting_v3(img, rng=random.Random(123))
+    assert aug1.dtype == np.uint8
+    assert aug1.ndim == 2
+    assert aug1.shape[0] > 0 and aug1.shape[1] > 0
+    assert np.array_equal(aug1, aug2)
+
+    crop, sub_text = ds.make_subline_word_crop(img, "alpha beta gamma", rng=random.Random(7))
+    assert crop.dtype == np.uint8
+    assert crop.ndim == 2 and crop.shape[0] > 0 and crop.shape[1] >= 4
+    assert sub_text
+    assert sub_text in "alpha beta gamma"
+
+
+def test_htr_datasets_synthetic_and_hard_ascii_zero_oov():
+    ds = _load_htr_datasets()
+    synth_a = ds.SyntheticHandwritingDataset(size=40, seed=99, target_height=64, hard_ascii_ratio=0.5)
+    synth_b = ds.SyntheticHandwritingDataset(size=40, seed=99, target_height=64, hard_ascii_ratio=0.5)
+    assert len(synth_a) == 40
+    rec0_a = synth_a[0]
+    rec0_b = synth_b[0]
+    assert set(rec0_a.keys()) >= {"id", "writer_id", "text", "dataset", "is_word_crop", "image"}
+    assert rec0_a["text"] == rec0_b["text"]
+    assert np.array_equal(rec0_a["image"], rec0_b["image"])
+    assert rec0_a["image"].shape[0] == 64
+
+    synth_texts = [synth_a[i]["text"] for i in range(len(synth_a))]
+    synth_audit = ds.audit_typography(synth_texts)
+    assert synth_audit["vocab_coverage"] == pytest.approx(1.0)
+    assert synth_audit["out_of_vocab_chars"] == []
+
+    bench_a = ds.generate_hard_ascii_benchmark(n=60, seed=321, target_height=64)
+    bench_b = ds.generate_hard_ascii_benchmark(n=60, seed=321, target_height=64)
+    assert len(bench_a) == 60
+    assert [r["text"] for r in bench_a] == [r["text"] for r in bench_b]
+    assert bench_a[0]["image"].shape[0] == 64
+    bench_audit = ds.audit_typography([r["text"] for r in bench_a])
+    assert bench_audit["vocab_coverage"] == pytest.approx(1.0)
+    assert bench_audit["out_of_vocab_chars"] == []
+
+
+def test_htr_datasets_hygiene_ctc_feasibility_leakage_and_weights():
+    ds = _load_htr_datasets()
+
+    # audit_typography detects OOV chars and spaced punctuation
+    report = ds.audit_typography(["Hello , world !", "Cost €10"])
+    assert report["spaced_punctuation_samples"] == 1
+    assert report["spaced_punctuation_count"] >= 2
+    assert "€" in report["out_of_vocab_chars"]
+    assert report["vocab_coverage"] < 1.0
+
+    # CTC feasibility helpers
+    assert ds.min_ctc_steps([1, 1, 2]) == 4
+    assert ds.min_ctc_steps([1, 2, 1]) == 3
+    assert ds.is_ctc_feasible([1, 1, 2], 4) is True
+    assert ds.is_ctc_feasible([1, 1, 2], 3) is False
+
+    # Sampling weights
+    weights = ds.compute_dataset_sampling_weights({"a": 100, "b": 400}, alpha=0.5)
+    assert sum(weights.values()) == pytest.approx(1.0)
+    assert weights["b"] == pytest.approx(2.0 * weights["a"])
+    assert ds.compute_dataset_sampling_weights({}) == {}
+    assert ds.compute_dataset_sampling_weights({"a": 0}) == {"a": 0.0}
+
+    # verify_zero_leakage passes on disjoint splits
+    def _rec(rid: str, wid: str, val: int) -> dict:
+        return {"id": rid, "writer_id": wid, "text": "x", "image": np.full((8, 16), val, dtype=np.uint8)}
+
+    tr = [_rec("t1", "w1", 10)]
+    va = [_rec("v1", "w2", 20)]
+    te = [_rec("e1", "w3", 30)]
+    ok_res = ds.verify_zero_leakage(tr, va, te, check_image_hash=True)
+    assert ok_res["ok"] is True
+
+    # Writer overlap raises
+    with pytest.raises(ValueError, match="Writer ID leakage"):
+        ds.verify_zero_leakage(tr, [_rec("v1", "w1", 20)], te, check_image_hash=True)
+
+    # Image SHA-256 overlap raises even with distinct writers
+    with pytest.raises(ValueError, match="Image SHA-256 leakage"):
+        ds.verify_zero_leakage(tr, [_rec("v1", "w2", 10)], te, check_image_hash=True)
+
+
+def test_conformer_v3_forward_backward_mask_and_onnx_trace():
+    torch = pytest.importorskip("torch")
+    htr = _load_train_htr()
+    model_cls, onnx_cls = htr._get_v3_model_classes()
+
+    model = model_cls(
+        num_classes=htr.NUM_CLASSES,
+        d_model=64,
+        nhead=4,
+        num_layers=2,
+        dim_feedforward=128,
+        conv_kernel_size=7,
+        dropout=0.1,
+        drop_path=0.1,
+        target_height=64,
+    )
+    model.train()
+    x = torch.randn(3, 1, 64, 128)
+    kpm = torch.zeros(3, 32, dtype=torch.bool)
+    kpm[1, 20:] = True
+    kpm[2, :] = True  # all-padded row must not produce NaN
+
+    logits, aux_logits = model(x, key_padding_mask=kpm, return_aux=True)
+    assert logits.shape == (32, 3, htr.NUM_CLASSES)
+    assert aux_logits.shape == (32, 3, htr.NUM_CLASSES)
+    assert torch.isfinite(logits).all()
+    assert torch.isfinite(aux_logits).all()
+
+    loss = logits.pow(2).mean() + 0.3 * aux_logits.pow(2).mean()
+    loss.backward()
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+    model.eval()
+    wrapped_t1 = onnx_cls(model, temperature=1.0).eval()
+    wrapped_t2 = onnx_cls(model, temperature=2.0).eval()
+    with torch.no_grad():
+        sample = torch.randn(1, 1, 64, 128)
+        p1 = wrapped_t1(sample)
+        p2 = wrapped_t2(sample)
+        assert torch.allclose(p1.sum(dim=-1), torch.ones_like(p1.sum(dim=-1)), atol=1e-5)
+        assert torch.allclose(p2.sum(dim=-1), torch.ones_like(p2.sum(dim=-1)), atol=1e-5)
+        # Higher temperature flattens peak probabilities
+        assert float(p2.max().item()) < float(p1.max().item())
+
+        traced = torch.jit.trace(wrapped_t1, sample)
+        for w in (128, 256, 512):
+            inp = torch.randn(1, 1, 64, w)
+            eager_out = wrapped_t1(inp)
+            trace_out = traced(inp)
+            assert trace_out.shape == (w // 4, 1, htr.NUM_CLASSES)
+            assert torch.allclose(eager_out, trace_out, atol=1e-5)
+
+
+def test_train_htr_v3_sampler_ema_temperature_and_parse_args():
+    torch = pytest.importorskip("torch")
+    htr = _load_train_htr()
+
+    # BucketBatchSampler covers all indices and changes order by epoch
+    sampler = htr.BucketBatchSampler(widths=[50, 52, 200, 210, 120, 125, 400, 405], batch_size=2, seed=11)
+    assert len(sampler) == 4
+    sampler.set_epoch(0)
+    batches_e0 = list(sampler)
+    sampler.set_epoch(1)
+    batches_e1 = list(sampler)
+    assert sorted(i for b in batches_e0 for i in b) == list(range(8))
+    assert sorted(i for b in batches_e1 for i in b) == list(range(8))
+    assert batches_e0 != batches_e1
+
+    # Warmup-scaled _EMA
+    lin = torch.nn.Linear(4, 2)
+    with torch.no_grad():
+        lin.weight.zero_()
+        lin.bias.zero_()
+    ema = htr._EMA(lin, decay=0.999)
+    with torch.no_grad():
+        lin.weight.fill_(10.0)
+    ema.update(lin)
+    expected_decay = 2.0 / 11.0
+    assert torch.allclose(ema.shadow.weight, torch.full_like(lin.weight, 10.0 * (1.0 - expected_decay)), atol=1e-5)
+
+    # calibrate_temperature runs and returns bounded float
+    model_cls, _ = htr._get_v3_model_classes()
+    tiny_model = model_cls(
+        num_classes=htr.NUM_CLASSES, d_model=32, nhead=4, num_layers=1, dim_feedforward=64, conv_kernel_size=5
+    ).eval()
+    batch = (
+        torch.randn(2, 1, 64, 128),
+        torch.tensor([1, 2, 3, 4], dtype=torch.long),
+        torch.tensor([32, 32], dtype=torch.long),
+        torch.tensor([2, 2], dtype=torch.long),
+        ["ab", "cd"],
+        torch.zeros(2, 32, dtype=torch.bool),
+    )
+    temp = htr.calibrate_temperature(tiny_model, [batch], torch.device("cpu"), min_temp=0.5, max_temp=3.0)
+    assert 0.5 <= temp <= 3.0
+
+    # parse_args preserves v2 defaults and supports v3 flags
+    v2_args = htr.parse_args([])
+    assert v2_args.arch == "hybrid_cnn_transformer_ctc"
+    assert htr._resolve_target_height(v2_args) == 48
+
+    v3_args = htr.parse_args([
+        "--arch", "conformer_ctc",
+        "--datasets", "iam,gnhk",
+        "--augment-v3",
+        "--bucket-batching",
+        "--calibrate-temp",
+        "--interctc-weight", "0.25",
+        "--word-crop-prob", "0.2",
+    ])
+    assert v3_args.arch == "conformer_ctc"
+    assert htr._resolve_target_height(v3_args) == 64
+    assert v3_args.augment_v3 is True
+    assert v3_args.bucket_batching is True
+    assert v3_args.calibrate_temp is True
+    assert v3_args.interctc_weight == pytest.approx(0.25)
+    assert v3_args.word_crop_prob == pytest.approx(0.2)
+
+
+def test_train_trocr_pure_python_helpers():
+    trocr = _load_train_trocr()
+    args = trocr.parse_args(["--datasets", "IAM, gnhk", "--epochs", "5", "--bf16", "--augment-v3"])
+    assert args.epochs == 5
+    assert args.bf16 is True
+    assert args.augment_v3 is True
+    assert trocr.parse_dataset_list(args.datasets) == ["iam", "gnhk"]
+    assert trocr.normalize_target_text("  cafe\u0301 note  ") == "caf\u00e9 note"
+    assert trocr.cap_records([1, 2, 3, 4], 2) == [1, 2]
+    assert trocr.cap_records([1, 2, 3, 4], 0) == [1, 2, 3, 4]
+
+
+def test_ctc_prefix_beam_search_and_spans():
+    from htr_pipeline.reader.ctc import ctc_best_path_with_spans, ctc_prefix_beam_search
+
+    chars = list("ab ")
+    c2i = {c: i + 1 for i, c in enumerate(chars)}
+    # Multi-word sequence with repeated char separated by blank: "aab b"
+    seq = [0, c2i["a"], 0, c2i["a"], c2i["a"], c2i["b"], c2i[" "], c2i["b"], 0]
+    probs = _make_one_hot_ctc(seq, chars, peak=0.92)
+    logits = np.log(np.clip(probs, 1e-8, 1.0)) * 2.0
+
+    text_p, conf_p = ctc_prefix_beam_search(probs, chars, beam_width=8)[0]
+    text_l, conf_l = ctc_prefix_beam_search(logits, chars, beam_width=8)[0]
+    assert text_p == "aab b"
+    assert text_l == "aab b"
+    assert conf_p is not None and 0.0 < conf_p <= 1.0
+    assert conf_l is not None and 0.0 < conf_l <= 1.0
+
+    # Long sequence stability (many blank frames trigger fast path)
+    long_seq = [0] * 120 + [c2i["a"], 0, c2i["b"], c2i[" "]] * 6 + [0] * 80
+    long_probs = _make_one_hot_ctc(long_seq, chars, peak=0.998)
+    long_probs = long_probs / long_probs.sum(axis=-1, keepdims=True)
+    long_text, long_conf = ctc_prefix_beam_search(long_probs, chars, beam_width=6)[0]
+    assert long_text.strip() == " ".join(["ab"] * 6)
+    assert long_conf is not None and 0.0 < long_conf <= 1.0
+
+    # Edge cases: zero timesteps & degenerate classes
+    assert ctc_prefix_beam_search(np.zeros((0, 1, 4)), chars, beam_width=0) == [("", None)]
+    assert ctc_prefix_beam_search(np.ones((4, 1, 1)), chars, beam_width=1) == [("", None)]
+
+    # Span decoding
+    full_text, line_conf, spans = ctc_best_path_with_spans(probs, chars)[0]
+    assert full_text == "aab b"
+    assert line_conf == pytest.approx(0.92)
+    assert len(spans) == 2
+    assert spans[0][0] == "aab" and spans[0][2] == 1 and spans[0][3] == 6
+    assert spans[1][0] == "b" and spans[1][2] == 7 and spans[1][3] == 8
+    assert ctc_best_path_with_spans(np.zeros((0, 1, 4)), chars) == [("", None, [])]
+
+
+def test_reader_read_prefix_beam_search_and_target_height(monkeypatch):
+    import htr_pipeline.reader as reader_mod
+
+    chars = list("hi there")
+    c2i = {c: i + 1 for i, c in enumerate(chars)}
+    seq = [0, c2i["h"], c2i["i"], 0]
+    probs = _make_one_hot_ctc(seq, chars, peak=0.95).astype(np.float32)
+
+    seen_heights: list[int] = []
+
+    class FakeSession:
+        def run(self, *_args):
+            return [probs]
+
+    def fake_transform(img, target_height=48):
+        seen_heights.append(target_height)
+        return np.zeros((target_height, 32), dtype=np.float32)
+
+    monkeypatch.setattr(reader_mod, "_load_model", lambda use_gpu=None: (FakeSession(), chars))
+    monkeypatch.setattr(reader_mod, "_load_model_meta", lambda use_gpu=None: {"chars": chars, "input_height": 64})
+    monkeypatch.setattr(reader_mod, "transform", fake_transform)
+
+    img = np.full((40, 120), 255, dtype=np.uint8)
+    out_meta_h = reader_mod.read(img, "prefix_beam_search", beam_width=6)
+    assert out_meta_h == "hi"
+    assert seen_heights[-1] == 64
+
+    out_override_h = reader_mod.read(img, "prefix_beam_search", target_height=56, beam_width=6)
+    assert out_override_h == "hi"
+    assert seen_heights[-1] == 56
+
+
+def test_crnn_input_height_forwarding_and_line_granularity(monkeypatch):
+    import htr_pipeline.reader.ctc  # noqa: F401
+
+    chars = list("helo wrd")
+    c2i = {c: i + 1 for i, c in enumerate(chars)}
+    seq: list[int] = []
+    for ch in "hello world":
+        idx = c2i[ch]
+        if seq and seq[-1] == idx:
+            seq.append(0)
+        seq.append(idx)
+    probs = _make_one_hot_ctc(seq, chars, peak=0.93).astype(np.float32)
+
+    # 1. Line-mode CRNNEngine with target_height-aware transform
+    call_count = 0
+    seen_heights: list[int] = []
+
+    class FakeSession:
+        def run(self, *_args):
+            nonlocal call_count
+            call_count += 1
+            return [probs]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    def transform_with_height(img, target_height=48):
+        seen_heights.append(target_height)
+        return np.zeros((target_height, 64), dtype=np.float32)
+
+    fake_reader = types.SimpleNamespace(
+        _load_model=lambda use_gpu=None: (FakeSession(), chars),
+        _load_model_meta=lambda use_gpu=None: {
+            "chars": chars,
+            "architecture": "conformer_ctc",
+            "version": "3.0",
+            "input_height": 64,
+            "granularity": "line",
+            "temperature": 1.25,
+        },
+        transform=transform_with_height,
+        read=lambda img, dec, tree=None: "UNUSED",
+    )
+    monkeypatch.setitem(sys.modules, "htr_pipeline.reader", fake_reader)
+
+    assert CRNNEngine.case_aware is False
+    eng = CRNNEngine(decoder="best_path")
+    eng._load()
+    assert eng.granularity == "line"
+    assert eng.input_height == 64
+    assert eng.temperature == pytest.approx(1.25)
+    assert eng.case_aware is True
+    assert CRNNEngine.case_aware is False
+
+    summary = eng.vocab_summary()
+    assert summary["granularity"] == "line"
+    assert summary["temperature"] == pytest.approx(1.25)
+
+    prep = _sample_page()
+    lines = _sample_line(prep)
+    lx0, ly0, lx1, ly1 = lines[0].box
+
+    hyp_bp = eng.read(prep, lines)[0]
+    assert call_count == 1  # single forward pass per line
+    assert seen_heights == [64]
+    assert hyp_bp.text == "hello world"
+    assert [t.text for t in hyp_bp.tokens] == ["hello", "world"]
+    for tok in hyp_bp.tokens:
+        tx0, ty0, tx1, ty1 = tok.box
+        assert lx0 <= tx0 < tx1 <= lx1
+        assert ly0 <= ty0 < ty1 <= ly1
+
+    # Switch to prefix_beam_search in line mode
+    eng.decoder = "prefix_beam_search"
+    call_count = 0
+    hyp_pbs = eng.read(prep, lines)[0]
+    assert call_count == 1
+    assert hyp_pbs.text == "hello world"
+    assert [t.text for t in hyp_pbs.tokens] == ["hello", "world"]
+    for tok in hyp_pbs.tokens:
+        tx0, ty0, tx1, ty1 = tok.box
+        assert lx0 <= tx0 < tx1 <= lx1
+        assert ly0 <= ty0 < ty1 <= ly1
+
+    # compare_decoders returns all three decoders
+    cmp_res = eng.compare_decoders(np.full((48, 160), 200, dtype=np.uint8))
+    assert set(cmp_res.keys()) == {"best_path", "word_beam_search", "prefix_beam_search"}
+    assert cmp_res["prefix_beam_search"]["text"] == "hello world"
+
+    # 2. Legacy 1-arg transform lambda still works without TypeError
+    eng._transform = lambda img: np.zeros((64, 64), dtype=np.float32)
+    hyp_legacy_tf = eng.read(prep, lines)[0]
+    assert hyp_legacy_tf.text == "hello world"
+
+
+def test_v3_a100_colab_notebook_is_valid_nbformat_v4():
+    assert V3_NOTEBOOK_PATH.is_file(), f"Missing notebook: {V3_NOTEBOOK_PATH}"
+    data = json.loads(V3_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    assert data.get("nbformat") == 4
+    assert data.get("nbformat_minor", 0) >= 4
+    cells = data.get("cells", [])
+    assert len(cells) >= 7
+    joined = "\n".join("".join(c.get("source", [])) for c in cells)
+    for expected in (
+        "conformer_ctc",
+        "htr_datasets",
+        "pyarrow>=19.0.0,<24",
+        "OCR-LLM-Models/htr_v3",
+        "train_trocr.py",
+        "ctc_prefix_beam_search",
+        "benchmark_report_v3.json",
+        "htr_v3_bundle.zip",
+        "verify_zero_leakage",
+        "generate_hard_ascii_benchmark",
+    ):
+        assert expected in joined, f"Expected {expected!r} in v3 A100 Colab notebook"

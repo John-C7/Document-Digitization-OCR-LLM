@@ -183,3 +183,42 @@ Section 21 classifications for audited items:
 - **Upgraded architecture (`models/train_htr.py`):** Replaced with a Hybrid Residual-CNN + Squeeze-and-Excitation + Pre-Norm Transformer-CTC model (`d_model=256`, `nhead=8`, 4 layers, `dim_feedforward=1024`, height `48 -> 1`, width stride `4x`), full 95-char printable ASCII vocabulary, writer-disjoint splits, handwriting-safe augmentations, `AdamW`/`OneCycleLR`/AMP/EMA/early-stopping, opset-17 ONNX export with softmax wrapper matching `HTRPipeline` CTC decoders, optional INT8 dynamic quantization, and versioned `reader.json` metadata.
 - **Backwards-compatible engine upgrades:** `HTRPipeline` exposes `_load_model_meta()` and `CRNNEngine` sets instance `self.case_aware` dynamically when a mixed-case `reader.json` is loaded (legacy 42-symbol models remain `case_aware=False`; class attribute `CRNNEngine.case_aware` stays `False`). An optional lazy-loaded `TrOCREngine` (`microsoft/trocr-base-handwritten`) is registered in `engines._ALL` without changing default `ENGINES` or `DEFAULT_WEIGHTS`.
 - **Evaluation status (no GPU locally):** Training and held-out test benchmarking are packaged in `notebooks/train_modern_htr_colab.ipynb` (for Google Colab T4/L4/A100 GPUs). **No accuracy numbers are claimed or fabricated here**; measured CER, WER, latency, and model-size comparisons (legacy CRNN vs. Hybrid CNN-Transformer-CTC FP32/INT8 vs. TrOCR) will be recorded after executing the Colab benchmark and running `make eval` locally.
+
+## HTR v3 Conformer-CTC Architecture, Anti-Overfitting Design & A100 Benchmark Plan (2026-12-23)
+
+HTR v3 upgrades the model, data pipeline, decoding, and A100 training workflow in parallel with the live v2 T4 run (`notebooks/train_modern_htr_colab.ipynb` and `OCR-LLM-Models/htr_v2` remain untouched). All v3 training and benchmarking run in the isolated `OCR-LLM-Models/htr_v3` workspace via `notebooks/train_htr_v3_a100_colab.ipynb`.
+
+### Architectural upgrades (`models/train_htr.py`, `--arch conformer_ctc`, `version: "3.0"`)
+- **Higher vertical resolution (`H=64`):** `V3_TARGET_HEIGHT = 64` preserves finer ascender, descender, and punctuation strokes (`64 -> 32 -> 16 -> 8 -> 4` height, `4x` width stride, `128 * 4 -> d_model` linear projection with `LayerNorm`).
+- **`GroupNorm` residual CNN stem (`ConformerResBlock`):** Replaces `BatchNorm2d` with `GroupNorm` + SE + `Dropout2d` to stabilize variable-width bucketed batches and mixed-precision training.
+- **RoPE Conformer encoder (`ConformerBlock`):** Macaron-style `FFN/2 + RoPEMultiheadSelfAttention + ConformerConvModule + FFN/2 + LayerNorm` (`d_model=320`, `nhead=8`, `num_layers=6`, `dim_feedforward=1280`, `conv_kernel_size=15` in the A100 recipe). Uses `F.scaled_dot_product_attention` with `key_padding_mask` during training/eval and switches to explicit `MatMul + Softmax` with precomputed RoPE `cos_cached`/`sin_cached` slices in ONNX export mode (`opset_version=17`, dynamic batch & width).
+- **Regularization & training stability:** Train-only `SpecAugment1D` (time and feature masking), linear-schedule `DropPath` (`0.15`), midpoint InterCTC auxiliary loss (`interctc_weight=0.3`), `BucketBatchSampler` (width-bucketed batches with per-epoch jitter), linear-warmup cosine LR with cooldown, warmup-scaled `_EMA` decay (`min(decay, (1 + step) / (10 + step))`), and CTC feasibility filtering (`min_ctc_steps` / `is_ctc_feasible`).
+- **Confidence calibration (`calibrate_temperature()`):** Optimizes scalar softmax temperature `T` in `[0.5, 3.0]` on validation CTC NLL (coarse grid + golden-section search) and bakes it into `ConformerHTRForONNX` and `reader.json`.
+
+### Multi-dataset & anti-overfitting design (`models/htr_datasets.py`, `models/train_trocr.py`)
+- **Dataset adapters & balancing:** Normalized loaders for `Teklia/IAM-line` (`load_iam_hf`), `bhavya777/GNHK-dataset` (`load_gnhk_hf`), `staghado/Bentham` (`load_bentham_hf`), and optional `Teklia/RIMES-2011-line` (`load_rimes_hf`) with graceful fallback and writer-disjoint splitting, paired with $\sqrt{N}$ power-balanced sampling weights (`compute_dataset_sampling_weights(counts, alpha=0.5)`).
+- **Synthetic & stress-test coverage:** `SyntheticHandwritingDataset` renders diverse OFL handwriting fonts onto textured/ruled/shaded paper at `H=64`; `generate_hard_ascii_benchmark(n=200, seed=12345, target_height=64)` creates a deterministic held-out stress set covering dates, currency, percentages, emails, reference codes, punctuation, arithmetic, alphanumeric codes, and printable symbols.
+- **Realistic paper/camera augmentations (`augment_handwriting_v3`):** Adds optional faint ruled/grid paper, horizontal stretch, rotation/shear, smooth elastic/grid distortion, perspective jitter, margin jitter, linear/radial illumination shadows, contrast/brightness/gamma jitter, morphological ink thickness jitter, blur/noise, and JPEG compression — all geometric warps use `cv2.BORDER_REPLICATE` to avoid artificial white-border cues.
+- **Data hygiene & zero leakage:** `audit_typography()` reports vocabulary coverage, OOV characters, and spaced-punctuation artifacts read-only; `verify_zero_leakage()` asserts zero writer-ID and zero image SHA-256 overlap across train/val/test splits before training begins.
+- **Two-stage curriculum & Track B:**
+  - *Ablation (`v3-iam-only`):* `conformer_ctc` trained on IAM only (40 epochs) to isolate architecture gains from extra data.
+  - *Stage 1 (`v3-multi-stage1`):* Multi-dataset pretraining (IAM + GNHK + Bentham + RIMES + 60k synthetic, 25 epochs, `lr=1e-3`).
+  - *Stage 2 (`v3-multi-stage2`):* Real English fine-tuning initialized via `--init-weights` from Stage 1 (IAM + GNHK + Bentham + 5k synthetic, `--word-crop-prob 0.15`, 40 epochs, `lr=1.5e-4`, 5-epoch cooldown).
+  - *Optional Track B (`models/train_trocr.py`):* Gated fine-tuning of `microsoft/trocr-base-handwritten` on IAM + GNHK with `--bf16`, label smoothing (`0.1`), and `--augment-v3`.
+
+### Runtime integration (Phase 2)
+- **`HTRPipeline`:** Forwards model `input_height` from `reader.json` (`48` for legacy/v2, `64` for v3) into image preprocessing.
+- **CTC decoding (`htr_pipeline.reader.ctc`):** Adds `ctc_prefix_beam_search` and `ctc_best_path_with_spans` alongside greedy `ctc_best_path`.
+- **`CRNNEngine`:** Supports `granularity="line"` mode for full-line v3 Conformer-CTC inference while preserving legacy word-level mode and keeping the class attribute `CRNNEngine.case_aware = False`.
+
+### Pending GPU benchmarks (zero fabricated metrics)
+
+All entries below are **Pending GPU run completion**. Exact measured values will be populated directly from `benchmark_report.json` (v2 T4), `benchmark_report_v3.json` (v3 A100), and local `make eval`.
+
+| Model / Variant | Input H | Decoder | IAM Test (2,915 lines) CER / WER | GNHK Test (writer-disjoint) CER / WER | Hard-ASCII (200) CER / WER | Size (MB) / CPU ms/line |
+|---|---|---|---|---|---|---|
+| v2 T4 `hybrid_cnn_transformer_ctc` (FP32) | 48 | greedy | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| v3 A100 `v3-iam-only` (`conformer_ctc`, FP32) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| v3 A100 `v3-multi-stage2` (`conformer_ctc`, FP32) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| v3 A100 `v3-multi-stage2` (`conformer_ctc`, INT8) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| Optional Track B `trocr_v3` (fine-tuned) | ViT | beam/greedy | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |

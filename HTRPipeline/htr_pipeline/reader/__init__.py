@@ -12,7 +12,13 @@ import onnxruntime as ort
 
 from ..model_files import model_path
 
-from .ctc import ctc_best_path, ctc_single_word_beam_search, PrefixTree
+from .ctc import (
+    PrefixTree,
+    ctc_best_path,
+    ctc_best_path_with_spans as ctc_best_path_with_spans,
+    ctc_prefix_beam_search,
+    ctc_single_word_beam_search,
+)
 
 _GPU_PROVIDERS = (
     'CUDAExecutionProvider',
@@ -132,18 +138,37 @@ def transform(img: np.ndarray, target_height: int = 48) -> np.ndarray:
 
 
 
-def read(img: np.ndarray, decoder: str, prefix_tree: Optional[PrefixTree] = None) -> str:
+def read(
+    img: np.ndarray,
+    decoder: str,
+    prefix_tree: Optional[PrefixTree] = None,
+    *,
+    target_height: Optional[int] = None,
+    beam_width: int = 10,
+) -> str:
     """Recognizes text in image."""
-    img = transform(img)
-    img = img[None, None].astype(np.float32)
     session, chars = _load_model()
+    if target_height is not None:
+        resolved_height = int(target_height)
+    else:
+        try:
+            resolved_height = int(_load_model_meta().get('input_height', 48) or 48)
+        except Exception:
+            resolved_height = 48
+
+    img = transform(img, target_height=resolved_height)
+    img = img[None, None].astype(np.float32)
     outputs = session.run(None, {'input': img})
 
     if decoder == 'best_path':
         text = ctc_best_path(outputs[0], chars)[0]
     elif decoder == 'word_beam_search':
         text = ctc_single_word_beam_search(outputs[0], chars, 25, prefix_tree)[0]
+    elif decoder == 'prefix_beam_search':
+        text = ctc_prefix_beam_search(outputs[0], chars, beam_width=beam_width)[0][0]
     else:
-        raise Exception('Unknown decoder. Available: "best_path" and "word_beam_search".')
+        raise Exception(
+            'Unknown decoder. Available: "best_path", "word_beam_search", and "prefix_beam_search".'
+        )
 
     return text

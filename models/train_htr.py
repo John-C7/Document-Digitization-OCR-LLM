@@ -1819,6 +1819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             architecture=arch_name,
             version=arch_version,
             temperature=export_temp,
+            granularity="line" if is_v3 else None,
         )
         print(f"Exported ONNX and metadata to {args.output_dir}: {meta}")
         return 0
@@ -2095,6 +2096,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         architecture=arch_name,
         version=arch_version,
         temperature=calibrated_temp,
+        granularity="line" if is_v3 else None,
     )
     if args.run_name:
         meta["run_name"] = args.run_name

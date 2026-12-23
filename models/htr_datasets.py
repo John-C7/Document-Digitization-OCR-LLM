@@ -703,7 +703,7 @@ _COMMON_WORDS = (
 
 _DOMAINS = ("example.com", "acme.org", "docs.io", "mail.net", "clinic.org", "corp.co")
 _NAMES = ("alice", "brian", "claire", "david", "elena", "frank", "grace", "henry", "iris", "john")
-_CURRENCIES = ("$", "€", "£")
+_CURRENCIES = ("$", "USD ", "EUR ", "GBP ")
 _REF_PREFIXES = ("INV", "PO", "ORD", "REF", "DOC", "TXN", "CASE", "ID")
 _HARD_PUNCT_SNIPPETS = (
     "(#1)", "[OK]", "{v2}", "A/B", "x+y=z", "100%", "a&b", "Q&A", "c@d", "n*2",

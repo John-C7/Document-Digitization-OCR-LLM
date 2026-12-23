@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
+import re
 import unicodedata
 from pathlib import Path
 
@@ -50,16 +52,20 @@ class CRNNEngine(Engine):
         *,
         lexicon_path: Path | None = None,
         use_gpu: bool | None = None,
+        beam_width: int = 10,
     ) -> None:
         super().__init__()
         self.decoder = decoder
         self.lexicon_path = Path(lexicon_path) if lexicon_path is not None else None
         self.use_gpu = use_gpu
+        self.beam_width: int = int(beam_width)
         self.model_hash: str | None = None
         self.providers: list[str] = []
         self.architecture: str = "crnn_ctc"
         self.model_version: str = "1.2"
         self.input_height: int = 48
+        self.granularity: str = "word"
+        self.temperature: float | None = None
         self._meta: dict = {}
         self._tree = None
         self._read_word = None
@@ -101,6 +107,19 @@ class CRNNEngine(Engine):
             self.input_height = int(self._meta.get("input_height") or 48)
         except (TypeError, ValueError):
             self.input_height = 48
+
+        raw_granularity = str(self._meta.get("granularity") or "word").strip().lower()
+        self.granularity = "line" if raw_granularity == "line" else "word"
+
+        raw_temp = self._meta.get("temperature")
+        if raw_temp is not None and not isinstance(raw_temp, bool):
+            try:
+                parsed_temp = float(raw_temp)
+                self.temperature = parsed_temp if math.isfinite(parsed_temp) else None
+            except (TypeError, ValueError):
+                self.temperature = None
+        else:
+            self.temperature = None
 
         sha_fn = getattr(reader_mod, "model_sha256", None)
         self.model_hash = sha_fn() if callable(sha_fn) else None
@@ -155,6 +174,8 @@ class CRNNEngine(Engine):
             "architecture": self.architecture,
             "version": self.model_version,
             "input_height": self.input_height,
+            "granularity": self.granularity,
+            "temperature": self.temperature,
             "has_lowercase": any(c.islower() for c in self._chars),
             "has_uppercase": any(c.isupper() for c in self._chars),
             "has_digits": any(c.isdigit() for c in self._chars),
@@ -164,6 +185,20 @@ class CRNNEngine(Engine):
             "decoder": self.decoder,
             "providers": list(self.providers),
         }
+
+    def _call_transform(self, img: np.ndarray) -> np.ndarray:
+        """Call ``self._transform`` forwarding ``target_height`` when supported."""
+        try:
+            params = inspect.signature(self._transform).parameters
+            accepts_target_height = (
+                "target_height" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_target_height = False
+        if accepts_target_height:
+            return self._transform(img, target_height=self.input_height)
+        return self._transform(img)
 
     def _valid_word_crop(self, word: np.ndarray | None, *, warn: bool = True) -> bool:
         if word is None or word.size == 0 or word.ndim < 2:
@@ -180,9 +215,13 @@ class CRNNEngine(Engine):
         if not _validated and not self._valid_word_crop(word):
             return "", None
         if self._session is not None and self._transform is not None and self._read_word is self._default_read:
-            from htr_pipeline.reader.ctc import ctc_best_path_with_conf, ctc_single_word_beam_search
+            from htr_pipeline.reader.ctc import (
+                ctc_best_path_with_conf,
+                ctc_prefix_beam_search,
+                ctc_single_word_beam_search,
+            )
 
-            img = self._transform(word)[None, None].astype(np.float32)
+            img = self._call_transform(word)[None, None].astype(np.float32)
             probs = self._session.run(None, {"input": img})[0]
             if self.decoder == "best_path":
                 text, conf = ctc_best_path_with_conf(probs, self._chars)[0]
@@ -190,27 +229,109 @@ class CRNNEngine(Engine):
             if self.decoder == "word_beam_search":
                 text = ctc_single_word_beam_search(probs, self._chars, 25, self._tree)[0]
                 return unicodedata.normalize("NFC", text.strip()), None
+            if self.decoder == "prefix_beam_search":
+                text, conf = ctc_prefix_beam_search(probs, self._chars, beam_width=self.beam_width)[0]
+                return unicodedata.normalize("NFC", text.strip()), conf
             raise ValueError(f"Unknown CRNN decoder: {self.decoder!r}")
         text = self._read_word(word, self.decoder, self._tree)
         return unicodedata.normalize("NFC", text.strip()), None
 
+    def _infer_line(
+        self,
+        crop: np.ndarray,
+        line_box: tuple[int, int, int, int],
+    ) -> tuple[str, float | None, list[Token]]:
+        """Recognize an entire line crop in a single forward pass with proportional word boxes."""
+        if crop is None or crop.size == 0 or crop.ndim < 2:
+            return "", None, []
+        h, w = crop.shape[0], crop.shape[1]
+        if h <= _MIN_WORD_DIM or w <= _MIN_WORD_DIM:
+            return "", None, []
+
+        lx0, ly0, lx1, ly1 = line_box
+        bx0, bx1 = min(int(lx0), int(lx1)), max(int(lx0), int(lx1))
+        by0, by1 = min(int(ly0), int(ly1)), max(int(ly0), int(ly1))
+        by1 = max(by0 + 1, by1)
+        line_w = max(1, bx1 - bx0)
+
+        def _proportional_tokens(text: str, conf: float | None) -> list[Token]:
+            total_chars = max(1, len(text))
+            toks: list[Token] = []
+            for m in re.finditer(r"\S+", text):
+                word = m.group(0)
+                wx0 = min(bx0 + int(line_w * (m.start() / total_chars)), max(bx0, bx0 + line_w - 1))
+                wx1 = min(bx0 + line_w, max(wx0 + 1, bx0 + int(line_w * (m.end() / total_chars))))
+                toks.append(Token(word, conf, (wx0, by0, wx1, by1)))
+            return toks
+
+        if self._session is not None and self._transform is not None and self._read_word is self._default_read:
+            from htr_pipeline.reader.ctc import (
+                ctc_best_path_with_spans,
+                ctc_prefix_beam_search,
+            )
+
+            img = self._call_transform(crop)[None, None].astype(np.float32)
+            probs = self._session.run(None, {"input": img})[0]
+            total_t = max(1, int(probs.shape[0]))
+
+            if self.decoder in ("best_path", "word_beam_search"):
+                _raw_text, line_conf, spans = ctc_best_path_with_spans(probs, self._chars)[0]
+                tokens: list[Token] = []
+                for word, word_conf, start_t, end_t in spans:
+                    norm_word = unicodedata.normalize("NFC", word.strip())
+                    if not norm_word:
+                        continue
+                    wx0 = min(bx0 + int(line_w * (start_t / total_t)), max(bx0, bx0 + line_w - 1))
+                    wx1 = min(bx0 + line_w, max(wx0 + 1, bx0 + int(line_w * (end_t / total_t))))
+                    tokens.append(Token(norm_word, word_conf, (wx0, by0, wx1, by1)))
+                text = " ".join(t.text for t in tokens)
+                if not tokens:
+                    return "", None, []
+                return text, line_conf, tokens
+
+            if self.decoder == "prefix_beam_search":
+                raw_text, line_conf = ctc_prefix_beam_search(
+                    probs, self._chars, beam_width=self.beam_width
+                )[0]
+                text = unicodedata.normalize("NFC", raw_text.strip())
+                if not text:
+                    return "", None, []
+                tokens = _proportional_tokens(text, line_conf)
+                return " ".join(t.text for t in tokens), line_conf, tokens
+
+            raise ValueError(f"Unknown CRNN decoder: {self.decoder!r}")
+
+        raw_text = self._read_word(crop, self.decoder, self._tree)
+        text = unicodedata.normalize("NFC", raw_text.strip())
+        if not text:
+            return "", None, []
+        tokens = _proportional_tokens(text, None)
+        return " ".join(t.text for t in tokens), None, tokens
+
     def compare_decoders(self, word: np.ndarray, *, prefix_tree=None) -> dict[str, dict]:
-        """Run both greedy best-path and word beam search on a single word crop."""
+        """Run greedy best-path, word beam search, and prefix beam search on a single crop."""
         if self._session is None or self._transform is None or not self._valid_word_crop(word):
             return {
                 "best_path": {"text": None, "conf": None},
                 "word_beam_search": {"text": None, "conf": None},
+                "prefix_beam_search": {"text": None, "conf": None},
             }
-        from htr_pipeline.reader.ctc import ctc_best_path_with_conf, ctc_single_word_beam_search
+        from htr_pipeline.reader.ctc import (
+            ctc_best_path_with_conf,
+            ctc_prefix_beam_search,
+            ctc_single_word_beam_search,
+        )
 
         tree = prefix_tree if prefix_tree is not None else self._ensure_prefix_tree()
-        img = self._transform(word)[None, None].astype(np.float32)
+        img = self._call_transform(word)[None, None].astype(np.float32)
         probs = self._session.run(None, {"input": img})[0]
         bp_text, bp_conf = ctc_best_path_with_conf(probs, self._chars)[0]
         bs_text = ctc_single_word_beam_search(probs, self._chars, 25, tree)[0]
+        pbs_text, pbs_conf = ctc_prefix_beam_search(probs, self._chars, beam_width=self.beam_width)[0]
         return {
             "best_path": {"text": unicodedata.normalize("NFC", bp_text.strip()), "conf": bp_conf},
             "word_beam_search": {"text": unicodedata.normalize("NFC", bs_text.strip()), "conf": None},
+            "prefix_beam_search": {"text": unicodedata.normalize("NFC", pbs_text.strip()), "conf": pbs_conf},
         }
 
     def detect_words(self, gray: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -223,6 +344,11 @@ class CRNNEngine(Engine):
         out = []
         page = prep.enhanced
         for line in lines:
+            if self.granularity == "line":
+                crop = crop_quad(page, np.asarray(line.quad), pad=4)
+                text, hyp_conf, tokens = self._infer_line(crop, line.box)
+                out.append(Hypothesis(self.name, text, hyp_conf, tokens))
+                continue
             words_with_boxes = [(w, box) for seg in line.segments for w, box in seg["words"]]
             tokens = []
             if words_with_boxes:
