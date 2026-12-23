@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 import json
 import math
 import os
@@ -325,6 +326,15 @@ def _require_torch():
     return torch, nn
 
 
+def _torch_load_checkpoint(path: Path, map_location: Any) -> Any:
+    """Load a full training checkpoint safely across PyTorch versions."""
+    import torch
+
+    if "weights_only" in inspect.signature(torch.load).parameters:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    return torch.load(path, map_location=map_location)
+
+
 def build_model_classes():
     """Define PyTorch nn.Module classes lazily so pure-Python helpers work without torch."""
     torch, nn = _require_torch()
@@ -613,17 +623,23 @@ def export_onnx_and_meta(
     onnx_path = output_dir / "reader.onnx"
     dummy = torch.randn(1, 1, TARGET_HEIGHT, 256, dtype=torch.float32)
 
+    onnx_export_kwargs: dict[str, Any] = {
+        "input_names": ["input"],
+        "output_names": ["output"],
+        "dynamic_axes": {
+            "input": {0: "batch", 3: "width"},
+            "output": {0: "time", 1: "batch"},
+        },
+        "opset_version": 17,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        onnx_export_kwargs["dynamo"] = False
+
     torch.onnx.export(
         wrapped,
         dummy,
         str(onnx_path),
-        input_names=["input"],
-        output_names=["output"],
-        dynamic_axes={
-            "input": {0: "batch", 3: "width"},
-            "output": {0: "time", 1: "batch"},
-        },
-        opset_version=17,
+        **onnx_export_kwargs,
     )
 
     # Verify ONNX Runtime parity on the dummy input.
@@ -714,8 +730,8 @@ def _evaluate(model: Any, loader: Any, criterion: Any, device: Any, *, use_amp: 
             target_lengths = target_lengths.to(device, non_blocking=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 logits = model(images)
-                log_probs = logits.log_softmax(dim=-1)
-                loss = criterion(log_probs, targets, input_lengths, target_lengths)
+            log_probs = logits.float().log_softmax(dim=-1)
+            loss = criterion(log_probs, targets, input_lengths, target_lengths)
             total_loss += float(loss.item())
             n_batches += 1
             pred_indices = logits.argmax(dim=-1).cpu().numpy()  # (T, B)
@@ -760,7 +776,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.export_only:
         if not args.resume or not args.resume.is_file():
             raise FileNotFoundError("--export-only requires a valid --resume checkpoint path")
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = _torch_load_checkpoint(args.resume, map_location=device)
         model.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
         meta = export_onnx_and_meta(
             model,
@@ -818,7 +834,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     last_ckpt_path = args.output_dir / "last_htr_v2.pt"
 
     if args.resume and args.resume.is_file():
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = _torch_load_checkpoint(args.resume, map_location=device)
         model.load_state_dict(ckpt["model_state_dict"])
         ema.shadow.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -843,14 +859,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 logits = model(images)
-                log_probs = logits.log_softmax(dim=-1)
-                loss = criterion(log_probs, targets, input_lengths, target_lengths)
+            log_probs = logits.float().log_softmax(dim=-1)
+            loss = criterion(log_probs, targets, input_lengths, target_lengths)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scale_before = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
-            scheduler.step()
+            if not scaler.is_enabled() or scaler.get_scale() >= scale_before:
+                scheduler.step()
             ema.update(model)
             train_loss += float(loss.item())
             n_batches += 1
@@ -901,7 +919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 break
 
     if ckpt_path.is_file():
-        best_ckpt = torch.load(ckpt_path, map_location=device)
+        best_ckpt = _torch_load_checkpoint(ckpt_path, map_location=device)
         ema.shadow.load_state_dict(best_ckpt["ema_state_dict"])
 
     test_loss, test_cer, test_wer = _evaluate(
