@@ -437,6 +437,7 @@ def _torch_load_checkpoint(path: Path, map_location: Any) -> Any:
 def build_model_classes():
     """Define PyTorch nn.Module classes lazily so pure-Python helpers work without torch."""
     torch, nn = _require_torch()
+    import torch.nn.functional as F
 
     class SEBlock(nn.Module):
         """Squeeze-and-Excitation channel attention."""
@@ -568,14 +569,48 @@ def build_model_classes():
             return self.head(seq)            # (T, B, num_classes)
 
     class ModernHTRForONNX(nn.Module):
-        """ONNX export wrapper emitting softmax probabilities (T, B, C) for HTRPipeline CTC."""
+        """ONNX export wrapper emitting softmax probabilities (T, B, C) for HTRPipeline CTC.
+
+        Replaces nn.MultiheadAttention's internal view/unflatten path with explicit
+        dynamic-shape QKV matmul attention using the exact same trained weights so
+        opset-17 ONNX export supports arbitrary dynamic batch sizes and line widths.
+        """
 
         def __init__(self, core: ModernHTRModel) -> None:
             super().__init__()
             self.core = core
 
+        @staticmethod
+        def _self_attn(sa: nn.MultiheadAttention, x: torch.Tensor) -> torch.Tensor:
+            t_len, bsz, d_model = x.shape
+            nhead = sa.num_heads
+            head_dim = d_model // nhead
+            qkv = F.linear(x, sa.in_proj_weight, sa.in_proj_bias)
+            qkv = qkv.reshape(t_len, bsz, 3, nhead, head_dim)
+            q = qkv[:, :, 0].permute(1, 2, 0, 3)  # (B, H, T, Dh)
+            k = qkv[:, :, 1].permute(1, 2, 0, 3)
+            v = qkv[:, :, 2].permute(1, 2, 0, 3)
+            attn = torch.matmul(q, k.transpose(-2, -1)) * (head_dim ** -0.5)
+            attn = torch.softmax(attn, dim=-1)
+            ctx = torch.matmul(attn, v).permute(2, 0, 1, 3).reshape(t_len, bsz, d_model)
+            return sa.out_proj(ctx)
+
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return torch.softmax(self.core(x), dim=-1)
+            feat = self.core.backbone(x)          # (B, D, 1, T)
+            feat = feat.squeeze(2).permute(2, 0, 1)  # (T, B, D)
+            seq = self.core.pos_enc(feat)
+            for layer in self.core.transformer.layers:
+                sa = layer.self_attn
+                if getattr(layer, "norm_first", True):
+                    seq = seq + self._self_attn(sa, layer.norm1(seq))
+                    seq = seq + layer.linear2(layer.activation(layer.linear1(layer.norm2(seq))))
+                else:
+                    seq = layer.norm1(seq + self._self_attn(sa, seq))
+                    seq = layer.norm2(seq + layer.linear2(layer.activation(layer.linear1(seq))))
+            if getattr(self.core.transformer, "norm", None) is not None:
+                seq = self.core.transformer.norm(seq)
+            seq = self.core.norm(seq)
+            return torch.softmax(self.core.head(seq), dim=-1)
 
     return SEBlock, ResBlock, PositionalEncoding1D, ModernHTRModel, ModernHTRForONNX
 
@@ -1415,18 +1450,32 @@ def export_onnx_and_meta(
         **onnx_export_kwargs,
     )
 
-    # Verify ONNX Runtime parity on the dummy input.
+    # Verify ONNX Runtime parity across multiple dynamic batch sizes and line widths.
     max_diff: float | None = None
+    ort_mod: Any = None
     try:
         import onnxruntime as ort
 
-        with torch.no_grad():
-            pt_out = wrapped(dummy).numpy()
-        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-        ort_out = sess.run(None, {"input": dummy.numpy()})[0]
-        max_diff = float(np.max(np.abs(pt_out - ort_out)))
-    except Exception as exc:
-        print(f"Warning: ONNX Runtime parity check skipped: {exc}")
+        ort_mod = ort
+    except ImportError as exc:
+        print(f"Warning: ONNX Runtime parity check skipped (onnxruntime not installed): {exc}")
+
+    if ort_mod is not None:
+        h = int(target_height)
+        test_shapes = [(1, 1, h, 256), (1, 1, h, 512), (2, 1, h, 384)]
+        sess = ort_mod.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        max_diff = 0.0
+        for shape in test_shapes:
+            test_in = torch.randn(*shape, dtype=torch.float32)
+            with torch.no_grad():
+                pt_out = wrapped(test_in).numpy()
+            ort_out = sess.run(None, {"input": test_in.numpy()})[0]
+            diff = float(np.max(np.abs(pt_out - ort_out)))
+            max_diff = max(max_diff, diff)
+            if diff > 1e-3:
+                raise RuntimeError(
+                    f"ONNX Runtime parity check failed for shape {shape}: max_abs_diff={diff:.6g} > 1e-3"
+                )
 
     int8_path: str | None = None
     if quantize:

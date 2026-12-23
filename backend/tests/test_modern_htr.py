@@ -162,6 +162,58 @@ def test_modern_htr_model_forward_and_onnx_wrapper():
             assert torch.allclose(row_sums, torch.ones_like(row_sums), atol=1e-5)
 
 
+def test_modern_htr_v2_onnx_wrapper_dynamic_shapes_and_parity():
+    torch = pytest.importorskip("torch")
+    htr = _load_train_htr()
+    model_cls, onnx_cls = htr._get_model_classes()
+    model = model_cls(num_classes=htr.NUM_CLASSES, d_model=64, nhead=4, num_layers=2, dim_feedforward=128)
+    model.eval()
+    wrapped = onnx_cls(model).eval()
+
+    shapes = [(1, 1, 48, 128), (1, 1, 48, 256), (1, 1, 48, 512), (2, 1, 48, 384)]
+    with torch.no_grad():
+        for shape in shapes:
+            x = torch.randn(*shape)
+            expected = torch.softmax(model(x), dim=-1)
+            actual = wrapped(x)
+            assert actual.shape == expected.shape
+            assert torch.allclose(actual, expected, atol=1e-5)
+
+        dummy = torch.randn(1, 1, 48, 256)
+        traced = torch.jit.trace(wrapped, dummy)
+        for shape in shapes:
+            inp = torch.randn(*shape)
+            eager_out = wrapped(inp)
+            trace_out = traced(inp)
+            assert trace_out.shape == (shape[3] // 4, shape[0], htr.NUM_CLASSES)
+            assert torch.allclose(eager_out, trace_out, atol=1e-5)
+
+    try:
+        from torch.onnx._internal.torchscript_exporter import _globals, registration
+        from torch.onnx._internal.torchscript_exporter import utils as onnx_utils
+    except Exception:
+        pytest.skip("torch.onnx internal torchscript exporter unavailable")
+
+    _globals.GLOBALS.export_onnx_opset_version = 17
+    registration.registry.all_functions()
+    dummy = torch.randn(1, 1, 48, 256)
+    graph, _, _ = onnx_utils._model_to_graph(
+        wrapped,
+        (dummy,),
+        verbose=False,
+        input_names=["input"],
+        output_names=["output"],
+        dynamic_axes={"input": {0: "batch", 3: "width"}, "output": {0: "time", 1: "batch"}},
+        do_constant_folding=True,
+    )
+    const_reshapes = [
+        str(n)
+        for n in graph.nodes()
+        if n.kind() == "onnx::Reshape" and list(n.inputs())[1].node().kind() == "onnx::Constant"
+    ]
+    assert const_reshapes == [], f"Found constant-shape ONNX Reshape nodes: {const_reshapes}"
+
+
 def test_crnn_dynamic_case_aware_preserves_class_default(monkeypatch, tmp_path):
     # Pre-import real submodule so monkeypatching htr_pipeline.reader keeps standalone tests isolated.
     import htr_pipeline.reader.ctc  # noqa: F401
