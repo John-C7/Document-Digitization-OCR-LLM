@@ -57,6 +57,10 @@ class CRNNEngine(Engine):
         self.use_gpu = use_gpu
         self.model_hash: str | None = None
         self.providers: list[str] = []
+        self.architecture: str = "crnn_ctc"
+        self.model_version: str = "1.2"
+        self.input_height: int = 48
+        self._meta: dict = {}
         self._tree = None
         self._read_word = None
         self._default_read = None
@@ -79,6 +83,25 @@ class CRNNEngine(Engine):
         self._read_word = reader_mod.read
         self._default_read = reader_mod.read
 
+        meta_fn = getattr(reader_mod, "_load_model_meta", None)
+        if callable(meta_fn):
+            try:
+                sig_meta = inspect.signature(meta_fn)
+                raw_meta = meta_fn(use_gpu=self.use_gpu) if "use_gpu" in sig_meta.parameters else meta_fn()
+                self._meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            except Exception:
+                self._meta = {}
+        else:
+            self._meta = {}
+
+        self.case_aware = any(c.islower() for c in self._chars)
+        self.architecture = str(self._meta.get("architecture") or "crnn_ctc")
+        self.model_version = str(self._meta.get("version") or "1.2")
+        try:
+            self.input_height = int(self._meta.get("input_height") or 48)
+        except (TypeError, ValueError):
+            self.input_height = 48
+
         sha_fn = getattr(reader_mod, "model_sha256", None)
         self.model_hash = sha_fn() if callable(sha_fn) else None
 
@@ -93,12 +116,16 @@ class CRNNEngine(Engine):
         if self.decoder == "word_beam_search":
             self._ensure_prefix_tree()
 
-        self.version = "htr-pipeline 1.2"
+        self.version = f"htr-pipeline {self.model_version}"
         symbol_count = len(self._chars) or 42
+        case_tag = "mixed-case" if self.case_aware else "upper-only"
         if self.model_hash:
-            self.model = f"reader.onnx (IAM words, {symbol_count} symbols, sha256:{self.model_hash[:8]})"
+            self.model = (
+                f"reader.onnx ({self.architecture}, {symbol_count} symbols, {case_tag}, "
+                f"sha256:{self.model_hash[:8]})"
+            )
         else:
-            self.model = f"reader.onnx (IAM words, {symbol_count} symbols)"
+            self.model = f"reader.onnx ({self.architecture}, {symbol_count} symbols, {case_tag})"
 
     def _ensure_prefix_tree(self):
         if self._tree is not None:
@@ -108,13 +135,26 @@ class CRNNEngine(Engine):
             from htr_pipeline.reader.ctc import PrefixTree
 
             words = lex_path.read_text(encoding="utf-8", errors="ignore").split()
-            self._tree = PrefixTree([w.upper() for w in words if w.isalpha()])
+            if self.case_aware:
+                variants: set[str] = set()
+                for w in words:
+                    if w.isalpha():
+                        variants.add(w.lower())
+                        variants.add(w.title())
+                        variants.add(w.upper())
+                self._tree = PrefixTree(sorted(variants))
+            else:
+                self._tree = PrefixTree([w.upper() for w in words if w.isalpha()])
         return self._tree
 
     def vocab_summary(self) -> dict:
         """Return structured metadata describing the loaded CRNN alphabet and runtime."""
         return {
             "size": len(self._chars),
+            "case_aware": bool(self.case_aware),
+            "architecture": self.architecture,
+            "version": self.model_version,
+            "input_height": self.input_height,
             "has_lowercase": any(c.islower() for c in self._chars),
             "has_uppercase": any(c.isupper() for c in self._chars),
             "has_digits": any(c.isdigit() for c in self._chars),

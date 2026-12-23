@@ -58,13 +58,27 @@ def model_sha256(path: Optional[Union[str, Path]] = None) -> Optional[str]:
 
 
 @lru_cache(maxsize=2)
-def _load_model_for_providers(providers: tuple[str, ...]):
-    """Loads model and model metadata once per resolved provider tuple."""
+def _load_bundle_for_providers(providers: tuple[str, ...]):
+    """Load ONNX session and full reader.json metadata once per resolved provider tuple."""
     ort_session = ort.InferenceSession(str(model_path('reader.onnx')),
                                        providers=list(providers))
     with open(model_path('reader.json'), encoding='utf-8') as f:
-        chars = json.load(f)['chars']
-    return ort_session, chars
+        meta = json.load(f)
+    if not isinstance(meta, dict):
+        meta = {'chars': list(meta)}
+    return ort_session, meta
+
+
+def _load_model_for_providers(providers: tuple[str, ...]):
+    """Loads model and character list once per resolved provider tuple."""
+    ort_session, meta = _load_bundle_for_providers(providers)
+    return ort_session, meta['chars']
+
+
+def _load_model_meta(use_gpu: Optional[bool] = None) -> dict:
+    """Return full reader.json metadata dict (chars, architecture, version, case_aware, ...)."""
+    _, meta = _load_bundle_for_providers(tuple(_select_providers(use_gpu=use_gpu)))
+    return dict(meta)
 
 
 def _load_model(use_gpu: Optional[bool] = None):
@@ -72,9 +86,8 @@ def _load_model(use_gpu: Optional[bool] = None):
     return _load_model_for_providers(tuple(_select_providers(use_gpu=use_gpu)))
 
 
-def transform(img: np.ndarray) -> np.ndarray:
+def transform(img: np.ndarray, target_height: int = 48) -> np.ndarray:
     """Bring image into suitable shape for the model."""
-    target_height = 48
     padding = 32
 
     if img is None or img.size == 0 or img.ndim < 2 or img.shape[0] <= 0 or img.shape[1] <= 0:

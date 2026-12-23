@@ -53,6 +53,8 @@ class Settings:
     paddle_det_model: str = field(default_factory=lambda: _env("PADDLE_DET_MODEL", "PP-OCRv6_medium_det"))
     paddle_rec_model: str = field(default_factory=lambda: _env("PADDLE_REC_MODEL", "PP-OCRv6_medium_rec"))
     tesseract_cmd: str = field(default_factory=lambda: _env("TESSERACT_CMD"))
+    trocr_model: str = field(default_factory=lambda: _env("TROCR_MODEL", "microsoft/trocr-base-handwritten"))
+    trocr_max_new_tokens: int = field(default_factory=lambda: int(_env("TROCR_MAX_NEW_TOKENS", "64")))
     warm_up: bool = field(default_factory=lambda: _flag("WARM_UP", True))
 
     llm_provider: str = field(default_factory=lambda: _env("LLM_PROVIDER", "gemini"))  # gemini | openai

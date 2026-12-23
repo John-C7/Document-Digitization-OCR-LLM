@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Modern HTR v2 Model, Optional TrOCR Engine & Colab GPU Pipeline - 2026-12-23
+
+### Added
+- **Modern Hybrid CNN + Transformer-CTC trainer (`models/train_htr.py`):** Replaces the legacy fixed-width VGG+BiLSTM script with a Residual Conv2d + Squeeze-and-Excitation backbone (`48 -> 1` height, `4x` width stride matching `HTRPipeline`), 1D sinusoidal positional encoding, Pre-Norm `TransformerEncoder`, 95-char printable ASCII vocabulary (lowercase, uppercase, digits, punctuation), writer-disjoint splitting, handwriting-safe augmentations, `AdamW` + `OneCycleLR` + CUDA AMP + EMA + early stopping + checkpoint resume, opset-17 ONNX export (dynamic batch/width), optional INT8 dynamic quantization (`reader_int8.onnx`), and versioned `reader.json` metadata.
+- **Optional pretrained `TrOCREngine` (`backend/docdigitize/engines/trocr.py`, `config.py`, `engines/__init__.py`):** Lazy-loaded HuggingFace `microsoft/trocr-base-handwritten` engine with `TROCR_MODEL` / `TROCR_MAX_NEW_TOKENS` config, CUDA/MPS/CPU device selection, NFC normalization, and token probability confidence. Registered in `_ALL` without changing default `ENGINES` or `DEFAULT_WEIGHTS`.
+- **Google Colab GPU notebook (`notebooks/train_modern_htr_colab.ipynb`):** Turnkey notebook for training `ModernHTRModel` on `Teklia/IAM-line` with Google Drive checkpointing, FP32/INT8 ONNX export parity checks, side-by-side held-out benchmarking (legacy CRNN vs. Hybrid CNN-Transformer-CTC vs. TrOCR), optional TrOCR fine-tuning, and drop-in bundling for local `models/`.
+- **Tests (`backend/tests/test_modern_htr.py`):** Covers ASCII vocab/codec, CER/WER, writer-disjoint splitting, `aspect_preserving_resize` parity, optional PyTorch forward/ONNX wrapper checks, `CRNNEngine` dynamic `case_aware` behavior, mocked `TrOCREngine` inference/unavailable fallback, and Colab notebook JSON validation.
+
+### Changed
+- **`HTRPipeline/htr_pipeline/reader/__init__.py`:** Reads and caches full `reader.json` metadata via `_load_model_meta()` while keeping `_load_model()` returning `(ort_session, chars)` and `transform(img, target_height=48)` backwards compatible.
+- **`backend/docdigitize/engines/crnn.py`:** Dynamically derives instance `self.case_aware` from loaded vocabulary (keeping class attribute `CRNNEngine.case_aware = False` unchanged for legacy models), adds mixed-case lexicon variants to `PrefixTree` when case-aware, and reports `architecture`, `version`, and `case_aware` in `vocab_summary()`.
+- **`models/rcnn_train.py`:** Converted to a deprecation wrapper delegating `main()` to `models/train_htr.py`.
+
 ## [Unreleased] - Phase 4 (Studio Redesign, Analytics Dashboard & P2 Capabilities) - 2026-12-22
 
 ### Added
