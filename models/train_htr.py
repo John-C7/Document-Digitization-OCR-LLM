@@ -25,7 +25,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,10 @@ DEFAULT_PADDING: int = 32
 MAX_TRANSFORM_WIDTH: int = 2048
 MODEL_ARCHITECTURE: str = "hybrid_cnn_transformer_ctc"
 MODEL_VERSION: str = "2.0"
+
+V3_TARGET_HEIGHT: int = 64
+V3_MODEL_ARCHITECTURE: str = "conformer_ctc"
+V3_MODEL_VERSION: str = "3.0"
 
 _IAM_FORM_RE = re.compile(r"^([a-zA-Z]\d{2}-\d{3}[a-zA-Z]?)")
 
@@ -262,8 +266,7 @@ def augment_handwriting(img: np.ndarray, rng: random.Random | None = None) -> np
             rot,
             (w, h),
             flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=255,
+            borderMode=cv2.BORDER_REPLICATE,
         )
 
     # 2. Mild perspective jitter
@@ -283,8 +286,7 @@ def augment_handwriting(img: np.ndarray, rng: random.Random | None = None) -> np
             mat,
             (w, h),
             flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=255,
+            borderMode=cv2.BORDER_REPLICATE,
         )
 
     # 3. Random contrast / brightness / gamma
@@ -313,6 +315,103 @@ def augment_handwriting(img: np.ndarray, rng: random.Random | None = None) -> np
         gray = np.clip(gray.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
     return gray
+
+
+class BucketBatchSampler:
+    """Group variable-width samples into length-bucketed batches with per-epoch jitter.
+
+    Pure-Python implementation usable without PyTorch installed. Reduces wasted padding
+    in variable-width CTC training batches while shuffling batch order each epoch.
+    """
+
+    def __init__(
+        self,
+        widths: Sequence[int],
+        batch_size: int,
+        seed: int = 42,
+        drop_last: bool = False,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self.widths: list[float] = [float(w) for w in widths]
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.drop_last = bool(drop_last)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """Advance the deterministic RNG seed offset for a new epoch."""
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        n = len(self.widths)
+        if self.drop_last:
+            return n // self.batch_size
+        return (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        n = len(self.widths)
+        if n == 0:
+            return
+        rng = random.Random(self.seed + self.epoch)
+        min_w = min(self.widths)
+        max_w = max(self.widths)
+        spread = max(0.0, max_w - min_w)
+        noise_scale = spread * 0.05 if spread > 0.0 else 1.0
+
+        noisy_keys = [(w + rng.uniform(-noise_scale, noise_scale), idx) for idx, w in enumerate(self.widths)]
+        noisy_keys.sort(key=lambda pair: pair[0])
+        ordered = [idx for _, idx in noisy_keys]
+
+        batches: list[list[int]] = []
+        for start in range(0, n, self.batch_size):
+            chunk = ordered[start:start + self.batch_size]
+            if self.drop_last and len(chunk) < self.batch_size:
+                continue
+            batches.append(chunk)
+        rng.shuffle(batches)
+        yield from batches
+
+
+def _import_htr_datasets():
+    """Lazily import `htr_datasets` whether run as a script or package module."""
+    try:
+        from models import htr_datasets as mod
+    except ImportError:
+        import htr_datasets as mod
+    return mod
+
+
+def _fallback_min_ctc_steps(text: str) -> int:
+    """Minimum CTC timesteps needed to emit `text` (accounting for repeated consecutive labels)."""
+    encoded = encode_text(text)
+    if not encoded:
+        return 0
+    repeats = sum(1 for a, b in zip(encoded, encoded[1:]) if a == b)
+    return len(encoded) + repeats
+
+
+def _estimate_ctc_steps(img_w: int, img_h: int, target_height: int) -> int:
+    """Estimate CTC output width (stride=4) after `aspect_preserving_resize`."""
+    if img_h <= 0 or img_w <= 0:
+        return 0
+    f = min(target_height / img_h, 2.0)
+    w_scaled = min(MAX_TRANSFORM_WIDTH, math.ceil(img_w * f))
+    w = w_scaled + (4 - w_scaled % 4) % 4 + DEFAULT_PADDING
+    return w // 4
+
+
+def _is_record_ctc_feasible(text: str, width: int, height: int, target_height: int, min_steps_fn: Any = None, feasible_fn: Any = None) -> bool:
+    """Check whether a line sample has enough CTC timesteps for its encoded text."""
+    encoded = encode_text(text)
+    if not encoded:
+        return False
+    steps = _estimate_ctc_steps(width, height, target_height)
+    if feasible_fn is not None:
+        return bool(feasible_fn(encoded, steps))
+    if min_steps_fn is not None:
+        return steps >= int(min_steps_fn(encoded))
+    return steps >= _fallback_min_ctc_steps(text)
 
 
 # ---------------------------------------------------------------------------
@@ -487,11 +586,473 @@ def _get_model_classes():
     return model_cls, onnx_cls
 
 
+def build_v3_model_classes():
+    """Define v3 Conformer-CTC PyTorch nn.Module classes lazily without requiring top-level torch."""
+    torch, nn = _require_torch()
+    import torch.nn.functional as F
+
+    se_block_cls, _, _, _, _ = build_model_classes()
+
+    class SpecAugment1D(nn.Module):
+        """Train-only 1D time and feature masking on (B, T, D) sequences."""
+
+        def __init__(
+            self,
+            time_mask_param: int = 16,
+            num_time_masks: int = 2,
+            freq_mask_param: int = 16,
+            num_freq_masks: int = 2,
+            p: float = 0.5,
+        ) -> None:
+            super().__init__()
+            self.time_mask_param = int(time_mask_param)
+            self.num_time_masks = int(num_time_masks)
+            self.freq_mask_param = int(freq_mask_param)
+            self.num_freq_masks = int(num_freq_masks)
+            self.p = float(p)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if not self.training or self.p <= 0.0 or x.numel() == 0:
+                return x
+            if float(torch.rand(1, device=x.device).item()) >= self.p:
+                return x
+            out = x.clone()
+            _, t_len, d_dim = out.shape
+            if self.time_mask_param > 0 and t_len > 1:
+                max_t = min(self.time_mask_param, t_len)
+                for _ in range(self.num_time_masks):
+                    width = int(torch.randint(0, max_t + 1, (1,), device=out.device).item())
+                    if width > 0 and width < t_len:
+                        start = int(torch.randint(0, t_len - width + 1, (1,), device=out.device).item())
+                        out[:, start:start + width, :] = 0.0
+            if self.freq_mask_param > 0 and d_dim > 1:
+                max_f = min(self.freq_mask_param, d_dim)
+                for _ in range(self.num_freq_masks):
+                    width = int(torch.randint(0, max_f + 1, (1,), device=out.device).item())
+                    if width > 0 and width < d_dim:
+                        start = int(torch.randint(0, d_dim - width + 1, (1,), device=out.device).item())
+                        out[:, :, start:start + width] = 0.0
+            return out
+
+    class DropPath(nn.Module):
+        """Stochastic depth per sample along the batch dimension."""
+
+        def __init__(self, drop_prob: float = 0.0) -> None:
+            super().__init__()
+            self.drop_prob = float(drop_prob)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.drop_prob <= 0.0 or not self.training:
+                return x
+            keep_prob = 1.0 - self.drop_prob
+            shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+            random_tensor = x.new_empty(shape).bernoulli_(keep_prob)
+            return x.div(keep_prob) * random_tensor
+
+    class RotaryPositionalEmbedding(nn.Module):
+        """Rotary Positional Embedding (RoPE) for (B, H, T, head_dim) queries/keys."""
+
+        def __init__(self, dim: int, max_seq_len: int = 2048, base: float = 10000.0) -> None:
+            super().__init__()
+            if dim % 2 != 0:
+                raise ValueError(f"RoPE head_dim must be even, got {dim}")
+            self.dim = int(dim)
+            self.max_seq_len = int(max_seq_len)
+            self.base = float(base)
+            inv_freq = 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.float32) / self.dim))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            cos, sin = self._build_cache(self.max_seq_len, device=inv_freq.device, dtype=torch.float32)
+            self.register_buffer("cos_cached", cos, persistent=False)
+            self.register_buffer("sin_cached", sin, persistent=False)
+            self.onnx_export_mode: bool = False
+
+        def _build_cache(
+            self,
+            seq_len: int,
+            *,
+            device: torch.device,
+            dtype: torch.dtype,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            positions = torch.arange(seq_len, device=device, dtype=torch.float32)
+            freqs = torch.outer(positions, self.inv_freq.to(device=device, dtype=torch.float32))
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos().to(dtype=dtype).unsqueeze(0).unsqueeze(0)  # (1, 1, T, dim)
+            sin = emb.sin().to(dtype=dtype).unsqueeze(0).unsqueeze(0)
+            return cos, sin
+
+        @staticmethod
+        def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+            half = x.shape[-1] // 2
+            return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+        def forward(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            seq_len = q.size(2)
+            if self.onnx_export_mode:
+                # Slice precomputed buffers directly for clean dynamic-width ONNX opset-17 export
+                # (covers T <= max_seq_len=2048, i.e. W <= 8192).
+                cos = self.cos_cached[:, :, :seq_len, :].to(dtype=q.dtype)
+                sin = self.sin_cached[:, :, :seq_len, :].to(dtype=q.dtype)
+            elif seq_len > self.cos_cached.size(2) or self.cos_cached.device != q.device:
+                cos, sin = self._build_cache(seq_len, device=q.device, dtype=q.dtype)
+            else:
+                cos = self.cos_cached[:, :, :seq_len, :].to(dtype=q.dtype)
+                sin = self.sin_cached[:, :, :seq_len, :].to(dtype=q.dtype)
+            q_rot = (q * cos) + (self._rotate_half(q) * sin)
+            k_rot = (k * cos) + (self._rotate_half(k) * sin)
+            return q_rot, k_rot
+
+    class RoPEMultiheadSelfAttention(nn.Module):
+        """Multi-head self-attention with RoPE and SDPA / ONNX-safe fallback."""
+
+        def __init__(
+            self,
+            d_model: int,
+            nhead: int,
+            dropout: float = 0.1,
+            max_seq_len: int = 2048,
+        ) -> None:
+            super().__init__()
+            if d_model % nhead != 0:
+                raise ValueError(f"d_model ({d_model}) must be divisible by nhead ({nhead})")
+            self.d_model = int(d_model)
+            self.nhead = int(nhead)
+            self.head_dim = d_model // nhead
+            if self.head_dim % 2 != 0:
+                raise ValueError(f"head_dim ({self.head_dim}) must be even for RoPE")
+            self.dropout = float(dropout)
+            self.qkv = nn.Linear(d_model, 3 * d_model)
+            self.proj = nn.Linear(d_model, d_model)
+            self.attn_dropout = nn.Dropout(dropout)
+            self.proj_dropout = nn.Dropout(dropout)
+            self.rope = RotaryPositionalEmbedding(self.head_dim, max_seq_len=max_seq_len)
+            self.onnx_export_mode: bool = False
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            key_padding_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            bsz, seq_len, _ = x.shape
+            qkv = self.qkv(x).reshape(bsz, seq_len, 3, self.nhead, self.head_dim).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv[0], qkv[1], qkv[2]
+            q, k = self.rope(q, k)
+
+            if not self.onnx_export_mode and hasattr(F, "scaled_dot_product_attention"):
+                attn_mask = None
+                if key_padding_mask is not None:
+                    safe_keep = ~key_padding_mask.to(dtype=torch.bool)
+                    all_masked = ~safe_keep.any(dim=1, keepdim=True)
+                    safe_keep = safe_keep | all_masked
+                    attn_mask = safe_keep[:, None, None, :]
+                out = F.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=attn_mask,
+                    dropout_p=self.dropout if self.training else 0.0,
+                )
+            else:
+                attn = torch.matmul(q, k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+                if key_padding_mask is not None:
+                    mask = key_padding_mask[:, None, None, :].to(dtype=torch.bool)
+                    neg_fill = -1e4 if attn.dtype == torch.float16 else -1e9
+                    attn = attn.masked_fill(mask, neg_fill)
+                attn = torch.softmax(attn, dim=-1)
+                attn = self.attn_dropout(attn)
+                out = torch.matmul(attn, v)
+
+            out = out.transpose(1, 2).reshape(bsz, seq_len, self.d_model)
+            return self.proj_dropout(self.proj(out))
+
+    class ConformerConvModule(nn.Module):
+        """Conformer depthwise-separable convolution module with GroupNorm and GLU gating."""
+
+        def __init__(self, d_model: int, kernel_size: int = 15, dropout: float = 0.1) -> None:
+            super().__init__()
+            if kernel_size % 2 == 0:
+                raise ValueError(f"Conformer kernel_size must be odd, got {kernel_size}")
+            groups = math.gcd(8, d_model)
+            self.norm = nn.LayerNorm(d_model)
+            self.pw1 = nn.Conv1d(d_model, 2 * d_model, kernel_size=1)
+            self.glu = nn.GLU(dim=1)
+            self.dw = nn.Conv1d(
+                d_model,
+                d_model,
+                kernel_size=kernel_size,
+                padding=kernel_size // 2,
+                groups=d_model,
+                bias=False,
+            )
+            self.gn = nn.GroupNorm(groups, d_model)
+            self.act = nn.SiLU()
+            self.pw2 = nn.Conv1d(d_model, d_model, kernel_size=1)
+            self.dropout = nn.Dropout(dropout)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            key_padding_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            h = self.norm(x).transpose(1, 2)  # (B, D, T)
+            valid: torch.Tensor | None = None
+            if key_padding_mask is not None:
+                valid = (~key_padding_mask.to(dtype=torch.bool)).to(dtype=h.dtype).unsqueeze(1)
+                h = h * valid
+            h = self.glu(self.pw1(h))
+            if valid is not None:
+                h = h * valid
+            h = self.dw(h)
+            if valid is not None:
+                h = h * valid
+            h = self.dropout(self.pw2(self.act(self.gn(h))))
+            if valid is not None:
+                h = h * valid
+            return h.transpose(1, 2)
+
+    class ConformerBlock(nn.Module):
+        """Macaron-style Conformer block (FFN/2 + RoPE-MHSA + ConvModule + FFN/2 + LayerNorm)."""
+
+        def __init__(
+            self,
+            d_model: int,
+            nhead: int,
+            dim_feedforward: int,
+            kernel_size: int = 15,
+            dropout: float = 0.1,
+            drop_path: float = 0.0,
+            max_seq_len: int = 2048,
+        ) -> None:
+            super().__init__()
+            self.ln_ffn1 = nn.LayerNorm(d_model)
+            self.ffn1 = nn.Sequential(
+                nn.Linear(d_model, dim_feedforward),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+                nn.Linear(dim_feedforward, d_model),
+                nn.Dropout(dropout),
+            )
+            self.ln_attn = nn.LayerNorm(d_model)
+            self.attn = RoPEMultiheadSelfAttention(
+                d_model=d_model,
+                nhead=nhead,
+                dropout=dropout,
+                max_seq_len=max_seq_len,
+            )
+            self.conv_module = ConformerConvModule(d_model=d_model, kernel_size=kernel_size, dropout=dropout)
+            self.ln_ffn2 = nn.LayerNorm(d_model)
+            self.ffn2 = nn.Sequential(
+                nn.Linear(d_model, dim_feedforward),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+                nn.Linear(dim_feedforward, d_model),
+                nn.Dropout(dropout),
+            )
+            self.final_norm = nn.LayerNorm(d_model)
+            self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+
+        def set_onnx_export_mode(self, enabled: bool) -> None:
+            flag = bool(enabled)
+            self.attn.onnx_export_mode = flag
+            self.attn.rope.onnx_export_mode = flag
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            key_padding_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            x = x + 0.5 * self.drop_path(self.ffn1(self.ln_ffn1(x)))
+            x = x + self.drop_path(self.attn(self.ln_attn(x), key_padding_mask=key_padding_mask))
+            x = x + self.drop_path(self.conv_module(x, key_padding_mask=key_padding_mask))
+            x = x + 0.5 * self.drop_path(self.ffn2(self.ln_ffn2(x)))
+            return self.final_norm(x)
+
+    class ConformerResBlock(nn.Module):
+        """Residual Conv2d block using GroupNorm (no BatchNorm2d), GELU, SE, and Dropout2d."""
+
+        def __init__(
+            self,
+            in_ch: int,
+            out_ch: int,
+            num_groups: int = 8,
+            dropout2d: float = 0.1,
+        ) -> None:
+            super().__init__()
+            groups = math.gcd(num_groups, out_ch)
+            self.conv1 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=False)
+            self.gn1 = nn.GroupNorm(groups, out_ch)
+            self.act = nn.GELU()
+            self.drop = nn.Dropout2d(dropout2d) if dropout2d > 0.0 else nn.Identity()
+            self.conv2 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1, bias=False)
+            self.gn2 = nn.GroupNorm(groups, out_ch)
+            self.se = se_block_cls(out_ch)
+            self.skip = (
+                nn.Sequential(
+                    nn.Conv2d(in_ch, out_ch, kernel_size=1, bias=False),
+                    nn.GroupNorm(groups, out_ch),
+                )
+                if in_ch != out_ch
+                else nn.Identity()
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out = self.drop(self.act(self.gn1(self.conv1(x))))
+            out = self.se(self.gn2(self.conv2(out)))
+            return self.act(out + self.skip(x))
+
+    class ConformerHTRModel(nn.Module):
+        """GroupNorm-ResNet stem + Vertical-preserving projection + RoPE Conformer + InterCTC.
+
+        Input:  (B, 1, target_height, W) where default target_height=64 and W is divisible by 4.
+        Output: (T, B, num_classes) raw logits where T = W // 4.
+                When return_aux=True, returns (logits, aux_logits).
+        """
+
+        def __init__(
+            self,
+            num_classes: int = NUM_CLASSES,
+            d_model: int = 256,
+            nhead: int = 8,
+            num_layers: int = 6,
+            dim_feedforward: int = 1024,
+            conv_kernel_size: int = 15,
+            dropout: float = 0.2,
+            drop_path: float = 0.15,
+            target_height: int = V3_TARGET_HEIGHT,
+            max_seq_len: int = 2048,
+            interctc_weight: float = 0.3,
+        ) -> None:
+            super().__init__()
+            self.num_classes = int(num_classes)
+            self.d_model = int(d_model)
+            self.target_height = int(target_height)
+            self.interctc_weight = float(interctc_weight)
+
+            # Height schedule for target_height=64: 64 -> 32 -> 16 -> 8 -> 4
+            # Width schedule: W -> W/2 -> W/4 -> W/4 -> W/4
+            stem_drop = max(0.0, float(dropout) * 0.5)
+            self.backbone = nn.Sequential(
+                nn.Conv2d(1, 32, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(math.gcd(8, 32), 32),
+                nn.GELU(),
+                nn.MaxPool2d(kernel_size=(2, 2)),                                # (32, H/2, W/2)
+                ConformerResBlock(32, 64, num_groups=8, dropout2d=stem_drop),
+                nn.MaxPool2d(kernel_size=(2, 2)),                                # (64, H/4, W/4)
+                ConformerResBlock(64, 96, num_groups=8, dropout2d=stem_drop),
+                nn.MaxPool2d(kernel_size=(2, 1)),                                # (96, H/8, W/4)
+                ConformerResBlock(96, 128, num_groups=8, dropout2d=stem_drop),
+                nn.MaxPool2d(kernel_size=(2, 1)),                                # (128, H/16, W/4)
+            )
+            self.proj = nn.Sequential(
+                nn.Linear(128 * 4, d_model),
+                nn.LayerNorm(d_model),
+            )
+            self.spec_aug = SpecAugment1D(
+                time_mask_param=16,
+                num_time_masks=2,
+                freq_mask_param=16,
+                num_freq_masks=2,
+                p=0.5,
+            )
+            dp_rates = (
+                [0.0]
+                if num_layers <= 1
+                else [drop_path * i / (num_layers - 1) for i in range(num_layers)]
+            )
+            self.blocks = nn.ModuleList([
+                ConformerBlock(
+                    d_model=d_model,
+                    nhead=nhead,
+                    dim_feedforward=dim_feedforward,
+                    kernel_size=conv_kernel_size,
+                    dropout=dropout,
+                    drop_path=dp_rates[i],
+                    max_seq_len=max_seq_len,
+                )
+                for i in range(num_layers)
+            ])
+            self.interctc_layer_idx = max(0, num_layers // 2 - 1)
+            self.interctc_head = nn.Linear(d_model, num_classes)
+            self.final_norm = nn.LayerNorm(d_model)
+            self.head = nn.Linear(d_model, num_classes)
+
+        def set_onnx_export_mode(self, enabled: bool) -> None:
+            for block in self.blocks:
+                block.set_onnx_export_mode(enabled)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            key_padding_mask: torch.Tensor | None = None,
+            return_aux: bool = False,
+        ):
+            feat = self.backbone(x)  # (B, 128, H', T)
+            if self.target_height != 64:
+                feat = F.adaptive_avg_pool2d(feat, (4, feat.shape[3]))
+            bsz, ch, ht, t_len = feat.shape
+            seq = feat.reshape(bsz, ch * ht, t_len).permute(0, 2, 1)  # (B, T, 512)
+            seq = self.proj(seq)                                      # (B, T, D)
+            seq = self.spec_aug(seq)
+
+            if key_padding_mask is not None and key_padding_mask.shape[1] != t_len:
+                if key_padding_mask.shape[1] > t_len:
+                    key_padding_mask = key_padding_mask[:, :t_len]
+                else:
+                    pad_extra = key_padding_mask.new_ones((bsz, t_len - key_padding_mask.shape[1]))
+                    key_padding_mask = torch.cat((key_padding_mask, pad_extra), dim=1)
+
+            aux_logits: torch.Tensor | None = None
+            for idx, block in enumerate(self.blocks):
+                seq = block(seq, key_padding_mask=key_padding_mask)
+                if return_aux and idx == self.interctc_layer_idx:
+                    aux_logits = self.interctc_head(seq).permute(1, 0, 2)
+
+            if return_aux and aux_logits is None:
+                aux_logits = self.interctc_head(seq).permute(1, 0, 2)
+
+            logits = self.head(self.final_norm(seq)).permute(1, 0, 2)  # (T, B, num_classes)
+            if return_aux:
+                return logits, aux_logits
+            return logits
+
+    class ConformerHTRForONNX(nn.Module):
+        """ONNX opset-17 export wrapper with temperature-scaled softmax probabilities."""
+
+        def __init__(self, core: ConformerHTRModel, temperature: float = 1.0) -> None:
+            super().__init__()
+            self.core = core
+            self.temperature = max(0.5, min(3.0, float(temperature)))
+            self.core.set_onnx_export_mode(True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.core.set_onnx_export_mode(True)
+            logits = self.core(x)
+            return torch.softmax(logits / self.temperature, dim=-1)
+
+    return (
+        SpecAugment1D,
+        DropPath,
+        RotaryPositionalEmbedding,
+        RoPEMultiheadSelfAttention,
+        ConformerConvModule,
+        ConformerBlock,
+        ConformerResBlock,
+        ConformerHTRModel,
+        ConformerHTRForONNX,
+    )
+
+
+def _get_v3_model_classes():
+    """Return (ConformerHTRModel, ConformerHTRForONNX) classes."""
+    classes = build_v3_model_classes()
+    return classes[7], classes[8]
+
+
 class _EMA:
-    """Simple exponential moving average of model weights."""
+    """Exponential moving average of model weights with warmup-scaled decay."""
 
     def __init__(self, model: Any, decay: float = 0.999) -> None:
-        self.decay = decay
+        self.decay = float(decay)
+        self._step: int = 0
         self.shadow = copy.deepcopy(model).eval()
         for p in self.shadow.parameters():
             p.requires_grad_(False)
@@ -499,9 +1060,11 @@ class _EMA:
     def update(self, model: Any) -> None:
         import torch
 
+        self._step += 1
+        decay = min(self.decay, (1.0 + self._step) / (10.0 + self._step))
         with torch.no_grad():
             for sp, mp in zip(self.shadow.parameters(), model.parameters(), strict=True):
-                sp.mul_(self.decay).add_(mp.detach(), alpha=1.0 - self.decay)
+                sp.mul_(decay).add_(mp.detach(), alpha=1.0 - decay)
             for sb, mb in zip(self.shadow.buffers(), model.buffers(), strict=True):
                 sb.copy_(mb)
 
@@ -545,9 +1108,81 @@ def _load_hf_splits(dataset_name: str):
     return train_split, val_split, test_split
 
 
-def _make_torch_dataset(records: Any, *, source: str, train: bool, augment: bool):
+def _extract_record_image_and_text(rec: Any, source: str) -> tuple[np.ndarray, str]:
+    """Load grayscale uint8 image array and stripped text from a dataset record."""
     from PIL import Image
+
+    if source == "huggingface":
+        raw_img = rec["image"]
+        if isinstance(raw_img, Image.Image):
+            arr = np.asarray(raw_img.convert("L"), dtype=np.uint8)
+        else:
+            arr = _to_gray_uint8(np.asarray(raw_img))
+        text = str(rec.get("text", "")).strip()
+        return arr, text
+
+    if isinstance(rec, dict) and "image" in rec:
+        raw_img = rec["image"]
+        if isinstance(raw_img, Image.Image):
+            arr = np.asarray(raw_img.convert("L"), dtype=np.uint8)
+        elif isinstance(raw_img, (str, Path)):
+            with Image.open(raw_img) as im:
+                arr = np.asarray(im.convert("L"), dtype=np.uint8)
+        else:
+            arr = _to_gray_uint8(np.asarray(raw_img))
+        text = str(rec.get("text", "")).strip()
+        return arr, text
+
+    with Image.open(rec["path"]) as im:
+        arr = np.asarray(im.convert("L"), dtype=np.uint8)
+    text = str(rec["text"]).strip()
+    return arr, text
+
+
+def _random_word_crop(img: np.ndarray, text: str, rng: random.Random) -> tuple[np.ndarray, str]:
+    """Optionally crop a contiguous word span (approximate proportional slice) for CTC robustness."""
+    words = text.split()
+    if len(words) < 3 or img.shape[1] < 64:
+        return img, text
+    span_len = rng.randint(1, min(3, len(words) - 1))
+    start_w = rng.randint(0, len(words) - span_len)
+    sub_words = words[start_w:start_w + span_len]
+    sub_text = " ".join(sub_words)
+    total_chars = max(1, len(text))
+    prefix_chars = len(" ".join(words[:start_w])) + (1 if start_w > 0 else 0)
+    end_chars = prefix_chars + len(sub_text)
+    x0 = max(0, int((prefix_chars / total_chars) * img.shape[1]) - 4)
+    x1 = min(img.shape[1], int((end_chars / total_chars) * img.shape[1]) + 4)
+    if x1 - x0 < 24:
+        return img, text
+    return img[:, x0:x1], sub_text
+
+
+def _make_torch_dataset(
+    records: Any,
+    *,
+    source: str,
+    train: bool,
+    augment: bool,
+    target_height: int = TARGET_HEIGHT,
+    augment_v3: bool = False,
+    word_crop_prob: float = 0.0,
+):
     from torch.utils.data import Dataset
+
+    aug_v3_fn: Any = None
+    word_crop_fn: Any = None
+    if train:
+        if (augment and augment_v3) or word_crop_prob > 0.0:
+            try:
+                ds_mod = _import_htr_datasets()
+                if augment and augment_v3:
+                    aug_v3_fn = getattr(ds_mod, "augment_handwriting_v3", None)
+                if word_crop_prob > 0.0:
+                    word_crop_fn = getattr(ds_mod, "make_subline_word_crop", None)
+            except Exception as exc:
+                if augment and augment_v3:
+                    print(f"Warning: augment_handwriting_v3 unavailable ({exc}); falling back to augment_handwriting.")
 
     class HTRLineDataset(Dataset):
         def __len__(self) -> int:
@@ -555,21 +1190,20 @@ def _make_torch_dataset(records: Any, *, source: str, train: bool, augment: bool
 
         def __getitem__(self, idx: int):
             rec = records[idx]
-            if source == "huggingface":
-                raw_img = rec["image"]
-                if isinstance(raw_img, Image.Image):
-                    arr = np.asarray(raw_img.convert("L"), dtype=np.uint8)
+            arr, text = _extract_record_image_and_text(rec, source=source)
+
+            if train and word_crop_prob > 0.0 and random.random() < word_crop_prob:
+                if word_crop_fn is not None:
+                    arr, text = word_crop_fn(arr, text)
                 else:
-                    arr = _to_gray_uint8(np.asarray(raw_img))
-                text = str(rec.get("text", "")).strip()
-            else:
-                with Image.open(rec["path"]) as im:
-                    arr = np.asarray(im.convert("L"), dtype=np.uint8)
-                text = str(rec["text"]).strip()
+                    arr, text = _random_word_crop(arr, text, random.Random())
 
             if train and augment:
-                arr = augment_handwriting(arr)
-            tensor_np = aspect_preserving_resize(arr, target_height=TARGET_HEIGHT, padding=DEFAULT_PADDING)
+                if aug_v3_fn is not None:
+                    arr = aug_v3_fn(arr)
+                else:
+                    arr = augment_handwriting(arr)
+            tensor_np = aspect_preserving_resize(arr, target_height=target_height, padding=DEFAULT_PADDING)
             label = encode_text(text)
             return tensor_np, label, text
 
@@ -605,6 +1239,133 @@ def _collate_ctc(batch):
     )
 
 
+def _collate_ctc_v3(batch, target_height: int = V3_TARGET_HEIGHT):
+    """Collate variable-width line tensors and return a boolean key_padding_mask (B, T)."""
+    import torch
+
+    tensors, labels, texts = zip(*batch, strict=True)
+    max_w = max(t.shape[1] for t in tensors)
+    if max_w % 4 != 0:
+        max_w += 4 - (max_w % 4)
+    max_t = max_w // 4
+    bsz = len(tensors)
+    padded = np.full((bsz, 1, target_height, max_w), 0.5, dtype=np.float32)
+    key_padding_mask = np.ones((bsz, max_t), dtype=bool)
+    input_lengths = []
+    for i, t in enumerate(tensors):
+        h_i, w_i = t.shape[0], t.shape[1]
+        padded[i, 0, :h_i, :w_i] = t
+        t_len = w_i // 4
+        input_lengths.append(t_len)
+        key_padding_mask[i, :t_len] = False
+
+    flat_targets: list[int] = []
+    target_lengths: list[int] = []
+    for lab in labels:
+        flat_targets.extend(lab)
+        target_lengths.append(len(lab))
+
+    return (
+        torch.from_numpy(padded),
+        torch.tensor(flat_targets, dtype=torch.long),
+        torch.tensor(input_lengths, dtype=torch.long),
+        torch.tensor(target_lengths, dtype=torch.long),
+        list(texts),
+        torch.from_numpy(key_padding_mask),
+    )
+
+
+def _unpack_batch(batch):
+    """Unpack either a v2 5-tuple batch or v3 6-tuple batch with key_padding_mask."""
+    if len(batch) == 6:
+        return batch
+    images, targets, input_lengths, target_lengths, texts = batch
+    return images, targets, input_lengths, target_lengths, texts, None
+
+
+def _forward_model(model: Any, images: Any, key_padding_mask: Any = None, *, return_aux: bool = False):
+    """Invoke v2 or v3 model seamlessly, passing key_padding_mask/return_aux only when supported."""
+    raw = getattr(model, "_orig_mod", model)
+    if hasattr(raw, "blocks") and hasattr(raw, "interctc_head"):
+        return model(images, key_padding_mask=key_padding_mask, return_aux=return_aux)
+    return model(images)
+
+
+def calibrate_temperature(
+    model: Any,
+    val_loader: Any,
+    device: Any,
+    *,
+    use_amp: bool = False,
+    amp_dtype: Any = None,
+    min_temp: float = 0.5,
+    max_temp: float = 3.0,
+) -> float:
+    """Optimize scalar temperature T in [min_temp, max_temp] minimizing validation CTC NLL."""
+    import torch
+    import torch.nn as nn
+
+    lo = float(min_temp)
+    hi = float(max_temp)
+    if lo >= hi:
+        return float(max(0.5, min(3.0, lo)))
+
+    model.eval()
+    cached: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    with torch.no_grad():
+        for batch in val_loader:
+            images, targets, input_lengths, target_lengths, _, key_padding_mask = _unpack_batch(batch)
+            images = images.to(device, non_blocking=True)
+            kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                logits = _forward_model(model, images, key_padding_mask=kpm, return_aux=False)
+            cached.append((
+                logits.detach().float().cpu(),
+                targets.detach().long().cpu(),
+                input_lengths.detach().long().cpu(),
+                target_lengths.detach().long().cpu(),
+            ))
+
+    if not cached:
+        return 1.0
+
+    criterion = nn.CTCLoss(blank=0, zero_infinity=True)
+
+    def _score_temp(temp: float) -> float:
+        total_loss = 0.0
+        total_items = 0
+        inv_t = 1.0 / temp
+        with torch.no_grad():
+            for logits_cpu, targets_cpu, in_len_cpu, tgt_len_cpu in cached:
+                log_probs = (logits_cpu * inv_t).log_softmax(dim=-1)
+                loss = criterion(log_probs, targets_cpu, in_len_cpu, tgt_len_cpu)
+                bsz = int(in_len_cpu.shape[0])
+                total_loss += float(loss.item()) * bsz
+                total_items += bsz
+        return total_loss / max(1, total_items)
+
+    # Coarse grid search followed by golden-section refinement.
+    grid = np.linspace(lo, hi, 26)
+    losses = [_score_temp(float(t)) for t in grid]
+    best_idx = int(np.argmin(losses))
+    left = float(grid[max(0, best_idx - 1)])
+    right = float(grid[min(len(grid) - 1, best_idx + 1)])
+
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    for _ in range(16):
+        if right - left < 1e-3:
+            break
+        m1 = right - phi * (right - left)
+        m2 = left + phi * (right - left)
+        if _score_temp(m1) <= _score_temp(m2):
+            right = m2
+        else:
+            left = m1
+
+    best_temp = 0.5 * (left + right)
+    return float(max(lo, min(hi, best_temp)))
+
+
 def export_onnx_and_meta(
     model: Any,
     output_dir: Path,
@@ -613,15 +1374,27 @@ def export_onnx_and_meta(
     wer: float,
     dataset_name: str,
     quantize: bool = False,
+    target_height: int = TARGET_HEIGHT,
+    architecture: str = MODEL_ARCHITECTURE,
+    version: str = MODEL_VERSION,
+    temperature: float | None = None,
+    granularity: str | None = None,
 ) -> dict[str, Any]:
     """Export FP32 ONNX (+ optional INT8 dynamic quantization) and HTRPipeline `reader.json`."""
     import torch
 
-    _, onnx_cls = _get_model_classes()
+    core_cpu = copy.deepcopy(getattr(model, "_orig_mod", model)).cpu().eval()
     output_dir.mkdir(parents=True, exist_ok=True)
-    wrapped = onnx_cls(copy.deepcopy(model).cpu().eval()).eval()
+
+    if architecture == V3_MODEL_ARCHITECTURE:
+        _, onnx_cls = _get_v3_model_classes()
+        wrapped = onnx_cls(core_cpu, temperature=1.0 if temperature is None else float(temperature)).eval()
+    else:
+        _, onnx_cls = _get_model_classes()
+        wrapped = onnx_cls(core_cpu).eval()
+
     onnx_path = output_dir / "reader.onnx"
-    dummy = torch.randn(1, 1, TARGET_HEIGHT, 256, dtype=torch.float32)
+    dummy = torch.randn(1, 1, int(target_height), 256, dtype=torch.float32)
 
     onnx_export_kwargs: dict[str, Any] = {
         "input_names": ["input"],
@@ -671,12 +1444,16 @@ def export_onnx_and_meta(
         "cer": float(cer),
         "wer": float(wer),
         "fake_rnn": False,
-        "architecture": MODEL_ARCHITECTURE,
-        "version": MODEL_VERSION,
-        "input_height": TARGET_HEIGHT,
+        "architecture": architecture,
+        "version": version,
+        "input_height": int(target_height),
         "case_aware": True,
         "dataset": dataset_name,
     }
+    if temperature is not None:
+        meta["temperature"] = float(max(0.5, min(3.0, temperature)))
+    if granularity is not None:
+        meta["granularity"] = str(granularity)
     if max_diff is not None:
         meta["onnx_max_abs_diff"] = max_diff
     if int8_path is not None:
@@ -688,9 +1465,30 @@ def export_onnx_and_meta(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train Modern Hybrid CNN+Transformer-CTC HTR model.")
+    parser = argparse.ArgumentParser(description="Train Modern Hybrid CNN+Transformer-CTC or Conformer-CTC HTR model.")
+    parser.add_argument(
+        "--arch",
+        choices=(MODEL_ARCHITECTURE, V3_MODEL_ARCHITECTURE),
+        default=MODEL_ARCHITECTURE,
+        help="Model architecture (default keeps v2 hybrid_cnn_transformer_ctc).",
+    )
+    parser.add_argument(
+        "--target-height",
+        type=int,
+        default=None,
+        help="Input height (defaults to 64 for conformer_ctc, 48 for hybrid_cnn_transformer_ctc).",
+    )
     parser.add_argument("--dataset", choices=("huggingface", "iam_local"), default="huggingface")
     parser.add_argument("--hf-name", default="Teklia/IAM-line")
+    parser.add_argument(
+        "--datasets",
+        type=str,
+        default="",
+        help="Comma-separated dataset keys for multi-dataset training via htr_datasets.py (e.g. iam,gnhk,bentham,rimes).",
+    )
+    parser.add_argument("--synthetic-count", type=int, default=0, help="Number of synthetic line images to add to train.")
+    parser.add_argument("--fonts-dir", type=Path, default=None, help="Directory of handwriting fonts for synthetic generation.")
+    parser.add_argument("--word-crop-prob", type=float, default=0.0, help="Probability of random word-span cropping in train.")
     parser.add_argument("--data-dir", type=Path, default=Path("iam_dataset"))
     parser.add_argument("--output-dir", type=Path, default=Path("output_htr_v2"))
     parser.add_argument("--epochs", type=int, default=40)
@@ -698,20 +1496,209 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--drop-path", type=float, default=0.15, help="Max stochastic depth rate for Conformer blocks.")
+    parser.add_argument("--interctc-weight", type=float, default=0.3, help="Weight for midpoint InterCTC auxiliary loss.")
+    parser.add_argument("--conv-kernel-size", type=int, default=15, help="Depthwise conv kernel size in Conformer blocks.")
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--nhead", type=int, default=8)
     parser.add_argument("--num-layers", type=int, default=4)
     parser.add_argument("--dim-feedforward", type=int, default=1024)
+    parser.add_argument("--scheduler", choices=("onecycle", "cosine"), default="onecycle")
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--cooldown-epochs", type=int, default=0)
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-samples", type=int, default=0, help="Cap samples per split (0 = unlimited).")
+    parser.add_argument("--run-name", type=str, default="", help="Optional run identifier saved in metadata.")
     parser.add_argument("--amp", action="store_true", help="Enable mixed precision on CUDA.")
+    parser.add_argument("--augment-v3", action="store_true", help="Use augment_handwriting_v3 from htr_datasets.py.")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentations.")
+    parser.add_argument("--bucket-batching", action="store_true", help="Enable width-bucketed batching for variable-width CTC.")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile() when supported.")
+    parser.add_argument("--calibrate-temp", action="store_true", help="Calibrate softmax temperature on val set before export.")
     parser.add_argument("--quantize", action="store_true", help="Also export INT8 quantized ONNX.")
+    parser.add_argument("--init-weights", type=Path, default=None, help="Load model/EMA weights only (no optimizer/scheduler).")
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint .pt path to resume.")
     parser.add_argument("--export-only", action="store_true", help="Only export checkpoint to ONNX.")
     return parser.parse_args(argv)
+
+
+def _resolve_target_height(args: argparse.Namespace) -> int:
+    if args.target_height is not None:
+        return int(args.target_height)
+    return V3_TARGET_HEIGHT if args.arch == V3_MODEL_ARCHITECTURE else TARGET_HEIGHT
+
+
+def _cap_samples(records: Any, max_samples: int) -> Any:
+    if max_samples <= 0 or len(records) <= max_samples:
+        return records
+    if hasattr(records, "select"):
+        return records.select(range(max_samples))
+    return list(records)[:max_samples]
+
+
+def _estimate_record_width(rec: Any, source: str, target_height: int) -> int:
+    """Estimate resized pixel width for BucketBatchSampler without decoding full tensors eagerly."""
+    try:
+        if isinstance(rec, dict) and rec.get("width") and rec.get("height"):
+            f = min(target_height / float(rec["height"]), 2.0)
+            return max(1, min(MAX_TRANSFORM_WIDTH, int(math.ceil(float(rec["width"]) * f))))
+        if source == "huggingface" and isinstance(rec, dict) and "image" in rec:
+            img = rec["image"]
+            w, h = getattr(img, "size", (0, 0))
+            if w > 0 and h > 0:
+                f = min(target_height / float(h), 2.0)
+                return max(1, min(MAX_TRANSFORM_WIDTH, int(math.ceil(float(w) * f))))
+        if isinstance(rec, dict) and rec.get("path"):
+            from PIL import Image
+
+            with Image.open(rec["path"]) as im:
+                w, h = im.size
+            if w > 0 and h > 0:
+                f = min(target_height / float(h), 2.0)
+                return max(1, min(MAX_TRANSFORM_WIDTH, int(math.ceil(float(w) * f))))
+    except Exception:
+        pass
+    text = str(rec.get("text", "")) if isinstance(rec, dict) else ""
+    return max(32, len(text) * 12)
+
+
+def _filter_ctc_feasible(records: Any, source: str, target_height: int) -> list[Any]:
+    """Filter out samples whose text is empty or longer than the estimated CTC timestep budget."""
+    min_steps_fn: Any = None
+    feasible_fn: Any = None
+    try:
+        ds_mod = _import_htr_datasets()
+        min_steps_fn = getattr(ds_mod, "min_ctc_steps", None)
+        feasible_fn = getattr(ds_mod, "is_ctc_feasible", None)
+    except Exception:
+        pass
+
+    kept: list[Any] = []
+    dropped = 0
+    for rec in records:
+        text = str(rec.get("text", "")).strip() if isinstance(rec, dict) else ""
+        if not encode_text(text):
+            dropped += 1
+            continue
+        w, h = 0, 0
+        if isinstance(rec, dict) and rec.get("width") and rec.get("height"):
+            w, h = int(rec["width"]), int(rec["height"])
+        elif source == "huggingface" and isinstance(rec, dict) and "image" in rec:
+            img = rec["image"]
+            w, h = getattr(img, "size", (0, 0))
+        elif isinstance(rec, dict) and rec.get("path"):
+            try:
+                from PIL import Image
+
+                with Image.open(rec["path"]) as im:
+                    w, h = im.size
+            except Exception:
+                w, h = 0, 0
+        if w > 0 and h > 0:
+            if not _is_record_ctc_feasible(text, w, h, target_height, min_steps_fn=min_steps_fn, feasible_fn=feasible_fn):
+                dropped += 1
+                continue
+        kept.append(rec)
+    if dropped > 0:
+        print(f"CTC feasibility filter: kept={len(kept)}, dropped={dropped}")
+    return kept
+
+
+def _load_multi_datasets(
+    dataset_names: Sequence[str],
+    *,
+    synthetic_count: int = 0,
+    fonts_dir: Path | None = None,
+    target_height: int = V3_TARGET_HEIGHT,
+    seed: int = 42,
+):
+    """Load multiple datasets (and optional synthetic samples) lazily via `htr_datasets.py`."""
+    ds_mod = _import_htr_datasets()
+    names = [n.strip().lower() for n in dataset_names if n.strip()]
+    loaders = {
+        "iam": getattr(ds_mod, "load_iam_hf", None),
+        "gnhk": getattr(ds_mod, "load_gnhk_hf", None),
+        "bentham": getattr(ds_mod, "load_bentham_hf", None),
+        "rimes": getattr(ds_mod, "load_rimes_hf", None),
+    }
+
+    train_list: list[Any] = []
+    val_list: list[Any] = []
+    test_list: list[Any] = []
+    counts: dict[str, int] = {}
+
+    for name in names:
+        loader = loaders.get(name)
+        if loader is None:
+            print(f"Warning: unknown dataset key {name!r} (expected one of {sorted(loaders)}). Skipping.")
+            continue
+        if name == "iam":
+            tr, va, te = loader()
+        else:
+            tr, va, te = loader(seed=seed)
+        tr_l, va_l, te_l = list(tr), list(va), list(te)
+        counts[name] = len(tr_l)
+        print(f"Loaded dataset '{name}': train={len(tr_l)}, val={len(va_l)}, test={len(te_l)}")
+        train_list.extend(tr_l)
+        val_list.extend(va_l)
+        test_list.extend(te_l)
+
+    if synthetic_count > 0:
+        synth_cls = getattr(ds_mod, "SyntheticHandwritingDataset", None)
+        if synth_cls is None:
+            print("Warning: SyntheticHandwritingDataset not found in htr_datasets.py; skipping synthetic samples.")
+        else:
+            synth_ds = synth_cls(
+                size=synthetic_count,
+                fonts_dir=fonts_dir,
+                seed=seed,
+                target_height=target_height,
+                augment=False,
+            )
+            synth_records = [synth_ds[i] for i in range(len(synth_ds))]
+            counts["synthetic"] = len(synth_records)
+            print(f"Added {len(synth_records)} synthetic training samples.")
+            train_list.extend(synth_records)
+
+    weight_fn = getattr(ds_mod, "compute_dataset_sampling_weights", None)
+    if weight_fn is not None and counts:
+        print(f"Recommended dataset sampling weights (alpha=0.5): {weight_fn(counts, alpha=0.5)}")
+
+    return train_list, val_list, test_list
+
+
+def _build_cosine_scheduler(
+    optimizer: Any,
+    *,
+    total_steps: int,
+    warmup_steps: int,
+    cooldown_steps: int = 0,
+):
+    """Build a linear-warmup + cosine-decay (+ optional linear cooldown) LambdaLR scheduler."""
+    import torch
+
+    total_steps = max(1, int(total_steps))
+    warmup_steps = max(0, min(int(warmup_steps), total_steps - 1))
+    cooldown_steps = max(0, min(int(cooldown_steps), max(0, total_steps - warmup_steps - 1)))
+    cosine_steps = max(1, total_steps - warmup_steps - cooldown_steps)
+    min_lr_ratio = 0.01
+
+    def _lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return max(1e-6, float(step + 1) / float(warmup_steps))
+        if step < warmup_steps + cosine_steps:
+            progress = float(step - warmup_steps) / float(max(1, cosine_steps))
+            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+            return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+        if cooldown_steps > 0:
+            cd_progress = float(step - warmup_steps - cosine_steps) / float(max(1, cooldown_steps))
+            return max(0.0, min_lr_ratio * (1.0 - cd_progress))
+        return min_lr_ratio
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
 
 def _evaluate(model: Any, loader: Any, criterion: Any, device: Any, *, use_amp: bool, amp_dtype: Any):
@@ -723,13 +1710,15 @@ def _evaluate(model: Any, loader: Any, criterion: Any, device: Any, *, use_amp: 
     all_preds: list[str] = []
     all_targets: list[str] = []
     with torch.no_grad():
-        for images, targets, input_lengths, target_lengths, texts in loader:
+        for batch in loader:
+            images, targets, input_lengths, target_lengths, texts, key_padding_mask = _unpack_batch(batch)
             images = images.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             input_lengths = input_lengths.to(device, non_blocking=True)
             target_lengths = target_lengths.to(device, non_blocking=True)
+            kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                logits = model(images)
+                logits = _forward_model(model, images, key_padding_mask=kpm, return_aux=False)
             log_probs = logits.float().log_softmax(dim=-1)
             loss = criterion(log_probs, targets, input_lengths, target_lengths)
             total_loss += float(loss.item())
@@ -743,24 +1732,24 @@ def _evaluate(model: Any, loader: Any, criterion: Any, device: Any, *, use_amp: 
     return avg_loss, compute_cer(all_preds, all_targets), compute_wer(all_preds, all_targets)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    import torch
-    import torch.nn as nn
-    from torch.utils.data import DataLoader
+def _build_model_from_args(args: argparse.Namespace, target_height: int) -> tuple[Any, str, str]:
+    """Instantiate either v2 ModernHTRModel or v3 ConformerHTRModel based on CLI args."""
+    if args.arch == V3_MODEL_ARCHITECTURE:
+        model_cls, _ = _get_v3_model_classes()
+        model = model_cls(
+            num_classes=NUM_CLASSES,
+            d_model=args.d_model,
+            nhead=args.nhead,
+            num_layers=args.num_layers,
+            dim_feedforward=args.dim_feedforward,
+            conv_kernel_size=args.conv_kernel_size,
+            dropout=args.dropout,
+            drop_path=args.drop_path,
+            target_height=target_height,
+            interctc_weight=args.interctc_weight,
+        )
+        return model, V3_MODEL_ARCHITECTURE, V3_MODEL_VERSION
 
-    args = parse_args(argv)
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = bool(args.amp and device.type == "cuda")
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    print(f"Using device: {device} (amp={use_amp}, dtype={amp_dtype if use_amp else 'fp32'})")
-
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     model_cls, _ = _get_model_classes()
     model = model_cls(
         num_classes=NUM_CLASSES,
@@ -769,15 +1758,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_layers=args.num_layers,
         dim_feedforward=args.dim_feedforward,
         dropout=args.dropout,
-    ).to(device)
+    )
+    return model, MODEL_ARCHITECTURE, MODEL_VERSION
 
-    dataset_label = args.hf_name if args.dataset == "huggingface" else f"iam_local:{args.data_dir}"
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import functools
+
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
+
+    args = parse_args(argv)
+    target_height = _resolve_target_height(args)
+    is_v3 = args.arch == V3_MODEL_ARCHITECTURE
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+    use_amp = bool(args.amp and device.type == "cuda")
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    print(
+        f"Using device: {device} | arch={args.arch} | target_height={target_height} "
+        f"(amp={use_amp}, dtype={amp_dtype if use_amp else 'fp32'})"
+    )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    model, arch_name, arch_version = _build_model_from_args(args, target_height=target_height)
+    model = model.to(device)
+
+    dataset_label = (
+        f"multi:{args.datasets}"
+        if args.datasets.strip()
+        else (args.hf_name if args.dataset == "huggingface" else f"iam_local:{args.data_dir}")
+    )
 
     if args.export_only:
         if not args.resume or not args.resume.is_file():
             raise FileNotFoundError("--export-only requires a valid --resume checkpoint path")
         ckpt = _torch_load_checkpoint(args.resume, map_location=device)
         model.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
+        export_temp = ckpt.get("temperature")
         meta = export_onnx_and_meta(
             model,
             args.output_dir,
@@ -785,58 +1815,156 @@ def main(argv: Sequence[str] | None = None) -> int:
             wer=float(ckpt.get("best_wer", 1.0)),
             dataset_name=dataset_label,
             quantize=args.quantize,
+            target_height=target_height,
+            architecture=arch_name,
+            version=arch_version,
+            temperature=export_temp,
         )
         print(f"Exported ONNX and metadata to {args.output_dir}: {meta}")
         return 0
 
-    if args.dataset == "huggingface":
+    if args.datasets.strip():
+        ds_names = [s.strip() for s in args.datasets.split(",") if s.strip()]
+        train_raw, val_raw, test_raw = _load_multi_datasets(
+            ds_names,
+            synthetic_count=args.synthetic_count,
+            fonts_dir=args.fonts_dir,
+            target_height=target_height,
+            seed=args.seed,
+        )
+        data_source = "multi"
+    elif args.dataset == "huggingface":
         train_raw, val_raw, test_raw = _load_hf_splits(args.hf_name)
+        data_source = "huggingface"
     else:
         all_samples = _load_iam_local_samples(args.data_dir)
         train_raw, val_raw, test_raw = writer_disjoint_split(all_samples, val_ratio=0.1, test_ratio=0.1, seed=args.seed)
+        data_source = "iam_local"
+
+    train_raw = _cap_samples(train_raw, args.max_samples)
+    val_raw = _cap_samples(val_raw, args.max_samples)
+    test_raw = _cap_samples(test_raw, args.max_samples)
+
+    if is_v3 or args.datasets.strip():
+        train_raw = _filter_ctc_feasible(train_raw, data_source, target_height)
+        val_raw = _filter_ctc_feasible(val_raw, data_source, target_height)
+        test_raw = _filter_ctc_feasible(test_raw, data_source, target_height)
 
     print(f"Splits -> train={len(train_raw)}, val={len(val_raw)}, test={len(test_raw)}")
-    train_ds = _make_torch_dataset(train_raw, source=args.dataset, train=True, augment=not args.no_augment)
-    val_ds = _make_torch_dataset(val_raw, source=args.dataset, train=False, augment=False)
-    test_ds = _make_torch_dataset(test_raw, source=args.dataset, train=False, augment=False)
-
-    pin = device.type == "cuda"
-    train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True,
-        num_workers=args.num_workers, collate_fn=_collate_ctc, pin_memory=pin,
+    train_ds = _make_torch_dataset(
+        train_raw,
+        source=data_source,
+        train=True,
+        augment=not args.no_augment,
+        target_height=target_height,
+        augment_v3=args.augment_v3,
+        word_crop_prob=args.word_crop_prob,
     )
+    val_ds = _make_torch_dataset(
+        val_raw,
+        source=data_source,
+        train=False,
+        augment=False,
+        target_height=target_height,
+    )
+    test_ds = _make_torch_dataset(
+        test_raw,
+        source=data_source,
+        train=False,
+        augment=False,
+        target_height=target_height,
+    )
+
+    collate_fn = functools.partial(_collate_ctc_v3, target_height=target_height) if is_v3 else _collate_ctc
+    pin = device.type == "cuda"
+    train_sampler: BucketBatchSampler | None = None
+    if args.bucket_batching:
+        widths = [_estimate_record_width(rec, data_source, target_height) for rec in train_raw]
+        train_sampler = BucketBatchSampler(widths=widths, batch_size=args.batch_size, seed=args.seed)
+        train_loader = DataLoader(
+            train_ds,
+            batch_sampler=train_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=pin,
+        )
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=pin,
+        )
     val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, collate_fn=_collate_ctc, pin_memory=pin,
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=collate_fn,
+        pin_memory=pin,
     )
     test_loader = DataLoader(
-        test_ds, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, collate_fn=_collate_ctc, pin_memory=pin,
+        test_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=collate_fn,
+        pin_memory=pin,
     )
+
+    if args.init_weights and args.init_weights.is_file():
+        init_ckpt = _torch_load_checkpoint(args.init_weights, map_location=device)
+        init_state = init_ckpt.get("ema_state_dict", init_ckpt.get("model_state_dict", init_ckpt))
+        model.load_state_dict(init_state)
+        print(f"Loaded initial weights (without optimizer/scheduler) from {args.init_weights}")
+
+    ema = _EMA(model, decay=args.ema_decay)
+    active_model = model
+    if args.compile and hasattr(torch, "compile"):
+        try:
+            active_model = torch.compile(model)
+            print("Enabled torch.compile() for training model.")
+        except Exception as exc:
+            print(f"Warning: torch.compile() skipped: {exc}")
+            active_model = model
 
     criterion = nn.CTCLoss(blank=0, zero_infinity=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=args.lr,
-        epochs=args.epochs,
-        steps_per_epoch=max(1, len(train_loader)),
-    )
+    steps_per_epoch = max(1, len(train_loader))
+    total_steps = args.epochs * steps_per_epoch
+    if args.scheduler == "cosine":
+        scheduler = _build_cosine_scheduler(
+            optimizer,
+            total_steps=total_steps,
+            warmup_steps=int(round(total_steps * args.warmup_ratio)),
+            cooldown_steps=args.cooldown_epochs * steps_per_epoch,
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=args.lr,
+            epochs=args.epochs,
+            steps_per_epoch=steps_per_epoch,
+        )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
-    ema = _EMA(model, decay=args.ema_decay)
 
     start_epoch = 0
     best_cer = float("inf")
     best_wer = float("inf")
     bad_epochs = 0
     history: list[dict[str, float]] = []
-    ckpt_path = args.output_dir / "best_htr_v2.pt"
-    last_ckpt_path = args.output_dir / "last_htr_v2.pt"
+    ckpt_prefix = "htr_v3" if is_v3 else "htr_v2"
+    ckpt_path = args.output_dir / f"best_{ckpt_prefix}.pt"
+    last_ckpt_path = args.output_dir / f"last_{ckpt_prefix}.pt"
 
     if args.resume and args.resume.is_file():
         ckpt = _torch_load_checkpoint(args.resume, map_location=device)
         model.load_state_dict(ckpt["model_state_dict"])
         ema.shadow.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
+        if "ema_step" in ckpt:
+            ema._step = int(ckpt["ema_step"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
@@ -848,19 +1976,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for epoch in range(start_epoch, args.epochs):
         t0 = time.perf_counter()
-        model.train()
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
+        active_model.train()
         train_loss = 0.0
         n_batches = 0
-        for images, targets, input_lengths, target_lengths, _ in train_loader:
+        for batch in train_loader:
+            images, targets, input_lengths, target_lengths, _, key_padding_mask = _unpack_batch(batch)
             images = images.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             input_lengths = input_lengths.to(device, non_blocking=True)
             target_lengths = target_lengths.to(device, non_blocking=True)
+            kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                logits = model(images)
-            log_probs = logits.float().log_softmax(dim=-1)
-            loss = criterion(log_probs, targets, input_lengths, target_lengths)
+                out = _forward_model(active_model, images, key_padding_mask=kpm, return_aux=is_v3)
+            if is_v3 and isinstance(out, tuple):
+                logits, aux_logits = out
+                log_probs = logits.float().log_softmax(dim=-1)
+                main_loss = criterion(log_probs, targets, input_lengths, target_lengths)
+                if args.interctc_weight > 0.0 and aux_logits is not None:
+                    aux_log_probs = aux_logits.float().log_softmax(dim=-1)
+                    aux_loss = criterion(aux_log_probs, targets, input_lengths, target_lengths)
+                    loss = main_loss + float(args.interctc_weight) * aux_loss
+                else:
+                    loss = main_loss
+            else:
+                logits = out
+                log_probs = logits.float().log_softmax(dim=-1)
+                loss = criterion(log_probs, targets, input_lengths, target_lengths)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -878,13 +2022,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema.shadow, val_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype
         )
         elapsed = time.perf_counter() - t0
+        cur_lr = float(optimizer.param_groups[0]["lr"])
         print(
-            f"Epoch {epoch + 1:03d}/{args.epochs} | train_loss={avg_train_loss:.4f} "
+            f"Epoch {epoch + 1:03d}/{args.epochs} | lr={cur_lr:.2e} | train_loss={avg_train_loss:.4f} "
             f"| val_loss={val_loss:.4f} | val_cer={val_cer:.4f} | val_wer={val_wer:.4f} "
             f"| {elapsed:.1f}s"
         )
         row = {
             "epoch": epoch + 1,
+            "lr": cur_lr,
             "train_loss": avg_train_loss,
             "val_loss": val_loss,
             "val_cer": val_cer,
@@ -895,8 +2041,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         state = {
             "epoch": epoch,
+            "arch": arch_name,
+            "version": arch_version,
+            "target_height": target_height,
+            "run_name": args.run_name,
             "model_state_dict": model.state_dict(),
             "ema_state_dict": ema.shadow.state_dict(),
+            "ema_step": ema._step,
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "best_cer": best_cer,
@@ -922,6 +2073,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         best_ckpt = _torch_load_checkpoint(ckpt_path, map_location=device)
         ema.shadow.load_state_dict(best_ckpt["ema_state_dict"])
 
+    calibrated_temp: float | None = None
+    if args.calibrate_temp:
+        calibrated_temp = calibrate_temperature(
+            ema.shadow, val_loader, device, use_amp=use_amp, amp_dtype=amp_dtype
+        )
+        print(f"Calibrated softmax temperature on val set: T={calibrated_temp:.4f}")
+
     test_loss, test_cer, test_wer = _evaluate(
         ema.shadow, test_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype
     )
@@ -933,7 +2091,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         wer=test_wer,
         dataset_name=dataset_label,
         quantize=args.quantize,
+        target_height=target_height,
+        architecture=arch_name,
+        version=arch_version,
+        temperature=calibrated_temp,
     )
+    if args.run_name:
+        meta["run_name"] = args.run_name
+        (args.output_dir / "reader.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Saved ONNX & reader.json to {os.fspath(args.output_dir)} (arch={meta['architecture']})")
     return 0
 
