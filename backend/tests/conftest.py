@@ -31,12 +31,37 @@ class FakeEngine(Engine):
                 for t in self._texts[:len(lines)]]
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ocr_cache(tmp_path, monkeypatch):
+    import dataclasses
+
+    from docdigitize import cache as cache_mod
+    from docdigitize import config as config_mod
+    monkeypatch.setattr(
+        config_mod,
+        "settings",
+        dataclasses.replace(config_mod.settings, ocr_cache_dir=tmp_path / "ocr_cache"),
+    )
+    cache_mod.reset_default_cache()
+    yield
+    cache_mod.reset_default_cache()
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     import dataclasses
-    s = dataclasses.replace(api.settings, runs_dir=tmp_path / "runs", client_dist=tmp_path / "nodist")
-    for mod in (api, runs):
+
+    from docdigitize import cache as cache_mod
+    from docdigitize import config as config_mod
+    s = dataclasses.replace(
+        api.settings,
+        runs_dir=tmp_path / "runs",
+        client_dist=tmp_path / "nodist",
+        ocr_cache_dir=tmp_path / "cache",
+    )
+    for mod in (config_mod, api, runs):
         monkeypatch.setattr(mod, "settings", s)
+    cache_mod.reset_default_cache()
     fakes = {"paddle": FakeEngine("paddle", ["The doorman turned his attentian"]),
              "crnn": FakeEngine("crnn", ["THE DOORMAN TURNED HIS ATTENTION"], case_aware=False, conf=None),
              "tesseract": FakeEngine("tesseract", ["The doorman burned his attention"])}

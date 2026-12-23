@@ -98,5 +98,10 @@ class Settings:
     crnn_kenlm_beta: float = field(default_factory=lambda: float(_env("CRNN_KENLM_BETA", "1.0")))
     coherence_mlm_onnx_path: str = field(default_factory=lambda: _env("COHERENCE_MLM_ONNX_PATH"))
 
+    ocr_cache_enabled: bool = field(default_factory=lambda: _flag("OCR_CACHE_ENABLED", True))
+    ocr_cache_dir: Path = field(default_factory=lambda: Path(_env("OCR_CACHE_DIR") or REPO / "backend" / ".cache"))
+    ocr_cache_max_mb: int = field(default_factory=lambda: max(0, int(_env("OCR_CACHE_MAX_MB", "512"))))
+    ocr_cache_ttl_days: int = field(default_factory=lambda: max(0, int(_env("OCR_CACHE_TTL_DAYS", "30"))))
+
 
 settings = Settings()

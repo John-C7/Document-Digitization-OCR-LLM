@@ -29,6 +29,7 @@ class PageProfile:
     peak_mem_kb: float | None
     stages: list[StageProfile] = field(default_factory=list)
     cold_start: bool = False
+    cache_stats: dict[str, Any] | None = None
 
 
 class StageProfiler:
@@ -38,6 +39,10 @@ class StageProfiler:
         self.page_index = page_index
         self.cold_start = cold_start
         self._stages: list[StageProfile] = []
+        self._cache_stats: dict[str, Any] | None = None
+
+    def set_cache_stats(self, stats: dict[str, Any]) -> None:
+        self._cache_stats = dict(stats)
 
     @contextmanager
     def stage(self, name: str) -> Iterator[None]:
@@ -81,6 +86,7 @@ class StageProfiler:
             peak_mem_kb=peak_mem_kb,
             stages=list(self._stages),
             cold_start=self.cold_start,
+            cache_stats=dict(self._cache_stats) if self._cache_stats is not None else None,
         )
 
     def to_dict(self) -> dict[str, Any]:

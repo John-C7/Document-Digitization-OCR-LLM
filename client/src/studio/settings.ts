@@ -13,6 +13,7 @@ export interface StudioSettings {
   coherence_backend: 'ngram' | 'mlm_onnx';
   coherence_lambda: number;
   coherence_lock_threshold: number;
+  bypass_cache: boolean;
 }
 
 const KEY = 'dd-studio-settings';
@@ -30,6 +31,7 @@ export function defaults(weights: Partial<Record<EngineName, number>> = FALLBACK
     coherence_backend: 'ngram',
     coherence_lambda: 0.35,
     coherence_lock_threshold: 0.85,
+    bypass_cache: false,
   };
 }
 
@@ -56,6 +58,7 @@ function load(): StudioSettings | null {
         typeof s.coherence_lock_threshold === 'number' && Number.isFinite(s.coherence_lock_threshold)
           ? Math.min(1, Math.max(0, s.coherence_lock_threshold))
           : d.coherence_lock_threshold,
+      bypass_cache: typeof s.bypass_cache === 'boolean' ? s.bypass_cache : d.bypass_cache,
     };
   } catch {
     return null;
@@ -105,6 +108,9 @@ export function toOptions(s: StudioSettings): RunOptions {
     opts.coherence_backend = s.coherence_backend;
     opts.coherence_lambda = s.coherence_lambda;
     opts.coherence_lock_threshold = s.coherence_lock_threshold;
+  }
+  if (s.bypass_cache) {
+    opts.bypass_cache = true;
   }
   return opts;
 }

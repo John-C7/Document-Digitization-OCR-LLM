@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import hashlib
 import json
 import logging
 import math
@@ -27,6 +28,7 @@ from dataclasses import dataclass
 import httpx
 
 from . import security
+from .cache import LocalScanCache, make_tier3_key
 from .config import settings
 from .errors import InputError
 from .model import ConsensusLine, Word
@@ -1038,7 +1040,14 @@ def word_diff(before: str, after: str) -> list[dict]:
     return ops
 
 
-def correct(lines: list[ConsensusLine], req: CorrectionRequest, image_jpeg: bytes | None = None) -> dict:
+def correct(
+    lines: list[ConsensusLine],
+    req: CorrectionRequest,
+    image_jpeg: bytes | None = None,
+    *,
+    cache: LocalScanCache | None = None,
+    bypass_cache: bool = False,
+) -> dict:
     if req.mode not in ("constrained", "free", "disabled"):
         raise InputError("mode must be constrained, free or disabled")
     if req.strategy not in ("default", "votes_only"):
@@ -1065,14 +1074,63 @@ def correct(lines: list[ConsensusLine], req: CorrectionRequest, image_jpeg: byte
         ctx = flagged_context(lines)
         if ctx:
             prompt = f"{prompt}\n\n{ctx}"
+        sig_lines = marked
     else:
         prompt = FREE_PROMPT.format(preset=preset, vision=vision, lines="\n".join(consensus))
-    raw, provider, model = _complete(prompt, req, image_jpeg if req.vision else None)
-    proposed = _parse_lines(raw)
-    if req.mode == "constrained" and len(proposed) == len(consensus):
-        proposed = [_strip_line_prefix(i, x, orig) for i, (x, orig) in enumerate(zip(proposed, consensus))]
-    # a model that echoes a marker unresolved ("⟦te|to⟧") gets its first option
-    proposed = [re.sub(r"⟦([^|⟧]*)[^⟧]*⟧", r"\1", p) for p in proposed]
+        sig_lines = consensus
+
+    active_cache = cache if (cache is not None and cache.enabled and not bypass_cache) else None
+    t3_key: str | None = None
+    cached_hit: tuple[str, float] | None = None
+    if active_cache is not None:
+        eff_provider = (req.provider or settings.llm_provider).strip().lower()
+        eff_model = req.model or (settings.gemini_model if eff_provider == "gemini" else settings.openai_model)
+        img_sha = hashlib.sha256(image_jpeg).hexdigest() if (req.vision and image_jpeg) else ""
+        sig_payload = {
+            "lines": sig_lines,
+            "vision_sha256": img_sha,
+            "locked_words": sorted([list(lw) for lw in (req.locked_words or ())]),
+        }
+        cands_payload = [
+            [
+                {"t": w.text, "c": round(float(w.conf), 4), "f": bool(w.flagged),
+                 "v": dict(sorted((k, v) for k, v in (w.votes or {}).items()))}
+                for w in line.words
+            ]
+            for line in lines
+        ]
+        # Never include api_key, Authorization headers, or secrets in cache keys or metadata.
+        t3_key = make_tier3_key(
+            json.dumps(sig_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+            cands_payload,
+            model_id=f"{eff_provider}:{eff_model}",
+            preset=req.preset,
+            mode=f"{req.mode}:{req.strategy}",
+            prompt_version="llm-v1",
+        )
+        cached_hit = active_cache.get_tier3(t3_key)
+
+    if cached_hit is not None:
+        cached_obj = json.loads(cached_hit[0])
+        proposed = list(cached_obj["proposed"])
+        provider = cached_obj["provider"]
+        model = cached_obj["model"]
+    else:
+        t_llm = time.perf_counter()
+        raw, provider, model = _complete(prompt, req, image_jpeg if req.vision else None)
+        llm_ms = (time.perf_counter() - t_llm) * 1000
+        proposed = _parse_lines(raw)
+        if req.mode == "constrained" and len(proposed) == len(consensus):
+            proposed = [_strip_line_prefix(i, x, orig) for i, (x, orig) in enumerate(zip(proposed, consensus))]
+        # a model that echoes a marker unresolved ("⟦te|to⟧") gets its first option
+        proposed = [re.sub(r"⟦([^|⟧]*)[^⟧]*⟧", r"\1", p) for p in proposed]
+        if active_cache is not None and t3_key is not None:
+            active_cache.put_tier3(
+                t3_key,
+                json.dumps({"proposed": proposed, "provider": provider, "model": model}, ensure_ascii=False),
+                compute_ms=llm_ms,
+                metadata={"preset": req.preset, "mode": req.mode, "strategy": req.strategy},
+            )
     line_count_ok = len(proposed) == len(lines)
     reverted = 0
     audit: list[dict] = []
