@@ -5,14 +5,18 @@
   --paper: #fbfbf8;
   --surface: #ffffff;
   --ink: #1b2130;
-  --muted: #5d6575;
+  --muted: #596170;
   --rule: #dfe2e8;
   --accent: #2c4f9e;
   --conf-low: #c2410c;
+  --conf-low-ink: #9a3412;
   --conf-mid: #b7791f;
+  --conf-mid-ink: #82530b;
   --conf-high: #2f7d5b;
+  --conf-high-ink: #205d42;
   --mark: #fff1b8;
   --human: #0e7490;                    /* a word a person checked (spec 008) */
+  --human-ink: #0a556b;
   --find: #db2777;                     /* find matches (spec 010) */
 
   --eng-paddle: #2c4f9e;
@@ -61,10 +65,14 @@
     --rule: #2b313b;
     --accent: #91a9ee;
     --conf-low: #fb8a5b;
+    --conf-low-ink: #fca07a;
     --conf-mid: #e2b04a;
+    --conf-mid-ink: #f0c76b;
     --conf-high: #6cc79b;
+    --conf-high-ink: #7dd4a9;
     --mark: #4a3f12;
     --human: #5fd4e8;
+    --human-ink: #7be0f0;
     --find: #f79ac8;
     --eng-paddle: #91a9ee;
     --eng-crnn: #c3a0e0;
@@ -91,10 +99,14 @@
   --rule: #2b313b;
   --accent: #91a9ee;
   --conf-low: #fb8a5b;
+  --conf-low-ink: #fca07a;
   --conf-mid: #e2b04a;
+  --conf-mid-ink: #f0c76b;
   --conf-high: #6cc79b;
+  --conf-high-ink: #7dd4a9;
   --mark: #4a3f12;
   --human: #5fd4e8;
+  --human-ink: #7be0f0;
   --find: #f79ac8;
   --eng-paddle: #91a9ee;
   --eng-crnn: #c3a0e0;

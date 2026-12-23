@@ -119,8 +119,28 @@ def test_vlm_fallback_endpoint_enforces_consent_and_local_only(client):
 def test_export_csv_and_alto_box_clamping(client):
     run = client.post("/api/runs", data={"sample_id": "sample_2_line"}).json()
     r = client.get(f"/api/runs/{run['id']}/export/csv")
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/csv")
+    assert r.status_code == 404
+    assert "no tables" in r.json()["error"].lower()
+
+    # When a table exists, CSV export returns 200 with non-empty text/csv content.
+    run["pages"][0]["tables"] = [{
+        "id": "t0",
+        "box": [0, 0, 100, 50],
+        "rows": 2,
+        "cols": 2,
+        "supported": True,
+        "cells": [
+            {"row": 0, "col": 0, "text": "Item"},
+            {"row": 0, "col": 1, "text": "Amount"},
+            {"row": 1, "col": 0, "text": "Tea"},
+            {"row": 1, "col": 1, "text": "1.50"},
+        ],
+    }]
+    runs.save(run)
+    r_csv = client.get(f"/api/runs/{run['id']}/export/csv")
+    assert r_csv.status_code == 200
+    assert r_csv.headers["content-type"].startswith("text/csv")
+    assert r_csv.text.strip() == "Item,Amount\nTea,1.50"
 
     # ALTO clamps out-of-bounds/inverted boxes cleanly
     run["pages"][0]["lines"][0]["box"] = [-10, -5, run["pages"][0]["width"] + 50, run["pages"][0]["height"] + 50]
@@ -354,4 +374,48 @@ def test_runs_build_persists_phase3_options(client):
     assert built["options"]["crop_pad"] == 6
     assert built["options"]["max_workers"] == 2
     assert built["options"]["profile"] is True
+
+
+def test_run_page_profile_records_peak_mem_kb(client, monkeypatch):
+    import tracemalloc
+
+    assert not tracemalloc.is_tracing(), "tracemalloc should not be active before profiling"
+    one_line = [Line(id=0, box=(10, 10, 200, 40), quad=[[10, 10], [200, 10], [200, 40], [10, 40]])]
+    monkeypatch.setattr(pipeline, "detect_lines", lambda prep: (one_line, "fake"))
+    img = np.full((80, 240, 3), 255, dtype=np.uint8)
+
+    # Sequential read path: preprocess, detect, read:paddle, rover, tables all capture peak_mem_kb
+    res_seq = pipeline.run_page(
+        0,
+        img,
+        pipeline.RunOptions(engines=["paddle"], weights={"paddle": 1.0}, detect_tables=True, max_workers=1, profile=True),
+    )
+    assert res_seq.profile is not None
+    assert res_seq.profile["peak_mem_kb"] is not None and res_seq.profile["peak_mem_kb"] >= 0.0
+    by_stage = {s["stage"]: s for s in res_seq.profile["stages"]}
+    for stage in ("preprocess", "detect", "read:paddle", "rover", "tables"):
+        assert stage in by_stage
+        assert by_stage[stage]["peak_mem_kb"] is not None and by_stage[stage]["peak_mem_kb"] >= 0.0
+        assert stage in res_seq.timings_ms
+    assert not tracemalloc.is_tracing()
+
+    # Parallel read path: does not race tracemalloc across threads and still captures peak_mem_kb
+    res_par = pipeline.run_page(
+        0,
+        img,
+        pipeline.RunOptions(
+            engines=["paddle", "crnn"],
+            weights={"paddle": 1.0, "crnn": 0.59},
+            max_workers=2,
+            profile=True,
+        ),
+    )
+    assert res_par.profile is not None
+    assert res_par.profile["peak_mem_kb"] is not None and res_par.profile["peak_mem_kb"] >= 0.0
+    par_stages = {s["stage"]: s for s in res_par.profile["stages"]}
+    for stage in ("preprocess", "detect", "rover"):
+        assert par_stages[stage]["peak_mem_kb"] is not None
+    assert "read:paddle" in par_stages and "read:crnn" in par_stages
+    assert not tracemalloc.is_tracing()
+
 

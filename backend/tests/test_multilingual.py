@@ -128,6 +128,45 @@ def test_evaluate_multilingual_readiness() -> None:
     assert det_punct["primary_script"] == "Unknown"
 
 
+def test_tiny_ratio_spurious_non_latin_noise_does_not_exclude_crnn() -> None:
+    # Mirrors 03_ledger_table_1860.jpg: 3 stray Han chars among 323 Latin letters (~0.92% ratio).
+    noisy_english = ("Ledger entry for goods received and delivered " * 8)[:323]
+    noisy_english = " ".join(noisy_english.split()) + " 漢字漢"
+    det = multilingual.detect_scripts(noisy_english)
+    assert det["primary_script"] == "Latin"
+    assert det["scripts"]["Han"]["chars"] == 3
+    assert det["scripts"]["Han"]["ratio"] < multilingual.MIN_NON_LATIN_RATIO
+
+    res = multilingual.evaluate_multilingual_readiness([{"lines": [{"text": noisy_english}]}])
+    assert res["primary_script"] == "Latin"
+    assert res["mixed_script"] is False
+    assert res["experimental"] is False
+    assert "crnn" in res["recommended_engines"]
+    assert res["excluded_engines"] == []
+
+    # Tiny stray Kannada (<2%) must not suggest en+kn or emit Kannada warning notes.
+    stray_kn = ("Plain English accounting line item total value " * 6) + " ಕ"
+    det_kn = multilingual.detect_scripts(stray_kn)
+    assert det_kn["scripts"]["Kannada"]["ratio"] < multilingual.MIN_NON_LATIN_RATIO
+    routed_kn = multilingual.route_engines_for_script(det_kn, ["paddle", "crnn", "tesseract"])
+    assert routed_kn["suggested_pack"] == "en"
+    assert "crnn" in routed_kn["recommended_engines"]
+    assert not any("kannada" in n.lower() for n in routed_kn["notes"])
+
+    # Meaningful non-Latin presence (>=2%) still triggers experimental routing and excludes CRNN.
+    real_mixed = ("English header line " * 5) + "ಕನ್ನಡ"  # ~6% Kannada
+    res_mixed = multilingual.evaluate_multilingual_readiness([{"lines": [{"text": real_mixed}]}])
+    assert res_mixed["experimental"] is True
+    assert "crnn" not in res_mixed["recommended_engines"]
+
+    # Armenian manuscript (>2% Other script) still triggers experimental warning and excludes CRNN.
+    armenian = "Հայերեն ձեռագիր տեքստ"
+    res_arm = multilingual.evaluate_multilingual_readiness([{"lines": [{"text": armenian}]}])
+    assert res_arm["experimental"] is True
+    assert "crnn" not in res_arm["recommended_engines"]
+
+
+
 @pytest.mark.parametrize(
     "sample_text",
     [

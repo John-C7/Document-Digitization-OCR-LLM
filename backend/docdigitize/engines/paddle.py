@@ -38,6 +38,22 @@ class PaddleEngine(Engine):
             # PaddlePaddle 3.3.1's PIR oneDNN executor crashes on Windows x86-64 CPUs
             # (ConvertPirAttribute2RuntimeAttribute unsupported ArrayAttribute<DoubleAttribute>).
             common_kwargs["enable_mkldnn"] = False
+        if settings.paddle_cpu_threads is not None and settings.paddle_cpu_threads > 0:
+            common_kwargs["cpu_threads"] = settings.paddle_cpu_threads
+
+        det_kwargs: dict = {}
+        if settings.paddle_det_limit_side_len is not None and settings.paddle_det_limit_side_len > 0:
+            det_kwargs["text_det_limit_side_len"] = settings.paddle_det_limit_side_len
+        limit_type = settings.paddle_det_limit_type.strip().lower()
+        if limit_type in ("min", "max"):
+            det_kwargs["text_det_limit_type"] = limit_type
+        elif limit_type:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Ignoring invalid PADDLE_DET_LIMIT_TYPE=%r (expected 'min' or 'max').",
+                settings.paddle_det_limit_type,
+            )
 
         self._ocr = PaddleOCR(
             text_detection_model_name=settings.paddle_det_model,
@@ -46,6 +62,7 @@ class PaddleEngine(Engine):
             use_doc_unwarping=False,             # UVDoc unwarping bends handwriting baselines
             use_textline_orientation=False,
             return_word_box=True,
+            **det_kwargs,
             **common_kwargs,
         )
         # Reuse the recognition predictor already owned by PaddleOCR's pipeline

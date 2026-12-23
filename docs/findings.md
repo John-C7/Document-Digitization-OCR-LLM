@@ -176,3 +176,70 @@ Section 21 classifications for audited items:
   - `CONFIRMED DEFECT` fixed: guarded `WordCrop` and `PageOverlay` against non-finite/degenerate boxes and zero page dimensions.
   - `CONFIRMED DEFECT` fixed: prevented lost edits on word/page switches via persistent per-word draft map with unsaved-draft indicators and run-switch confirmation when drafts are dirty.
   - `CONFIRMED LIMITATION` (documented): client-side PDF text layer still relies on backend WinAnsi Helvetica (cannot render non-Latin scripts in invisible PDF layer without bundled Unicode fonts); multilingual packs are not yet evaluated on held-out non-Latin benchmarks.
+
+## Real-world QA, benchmarks & Wave 2 fixes (2026-12-23)
+
+### Real-world sample QA (7 open-license images + synthesized 3-page PDF, outside repo)
+
+Live E2E testing ran against 7 Wikimedia Commons handwritten images (kept outside the git repository)
+and a synthesized 3-page PDF (`combined_multipage_handwritten_3p.pdf`).
+
+- **Verified ground-truth sample (`01_historical_letter_1746.jpg`, 1010×1507, 2,104 chars / 399 words, 18th-c. cursive):**
+  - `paddle`: CER **22.81%**, WER **49.12%** (norm 22.42% / 46.60%)
+  - `crnn`: CER 84.41%, WER 98.75% (norm 40.95% / 77.83%)
+  - `easyocr`: CER 59.65%, WER 98.75% (norm 57.28% / 96.98%)
+  - `tesseract`: CER 86.03%, WER 99.25% (norm 84.81% / 98.99%)
+  - `rover` (default): CER **23.00%**, WER **48.37%** (norm 22.62% / 45.84%; ECE **0.091**, Brier **0.2034**, flagged error rate 80.0% vs 32.1%, flag recall **11.0%**, 62 deletions)
+  - `rover_adaptive` (`crnn→0.63`): CER **23.34%**, WER **49.87%** (norm 22.91% / 47.61%; flag recall 21.7%)
+- **Table recognition (`03_ledger_table_1860.jpg`, 1794×2204):** Detected 1 table (**6×3**) with valid `547 B` CSV export. PaddleOCR hallucinated 3 stray `Han` characters (`0.92%` ratio), previously triggering experimental multilingual exclusion of `crnn` (fixed in Wave 2).
+- **Downstream extraction (`05_inn_receipt_cursive.jpg`, 1153×750):** OCR garbled currency/amount tokens (`£ 880` → `£ 88o`, `100 Pounds` → `Ioe Pound5n. o. o`), causing regex `POST /api/runs/{id}/extract` to miss amount and date (returned `Title` only).
+- **3-page PDF (`combined_multipage_handwritten_3p.pdf`):** Completed in **309.89 s** wall time (`decode: 560.5 ms`; p0: 25 lines / 59.2 s, p1: 3 lines / 136.9 s, p2: 7 lines / 113.1 s).
+- **Working E2E flows verified live:** stage images (`original`, `deskewed`, `binary`, `enhanced`), `422` policy/config guards for unconfigured LLM/VLM, human review propagation across `txt`/`md`/`json`/`page`/`alto`/`pdf` and `lexical`/`semantic`/`hybrid` search, `extract`/`verify` with `source_location`, batch upload dedupe/cancel, and strict error codes (`404`/`422`).
+
+### Fresh standard benchmarks (`eval/run_eval.py --fresh`, 2026-12-23, AMD64 Windows, CPU)
+
+Commit `6e06369+dirty`, `DEFAULT_WEIGHTS = {paddle: 1.0, crnn: 0.59, tesseract: 0.0, easyocr: 0.0}`,
+`LEXICON_BONUS = 2.0`. LLM correction / selective VLM: **unmeasured** (no Ollama at `localhost:11434`,
+`GEMINI_API_KEY` and `OPENAI_API_KEY` unset). Full tables in `eval/RESULTS.md`.
+
+| System | Samples (3 pages) CER / WER | IAM (100 lines) CER / WER |
+|---|---:|---:|
+| PP-OCRv6 (medium) | 4.6 / 24.0 | 9.0 / 34.4 |
+| Custom CRNN-CTC | 81.2 / 99.0 | 83.7 / 101.8 |
+| Tesseract 5 | 37.3 / 80.8 | 40.7 / 81.7 |
+| EasyOCR | 42.9 / 97.1 | 44.4 / 97.1 |
+| ROVER, equal weights | 6.3 / 27.9 | 11.1 / 35.4 |
+| ROVER, no lexicon bonus | 4.6 / 24.0 | 9.0 / 34.4 |
+| **ROVER (default)** | **3.2 / 19.2** | **8.0 / 30.6** |
+| ROVER (adaptive weights) | 3.2 / 19.2 | 8.2 / 31.2 |
+
+- **Paired bootstrap (`rover_vs_paddle`, 1000 resamples, seed 0, 95% CI):**
+  - Samples: CER **-1.36 pp** `[-2.94, -0.72]`, WER **-4.81 pp** `[-12.90, -2.56]`.
+  - IAM: CER **-0.97 pp** `[-1.47, -0.51]`, WER **-3.77 pp** `[-5.11, -2.47]`.
+- **Held-out 50-line IAM split:** dev-searched `{'paddle': 1.0, 'crnn': 0.5, 'tesseract': 0.0, 'easyocr': 0.0}`, lexicon bonus `2.0` → CER **9.6%** (default **9.2%**, PP-OCRv6 alone **10.8%**; tuned − default `+0.38 pp [-0.10, +0.90]`).
+- **Preprocessing off ablation:** ROVER CER slightly worse without preprocessing on samples (**3.4%** vs **3.2%**) and IAM (**8.1%** vs **8.0%**); Tesseract degraded on samples (**42.9%** vs **37.3%**).
+- **Calibration:** Samples ECE **0.140** / Brier **0.123** (103 words); IAM ECE **0.077** / Brier **0.142** (754 words).
+- **Stage latencies (mean):** Samples wall-clock `31.67 s/page` (summed stage times `33,463.8 ms` due to concurrent `read:*`: `detect=29,112.8 ms`, `preprocess=220.5`, `read:crnn=427.2`, `read:easyocr=1,785.6`, `read:tesseract=1,838.5`, `read:paddle=0.7`, `rover=78.4`); IAM wall-clock `5.49 s/line` (summed stage times `5,877.1 ms`: `detect=4,779.0 ms`, `preprocess=34.3`, `read:crnn=134.8`, `read:easyocr=531.1`, `read:tesseract=394.7`, `read:paddle=0.1`, `rover=3.1`). Note: `read:paddle` only retrieves text already recognized during `detect`.
+
+### Negative results & root causes (kept on purpose)
+
+1. **`rover.adaptive_weights` slightly hurt accuracy.** Boosting `crnn` on degraded flags worsened IAM by **+0.21 pp CER** `[+0.00, +0.50]` / **+0.50 pp WER** `[+0.00, +1.21]` (27/100 adjusted) and `01_historical_letter_1746.jpg` by **+0.34 pp CER** / **+1.50 pp WER** (`23.00% → 23.34%` CER, `48.37% → 49.87%` WER). Kept opt-in.
+2. **`PP-OCRv6_medium_det` CPU detection latency.** Accounts for **71%–95%** of real-world page time (total `26.6–134.7 s/page`, `detect` `19.8–112.1 s`). Root cause: PaddleOCR 3.7 defaults to `limit_type=min, limit_side_len=64, max_side_limit=4000` (full-resolution CPU inference). Live 8-core comparison (`sample_2` / `01_historical_letter_1746` / `02_modern_notebook_notes`):
+   - Default (`min`, 64): `63.02s` (405 ch) / `52.23s` (1565 ch) / `114.22s` (67 segs, 1131 ch)
+   - `max`, 1280: `30.84s` (404 ch, **2.04×**) / `44.25s` (1439 ch, **-8.1%**) / `43.28s` (56 segs, 930 ch, **-17.8%**)
+   - `max`, 960: `24.03s` (405 ch, **2.62×**) / `39.09s` (846 ch, **-45.9%**) / `28.82s` (39 segs, 656 ch, **-42.0%**)
+   - Defaults left unchanged to protect historical handwriting recall; exposed as opt-in env vars.
+3. **2-engine `DEFAULT_WEIGHTS` flag-recall collapse under `FLAG_BELOW=0.6`.** Flag recall fell to **0.0%** (`samples`, 0/7 flagged wrong vs 11.5% unflagged, 2 deletions), **7.0%** (`iam`, 27.1% flagged wrong vs 21.1% unflagged, 25 deletions), and **11.0%** (`01_historical_letter_1746.jpg`, 80.0% flagged wrong vs 32.1% unflagged, 62 deletions). With `paddle=1.0, crnn=0.59`, single-engine disagreements often score `0.62–0.73` confidence. **Contract lock:** `specs/002-rover-voting/spec.md` (`SC-002-04`) and `test_punctuation_preservation_and_splits_merges` lock `conf=0.693 → flagged=False`, so `rover.py` was left unchanged; `flag_reasons` and `risk_score` already capture those disagreements.
+4. **Layout & structure edge cases on non-flat/non-Latin spreads.**
+   - `02_modern_notebook_notes.jpg`: ~25° tilted handheld open 2-page notebook photo (`use_doc_unwarping=False`); `group_lines` collapsed 67 detected segments into **3 rotated/merged lines**.
+   - `06_account_book_ledger_met.jpg`: 2-page ledger spread with narrow spine gap (< 4 line heights); `group_lines` merged rows across the spine → `region_count=1`.
+   - `07_two_column_armenian_ms.jpg`: Armenian manuscript outside PP-OCRv6 Latin vocab with narrow gutter + inline marginalia defeating `_x_clusters` → `region_count=1`.
+
+### Wave 2 backend & frontend fixes applied
+
+- **Non-streaming `POST /api/runs` disconnect cancellation (`backend/docdigitize/api.py`).** Replaced blocking `run_in_threadpool(drain)` with a non-blocking poll checking `request.is_disconnected()` / `asyncio.CancelledError`, setting `job.cancel.set()` and returning `409` JSON so orphaned threads stop holding `jobs.slot`.
+- **`StageProfiler` `peak_mem_kb` populated (`backend/docdigitize/pipeline.py`).** Wrapped `preprocess`, `detect`, `rover`, `tables` (and sequential `read:*`) with `profiler.stage(...)` so `tracemalloc` records real `peak_mem_kb` while keeping parallel `read:*` thread-safe.
+- **Empty CSV export (`backend/docdigitize/api.py`).** `GET /api/runs/{id}/export/csv` now returns HTTP `404` JSON (`"No tables were detected in this run."`) instead of a silent 0-byte `200 OK`.
+- **2% non-Latin noise threshold (`backend/docdigitize/multilingual.py`).** Added `MIN_NON_LATIN_RATIO = 0.02` so sub-2% spurious characters (e.g., 3 stray `Han` chars at `0.92%` on `03_ledger_table_1860.jpg`) no longer set `experimental=True` or exclude `crnn`; `detect_scripts()` continues reporting every detected script honestly.
+- **Opt-in PaddleOCR CPU knobs (`backend/docdigitize/config.py`, `engines/paddle.py`).** Exposed `PADDLE_DET_LIMIT_SIDE_LEN`, `PADDLE_DET_LIMIT_TYPE`, and `PADDLE_CPU_THREADS` (forwarded only when set).
+- **Studio WCAG AA contrast & UI/UX polish (`client/src/`).** Fixed all `< 4.5:1` contrast failures with dedicated `--conf-*-ink` / `--human-ink` tokens and deepened light `--muted` to `#596170` (`5.20:1–11.21:1` across both themes); fit all 8 tabs on a single row at 1440px; added sticky `WordInspector` and `.panel-right-head`; added dot-grid viewer backdrop and Compare corner pills; fixed `ExtractTab` jump highlight, `Heatmap` `aria-pressed`, `HistoryDrawer` jump-pill layout & date filter labels, and added pure `stageName()` helper + unit tests. Verified live with zero console/page/network errors.

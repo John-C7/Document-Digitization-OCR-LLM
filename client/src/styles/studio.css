@@ -78,8 +78,14 @@
 .studio-grid {
   flex: 1;
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr) clamp(440px, 36vw, 540px); /* room for six result tabs */
+  grid-template-columns: 288px minmax(0, 1fr) clamp(500px, 39.5vw, 610px); /* room for eight result tabs + badge */
   min-height: 0;
+}
+
+@media (min-width: 1100px) and (max-width: 1279.98px) {
+  .studio-grid {
+    grid-template-columns: 276px minmax(0, 1fr) 440px;
+  }
 }
 
 .panel {
@@ -246,6 +252,10 @@
   font-size: 0.75rem;
   line-height: 1.25;
   padding: 0 2px 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .dropzone {
@@ -532,20 +542,40 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
-  padding: 8px 12px;
+  gap: 5px 8px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--rule);
   background: var(--paper);
+}
+
+.viewer-bar .seg {
+  padding: 2px;
+}
+
+.viewer-bar .seg button {
+  min-height: 30px;
+  min-width: 34px;
+  padding: 0 8px;
+}
+
+.viewer-bar .btn-small {
+  min-height: 30px;
+  padding: 0 8px;
+}
+
+.viewer-bar .icon-btn {
+  width: 32px;
+  height: 32px;
 }
 
 .zoom-group {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
 }
 
 .zoom-value {
-  min-width: 46px;
+  min-width: 42px;
   text-align: center;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
@@ -573,6 +603,8 @@
   touch-action: none;
   user-select: none;
   background-color: var(--subtle);
+  background-image: radial-gradient(color-mix(in srgb, var(--ink) 8%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 .viewport:active {
@@ -732,10 +764,14 @@
 
 /* ---------------------------------------------------------------- results */
 
-.tabbar {
+.panel-right-head {
   position: sticky;
   top: 0;
   z-index: 6;
+  background: var(--surface);
+}
+
+.tabbar {
   background: var(--surface);
   border-bottom: 1px solid var(--rule);
 }
@@ -743,23 +779,34 @@
 .tablist {
   display: flex;
   overflow-x: auto;
-  scrollbar-width: none;
-  padding: 0 8px;
+  scrollbar-width: thin;
+  padding: 0 6px;
+}
+
+@media (min-width: 1280px) {
+  .tablist {
+    scrollbar-width: none;
+  }
+
+  .tablist::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 .tab {
   position: relative;
   flex: none;
-  min-height: 44px;
-  padding: 0 12px;
+  min-height: 42px;
+  padding: 0 8px;
   border: 0;
   background: none;
   color: var(--muted);
-  font: 500 var(--fs-sm) / 1 var(--font-sans);
+  font: 500 var(--fs-xs) / 1 var(--font-sans);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  white-space: nowrap;
 }
 
 .tab:hover {
@@ -1209,13 +1256,13 @@ td.mono.small {
 }
 
 del {
-  color: var(--conf-low);
+  color: var(--conf-low-ink);
   text-decoration: line-through;
   text-decoration-thickness: 1.5px;
 }
 
 ins {
-  color: var(--conf-high);
+  color: var(--conf-high-ink);
   text-decoration: underline;
   text-decoration-thickness: 1.5px;
   text-underline-offset: 0.2em;
@@ -1381,10 +1428,19 @@ ins {
 
 .history-item {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  flex-direction: column;
   border: 1px solid var(--rule);
   border-radius: var(--radius);
+}
+
+.history-clear-btn {
+  margin-left: auto;
+}
+
+.history-row-main {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   padding-right: 4px;
 }
 
@@ -1488,7 +1544,8 @@ ins {
     border-left: 0;
   }
 
-  .tabbar {
+  .tabbar,
+  .panel-right-head {
     top: 0;
   }
 
@@ -1512,7 +1569,7 @@ ins {
   }
 
   .viewer-bar {
-    padding: 8px;
+    padding: 6px 8px;
   }
 
   .stage-seg button {
@@ -1523,8 +1580,10 @@ ins {
     padding: 14px 12px;
   }
 
+  .tabbar .tab,
   .tab {
     padding: 0 10px;
+    min-height: 44px;
   }
 
   .drawer {
@@ -1557,9 +1616,12 @@ ins {
 
 /* ================================================================ v3.1: review (008), batch (009), find (010) */
 
-/* tab bar: tabs on the left, the find button on the right; six tabs fit at 1440 px */
-.tabbar .tab {
-  padding: 0 10px;
+/* tab bar: tabs on the left; eight tabs fit cleanly at 1440 px */
+@media (min-width: 561px) {
+  .tabbar .tab {
+    padding: 0 7px;
+    font-size: 0.78rem;
+  }
 }
 
 .tabbar {
@@ -1574,22 +1636,19 @@ ins {
 
 
 .tab-count {
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--conf-low) 16%, transparent);
   color: var(--ink);
-  font: 500 var(--fs-xs) / 1.4 var(--font-mono);
+  font: 500 0.7rem / 1.35 var(--font-mono);
 }
 
 .tab-count.done {
   background: color-mix(in srgb, var(--human) 20%, transparent);
 }
 
-/* find bar */
+/* find bar (sits inside .panel-right-head below .tabbar) */
 .find-bar {
-  position: sticky;
-  top: 45px;
-  z-index: 5;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2109,6 +2168,8 @@ ins {
 }
 
 .history-item.active {
+  flex-direction: row;
+  align-items: center;
   padding: 6px 4px 6px 10px;
   gap: 10px;
   border-style: dashed;

@@ -70,13 +70,13 @@
 .prov-badge.live {
   background: color-mix(in srgb, var(--conf-high) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--conf-high) 45%, var(--rule));
-  color: var(--conf-high);
+  color: var(--conf-high-ink);
 }
 
 .prov-badge.bundled {
   background: color-mix(in srgb, var(--conf-mid) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
-  color: color-mix(in srgb, var(--conf-mid) 68%, var(--ink));
+  color: var(--conf-mid-ink);
 }
 
 /* KPI grid */
@@ -117,11 +117,11 @@
 }
 
 .kpi-card.warn .kpi-value {
-  color: var(--conf-low);
+  color: var(--conf-low-ink);
 }
 
 .kpi-card.good .kpi-value {
-  color: var(--conf-high);
+  color: var(--conf-high-ink);
 }
 
 /* Charts */
@@ -297,7 +297,7 @@
 .exp-badge.measured {
   background: color-mix(in srgb, var(--conf-high) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--conf-high) 40%, var(--rule));
-  color: var(--conf-high);
+  color: var(--conf-high-ink);
 }
 
 .exp-badge.unmeasured {
@@ -536,13 +536,13 @@ tr.exp-unmeasured td {
 .status-pill.verified {
   background: color-mix(in srgb, var(--conf-high) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--conf-high) 45%, var(--rule));
-  color: var(--conf-high);
+  color: var(--conf-high-ink);
 }
 
 .status-pill.edited {
   background: color-mix(in srgb, var(--human) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--human) 45%, var(--rule));
-  color: var(--human);
+  color: var(--human-ink);
 }
 
 .status-pill.rejected {

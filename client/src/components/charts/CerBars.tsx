@@ -72,6 +72,7 @@ export function CerBars({ rows, title, desc }: Props) {
             </g>
           );
         })}
+        <line x1={labelW} x2={labelW + plotW} y1={top + rows.length * rowH} y2={top + rows.length * rowH} className="axis" />
       </svg>
       {hasNorm && (
         <ul className="legend chart-legend">

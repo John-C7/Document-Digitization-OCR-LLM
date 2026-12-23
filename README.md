@@ -1,10 +1,12 @@
 # Digitizing Handwritten Documents with Ensemble OCR and LLM Post-Correction
 
-Final-year research project. Four OCR engines read every line of a handwritten page. A ROVER vote
-combines their readings into one transcription, with a confidence for every word, and an LLM may
-then correct only the words the vote was unsure about. A person can then proofread the flagged words
-in the studio, one keystroke each. The result exports to text, Markdown, JSON, ALTO XML, PAGE XML and
-searchable PDF.
+Final-year research project for handwritten document digitization. An adaptive preprocessing pipeline
+prepares each page, PP-OCRv6 detects lines once, four OCR engines read the shared line crops, and a
+ROVER vote combines their hypotheses with calibrated confidence, disagreement, and risk scores. An
+optional constrained LLM corrector (or selective VLM fallback) can adjust only flagged words with a
+full audit trail, and a human reviewer can proofread and edit words directly in the web studio. Results
+export to **TXT**, **Markdown**, **JSON**, **CSV** (detected tables), **ALTO XML**, **PAGE XML**, and
+**searchable PDF**.
 
 **Papers**
 1. P. Nandihal, J. C. JT, A. Albuquerque, A. Pendyala, C. BR. *Comprehensive Study on Digitization of
@@ -15,64 +17,109 @@ searchable PDF.
    DigitalXplore Proceedings. [Proceedings](https://digitalxplore.org/proceeding.php?pid=3076) ·
    [Abstract](https://digitalxplore.org/abstract.php?pdf_id=11461)
 
-![The studio: confidence-tinted words on the page, the transcript beside it](docs/screenshots/studio-1440-light-full-page-run.png)
+![The studio in dark mode: confidence-tinted words, compact toolbar, and all 8 tabs visible at 1440px](docs/screenshots/studio-1440-dark-polished.png)
 
-## How it works (v3)
+## Architecture
 
+```text
+image / PDF (validated uploads)
+  └─► adaptive preprocessing (imaging.py)
+        quality report, deskew, perspective heuristic, illumination norm, conservative denoise, CLAHE, Sauvola/Otsu
+  └─► line detection & validation (layout.py)
+        PP-OCRv6_medium_det (or projection fallback) → shared line crops + DetectionReport flags
+  └─► structure & tables (structure.py, tables.py)
+        gutter-based multi-column reading order + bordered/borderless table recognition (opt-in)
+  └─► multi-engine OCR on shared crops (engines/)
+        PP-OCRv6_medium_rec · Custom CRNN-CTC (IAM, ONNX) · Tesseract 5 · EasyOCR
+  └─► ROVER consensus & calibration (rover.py)
+        case-insensitive Levenshtein alignment, null votes, lexicon bonus, agreement, calibrated conf, risk_score
+  └─► optional AI post-processing (correct.py, vlm.py)
+        constrained LLM correction (locked reviewed words, audit trail) · selective VLM fallback (consent/local-only guards)
+  └─► human-in-the-loop studio & downstream (review.py, extract.py, search_index.py, export.py)
+        Review tab · Word Inspector · inline editing + Undo/Redo · extraction · collection search · exports
 ```
-image / PDF ─► preprocess ─► detect lines once ─► 4 readers on the same line crops ─► ROVER vote ─► constrained LLM ─► export
-               deskew,        PP-OCRv6_medium_det    PP-OCRv6 rec · CRNN-CTC (ours,     null votes,     only flagged       TXT · MD · JSON
-               illumination,  (PaddleOCR 3.7)        IAM) · Tesseract 5 · EasyOCR        lexicon,        words may change   ALTO XML ·
-               CLAHE, Sauvola                                                            confidence                         searchable PDF
-```
 
-- **Detection once.** v2 let each engine find its own lines and then compared "line 3" with "line 3".
-  Now PP-OCRv6 finds the lines and every engine reads the same crops (`specs/001`).
-- **ROVER that counts "no word here".** A word only one engine saw no longer survives the vote. Words are
-  compared case-insensitively, so the all-caps CRNN can vote, and a small dictionary bonus settles
-  disagreements over spelling (`specs/002`).
-- **Honest confidence.** A word's confidence is its share of the vote, with nothing clamped. Words under
-  0.6 are flagged (`specs/002`).
-- **Constrained correction.** Gemini, or a local model through Ollama, sees the flagged words with each
-  engine's alternatives and may change only those. Any other edit is undone and counted (`specs/003`).
+## Key capabilities (Phases 1–4 + Wave 2 Polish)
 
-## In the studio (v3.1)
+- **Adaptive preprocessing (`imaging.py`).** Quality diagnostics (noise, blur, exposure, illumination,
+  skew, perspective), clean-scan fast paths, conservative denoising, perspective correction, and
+  multi-stage visual views (`original`, `deskewed`, `binary`, `enhanced`).
+- **Structure, reading order & tables (`structure.py`, `tables.py`).** Gutter-based multi-column
+  reading order (`top headings → left-to-right columns → footnotes → marginals`), paragraph/region
+  hierarchy, and opt-in bordered/borderless table recognition with merged-cell handling and Markdown/CSV
+  export.
+- **ROVER ensemble & uncertainty (`rover.py`, `metrics.py`).** Shared line crops prevent cross-engine
+  line misalignment. Null votes suppress single-engine insertions, case-insensitive matching lets the
+  uppercase IAM CRNN vote, and a lexicon bonus resolves spelling disagreements. Every word carries
+  `raw_confs`, `agreement`, `calibrated_conf`, `flag_reasons`, and `risk_score`. Default production
+  weights are `paddle: 1.0, crnn: 0.59, tesseract: 0.0, easyocr: 0.0` (`LEXICON_BONUS = 2.0`).
+- **Constrained LLM correction & selective VLM fallback (`correct.py`, `vlm.py`).** Supports Gemini
+  (header-only API key) or any OpenAI-compatible local server (e.g. Ollama). `enforce_with_audit()` logs
+  provenance and rejection reasons (`human_reviewed`, `unflagged_word`, `unauthorized_insertion`,
+  `not_in_ocr_votes`, `number_or_date_protected`, `proper_noun_protected`, `grammar_rewrite_rejected`).
+  Optional tiered VLM fallback enforces `local_only` and explicit `cloud_consent` policies.
+- **Human-in-the-loop Studio (`client/src/studio/`).**
+  - **Viewer:** fit-to-width (`W`), master overlay toggle, confidence/risk heatmap overlay,
+    original-vs-processed split-slider comparison, and fullscreen (`F`).
+  - **Word Inspector & inline editing:** sticky desktop inspector showing the word crop, per-engine
+    votes, raw/calibrated confidences, risk score, flag reasons, LLM audit entry, and inline edit form
+    backed by an immutable **Undo/Redo** stack (`Ctrl/⌘ Z`, `Ctrl/⌘ Shift Z`) and persistent per-word drafts.
+  - **Proofreading Review tab:** keyboard-first stepping through flagged words (`Enter` confirm, number
+    pick, `E` edit, `Backspace` delete, `J`/`K` move). Decisions override OCR/LLM in the single final text.
+  - **Analytics Dashboard:** active-run CER/WER (when ground truth exists), 10-bin confidence histogram,
+    pairwise engine disagreement heatmap, stage latencies & peak memory, correction/review workload,
+    reliability diagram, and live `/api/eval` benchmark comparison.
+  - **Structured extraction (`ExtractTab`):** built-in extractors (`title`, `date`, `reference_number`,
+    `address`, `name`, `key_value`, `table`) and ReDoS-guarded custom regex templates reading the final
+    reviewed text, with verification persistence and click-to-jump source boxes.
+  - **Batch runs & cooperative cancellation (`batch.py`, `jobs.py`).** Persistent atomic `BatchStore`
+    with SHA-256 deduplication, per-file failure isolation, cooperative mid-batch **Stop** (including
+    client-disconnect cancellation on non-streaming `POST /api/runs`), **Retry**, and **Resume**.
+  - **Collection search (`search_index.py`).** Persistent `.search_index.json` supporting `lexical`,
+    offline TF-IDF/trigram `semantic`, and `hybrid` modes with metadata/date filters and click-to-jump
+    match locations.
+  - **Experimental multilingual scaffolding (`multilingual.py`).** Unicode script detection (`Latin`,
+    `Kannada`, `Devanagari`, `Arabic`, `Cyrillic`, `Greek`, `Han`, `Hiragana`, `Katakana`, `Hangul`,
+    `Other`), NFC normalization, script-aware engine routing (2% non-Latin noise threshold to avoid false
+    exclusions from stray characters), and `GET /api/runs/{id}/scripts`.
+- **Exports (`export.py`).** Plain text (`TXT`), Markdown (`MD`, with Markdown tables when detected),
+  structured `JSON`, table `CSV` (returns `404` JSON when no tables are detected), `ALTO XML`,
+  `PAGE XML` (2019 schema, multi-region reading order), and searchable `PDF`.
+- **Upload security (`security.py`).** Magic-byte type detection, filename sanitization, header-only
+  decompression-bomb checks, PDF dimension limits, secret redaction, and retention cleanup.
 
-- **Proofreading** (`specs/008`). The Review tab steps through the flagged words in reading order. For
-  each one it shows the word cut from the page, the line around it, and every engine's reading (and the
-  LLM's) as numbered options. Enter confirms, a number picks an option, E types the word, Backspace removes
-  it, J/K move on. Each decision is saved on the run. Exports and scores use the reviewed text, and the
-  Metrics tab adds a "Reviewed" row when there is ground truth.
-- **Batch runs and a real Stop** (`specs/009`). Drop several images or PDFs and they are read one after
-  another, each becoming its own run. Stop cancels the run on the server at the next step, and
-  Resume carries on with the files left. History lists runs still in progress.
-- **Find** (`specs/010`). Press `/` to find words in a run: the matches are highlighted on the page and in
-  the transcript, with "3 of 11" and Enter to step through them. History searches the text of every run
-  and shows a snippet. Matching ignores case, accents and curly quotes.
-- **PAGE XML export** for Transkribus and eScriptorium, alongside ALTO XML (`specs/004`).
-- Press `?` for the keyboard shortcuts.
-
-| Proofreading a flagged word | Find in a run |
+| Original vs. enhanced split comparison | Analytics dashboard & calibration |
 |---|---|
-| ![Review tab](docs/screenshots/studio-1440-light-review.png) | ![Find bar](docs/screenshots/studio-1440-light-find.png) |
-| **Batch queue with Stop** | **History search** |
-| ![Batch queue](docs/screenshots/studio-1440-light-batch.png) | ![History search](docs/screenshots/studio-1440-light-history-search.png) |
+| ![Original vs Enhanced split comparison](docs/screenshots/studio-1440-light-compare.png) | ![Analytics dashboard](docs/screenshots/studio-1440-light-analytics.png) |
+| **Proofreading a flagged word** | **Batch queue with Stop & Resume** |
+| ![Review tab](docs/screenshots/studio-1440-light-review.png) | ![Batch queue](docs/screenshots/studio-1440-light-batch.png) |
 
-## Results
+## Benchmark results
 
-Reproduced by `make eval` on 2026-10-02 (Apple M4 Pro, CPU only); full tables are in `eval/RESULTS.md`, and
-what changed and why is in `docs/findings.md`. CER/WER are in %, pooled.
+Reproduced by `eval/run_eval.py --fresh` on **2026-12-23** (commit `6e06369+dirty`, AMD64 Windows, CPU
+only). Full tables, ablations, bootstrap CIs, and latencies are in [eval/RESULTS.md](eval/RESULTS.md)
+(machine-readable: [eval/results.json](eval/results.json)); detailed analysis is in
+[docs/findings.md](docs/findings.md). CER/WER are in **%**, pooled; lower is better. *norm* =
+case-folded, punctuation removed.
 
-| System | IAM test subset, 100 lines: CER | WER | Bundled samples, 3 pages: CER | WER |
+| System | Bundled samples (3 pages): CER | WER | IAM test subset (100 lines): CER | WER |
 |---|---:|---:|---:|---:|
-| v2 ensemble, as shipped | 144.1 | 208.2 | 157.5 | 225.0 |
-| PP-OCRv6 alone | 9.0 | 34.2 | 4.6 | 24.0 |
-| Custom CRNN-CTC alone (case-folded) | 12.9 | 46.5 | 13.4 | 49.5 |
-| **ROVER, 4 engines (v3 default)** | **8.3** | **29.6** | **4.2** | **20.2** |
+| PP-OCRv6 (medium) | 4.6 | 24.0 | 9.0 | 34.4 |
+| Custom CRNN-CTC | 81.2 | 99.0 | 83.7 | 101.8 |
+| Tesseract 5 | 37.3 | 80.8 | 40.7 | 81.7 |
+| EasyOCR | 42.9 | 97.1 | 44.4 | 97.1 |
+| ROVER, equal weights | 6.3 | 27.9 | 11.1 | 35.4 |
+| ROVER, no lexicon bonus | 4.6 | 24.0 | 9.0 | 34.4 |
+| **ROVER (default)** | **3.2** | **19.2** | **8.0** | **30.6** |
+| ROVER (adaptive weights) | 3.2 | 19.2 | 8.2 | 31.2 |
 
-The weights were tuned on 50 of the IAM lines. On the other 50, ROVER scores CER 10.3 against 11.0 for
-PP-OCRv6 alone, and WER 31.9 against 37.0. LLM correction isn't in this table yet, because it needs an API
-key: run `make eval` with `--llm`.
+- **Paired bootstrap (default ROVER − PP-OCRv6, 1000 resamples, 95% CI):**
+  - Samples: CER **-1.36 pp** `[-2.94, -0.72]`, WER **-4.81 pp** `[-12.90, -2.56]`.
+  - IAM: CER **-0.97 pp** `[-1.47, -0.51]`, WER **-3.77 pp** `[-5.11, -2.47]`.
+- **Held-out 50-line IAM split** (weights searched on the 50 dev lines): `{'paddle': 1.0, 'crnn': 0.5, 'tesseract': 0.0, 'easyocr': 0.0}`, lexicon bonus `2.0` → CER **9.6%** (default weights **9.2%**, PP-OCRv6 alone **10.8%**; tuned − default `+0.38 pp [-0.10, +0.90]`).
+- **Calibration:** Samples ECE `0.140` / Brier `0.123`; IAM ECE `0.077` / Brier `0.142`.
+- **LLM correction / selective VLM:** **unmeasured** in this run (no Ollama server at `localhost:11434`, `GEMINI_API_KEY` and `OPENAI_API_KEY` unset).
+- **Mean wall-clock latency (CPU):** Samples `31.7 s/page` (`detect` 29.1 s; summed stage times 33.5 s due to concurrent `read:*`); IAM `5.5 s/line` (`detect` 4.8 s; summed stage times 5.9 s). Note: `read:paddle` (0.1–0.7 ms) only retrieves text already recognized during `detect`.
 
 **Reported in the papers** (v1 system and test set, not reproduced here): the ensemble lowers CER from
 15% (individual OCR) to 7%, and LLM enhancement lowers it to 5%; WER falls from 25% to 8%.
@@ -80,46 +127,100 @@ key: run `make eval` with `--llm`.
 ## Quick start
 
 Requirements: Python 3.12 via [uv](https://docs.astral.sh/uv/), Node 20.19+ (22 LTS recommended), and
-Tesseract 5 (`brew install tesseract`, or `apt install tesseract-ocr`).
+Tesseract 5 (`brew install tesseract`, `apt install tesseract-ocr`, or the Windows UB-Mannheim
+installer).
+
+### Linux / macOS (`make`)
 
 ```bash
-make install     # Python env + web dependencies
-make models      # CRNN weights (PP-OCRv6 and EasyOCR download their own on first run, ~250 MB)
-make api         # backend on :8000, API docs at /docs
-make web         # studio on http://localhost:5173
+make install     # Python env (uv) + client dependencies
+make models      # Download/verify CRNN weights (PP-OCRv6 & EasyOCR download on first run)
+make api         # FastAPI backend on :8000 (API docs at /docs)
+make web         # Studio dev server on :5173 (proxies /api to :8000)
 # or, as a single process:  make serve  → http://localhost:8000
 ```
 
-Optional: copy `backend/.env.example` to `backend/.env` and set `GEMINI_API_KEY` for LLM correction,
-or `LLM_PROVIDER=openai` with a local Ollama model to run fully offline.
+### Windows (PowerShell)
 
-Command line: `uv --directory backend run python -m docdigitize page.jpg --format md` (or `txt`, `json`,
-`alto`, `page`).
+```powershell
+uv --directory backend sync --extra dev --python 3.12
+npm --prefix client install
+uv --directory backend run python ../scripts/download_models.py
 
-Tests: `make test` runs pytest (72 tests with fake engines, no models) and vitest (8 tests for the studio's
-pure functions). `make test-models` runs the real engines on the samples, and `make check` runs everything CI does.
+# Terminal 1 — backend on :8000
+backend\.venv\Scripts\uvicorn.exe docdigitize.api:app --app-dir backend --port 8000
 
-Evaluation: `make iam` fetches the IAM test subset (research use only, never committed), then run `make eval`.
+# Terminal 2 — studio on :5173
+npm --prefix client run dev
+```
+
+### Optional environment variables (`backend/.env`)
+
+Copy `backend/.env.example` to `backend/.env` to configure optional features:
+
+- `GEMINI_API_KEY` / `GEMINI_MODEL` — server-side Gemini key (sent in `x-goog-api-key` header only).
+- `LLM_PROVIDER=openai`, `OPENAI_BASE_URL`, `OPENAI_MODEL` — local Ollama / vLLM / LM Studio endpoint.
+- `REQUIRE_CLOUD_CONSENT=true` — enforce explicit consent before cloud LLM/VLM calls.
+- `DOCDIGITIZE_USE_GPU=true` — enable optional GPU ONNX Runtime provider for CRNN with CPU fallback.
+- **Opt-in PaddleOCR CPU speed/recall knobs** (defaults unchanged to protect dense historical handwriting recall):
+  - `PADDLE_DET_LIMIT_SIDE_LEN` (e.g., `1280` or `960`)
+  - `PADDLE_DET_LIMIT_TYPE` (`max` or `min`)
+  - `PADDLE_CPU_THREADS` (integer thread count)
+
+### CLI, tests & evaluation
+
+```bash
+# CLI (formats: txt, md, json, alto, page)
+uv --directory backend run python -m docdigitize page.jpg --format md
+
+# Tests & checks
+make test          # pytest (372 passed, 4 deselected with fake engines) + vitest (36 passed)
+make test-models   # real OCR engines on bundled samples (~1 min)
+make lint          # ruff + eslint + tsc
+make check         # lint + test + build
+
+# Reproducible evaluation (IAM test data is never committed)
+make iam           # fetch 100-line IAM test subset
+make eval          # cached run → eval/RESULTS.md + eval/results.json
+make eval-fresh    # fresh OCR run on every item
+```
 
 ## Repository
 
-| Path | What |
+| Path | Purpose |
 |---|---|
-| `backend/docdigitize/` | FastAPI app, pipeline, engines, ROVER, correction, exports (`api.py` is the entry point) |
-| `HTRPipeline/` | Vendored word detector + CRNN-CTC reader (adapted from githubharald/HTRPipeline) |
-| `models/` | CRNN weights (`make models`), `rcnn_train.py`, the IAM training script |
-| `client/` | Project page (`/`) and studio (`/studio`): React 19 + TypeScript + Vite |
-| `eval/` | Ground truth for the samples, the IAM fetcher, the evaluation, results |
-| `specs/` | What each part must do, with scenario ids that the tests reference |
-| `docs/` | Findings, decisions (ADRs 0001–0005), screenshots |
+| `backend/docdigitize/` | FastAPI app (`api.py`), pipeline, adaptive imaging, layout/structure/tables, OCR engines, ROVER, LLM correction, selective VLM, batch store, search index, extraction, security, exports |
+| `HTRPipeline/` | Vendored word detector + CRNN-CTC reader (adapted from `githubharald/HTRPipeline`) |
+| `models/` | CRNN weights (`make models`), `reader.json` (42-symbol vocabulary), `rcnn_train.py` |
+| `client/` | Academic project page (`/`) and Studio (`/studio`): React 19 + TypeScript + Vite 7 |
+| `eval/` | Sample ground truth, IAM fetcher, evaluation runner, `RESULTS.md`, `results.json` |
+| `specs/` | Behavioural specifications and scenario IDs (`SC-NNN-NN`) verified by tests |
+| `docs/` | `findings.md`, ADRs, and Studio screenshots |
 
 ## Limitations
 
-- English only. Pages are read as one column: multi-column layouts interleave.
-- The CRNN knows capitals, digits, `'` and `-` only.
-- Even constrained correction can choose a wrong alternative. Check the flagged words (the Review tab).
-- The IAM subset is 100 lines and the samples are 3 pages, so differences under about half a CER point are noise.
-- The preprocessing stages are untested on phone photos (the evaluation sets are flat scans).
+- **English-focused.** Default production models and evaluation sets target English handwriting.
+  Multilingual language packs (`kn`, `en+kn`, `hi`, `fr`, `de`, `es`, `ru`, `ar`) are **experimental
+  scaffolding** only and have not been benchmarked on held-out non-Latin datasets.
+- **PDF invisible text layer.** Searchable PDF export currently uses WinAnsi Helvetica, so non-Latin
+  scripts cannot render inside the invisible PDF text layer without bundled Unicode fonts (plain text,
+  Markdown, JSON, ALTO XML, and PAGE XML support UTF-8 non-Latin round-trips).
+- **CPU detection latency.** `PP-OCRv6_medium_det` defaults to full-resolution CPU inference
+  (`limit_type=min, limit_side_len=64`) and accounts for **71%–95%** of per-page latency on real-world
+  high-resolution images (total page time `26.6–134.7 s`, `detect` `19.8–112.1 s`). Opt-in
+  `PADDLE_DET_LIMIT_TYPE=max` speeds this up 2×–2.6× but reduces recall on dense historical handwriting.
+- **2-engine flag recall.** With only `paddle` and `crnn` receiving non-zero weights, `FLAG_BELOW=0.6`
+  yields low error recall (`0.0%` on bundled samples, `7.0%` on IAM, `11.0%` on a tested 1746 cursive
+  letter) because single-engine disagreements often score `0.62–0.73` confidence. `flag_reasons` and
+  `risk_score` surface those disagreements; see [docs/findings.md](docs/findings.md).
+- **Layout edge cases.** Strongly tilted open-book photos (without unwarping), narrow-spine 2-page
+  ledger spreads, and non-Latin manuscripts with marginalia can still collapse into merged lines or a
+  single region.
+- **CRNN vocabulary.** The IAM CRNN knows capitals, digits, `ÄÖÜ`, `'`, `-`, and `’` only (42 symbols,
+  no lowercase or whitespace).
+- **LLM/VLM evaluation.** Constrained LLM correction and selective VLM fallback are implemented with
+  audit trails and policy guards, but accuracy deltas remain unmeasured without an API key or local
+  Ollama server.
 
 ## Authors
 

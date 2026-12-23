@@ -400,7 +400,7 @@ export function Viewer(props: Props) {
             <button
               key={k}
               type="button"
-              aria-pressed={overlays[k]}
+              aria-pressed={overlaysEnabled && overlays[k]}
               onClick={() => onOverlays({ ...overlays, [k]: !overlays[k] })}
               disabled={!page || !overlaysEnabled}
             >
@@ -409,7 +409,7 @@ export function Viewer(props: Props) {
           ))}
           <button
             type="button"
-            aria-pressed={heatmapOn}
+            aria-pressed={overlaysEnabled && heatmapOn}
             onClick={() => onOverlays({ ...overlays, heatmap: !heatmapOn, ...(!heatmapOn ? { enabled: true } : {}) })}
             disabled={!page}
             title="Toggle confidence/risk heatmap overlay"
@@ -444,7 +444,7 @@ export function Viewer(props: Props) {
             aria-pressed={comparing}
             onClick={() => setCompareOn((on) => !on)}
             disabled={!page}
-            title="Compare Original vs processed stage"
+            title={`Compare Original vs ${stageLabel(rightStage)}`}
           >
             <Columns2 aria-hidden /> Compare
           </button>
@@ -604,6 +604,12 @@ export function Viewer(props: Props) {
             className="measure"
             onLoad={(e) => setNatural({ src, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
           />
+        )}
+        {comparing && (
+          <div className="compare-badges" aria-hidden="true">
+            {split > 5 && <span className="compare-pill">Original</span>}
+            {split < 95 && <span className="compare-pill">{stageLabel(rightStage)}</span>}
+          </div>
         )}
         {showPopover && (
           <WordPopover

@@ -117,6 +117,23 @@ _CRNN_EXCLUDED_REASON = (
     "recognize non-Latin, mixed-script, or accented/non-English text."
 )
 
+# Minimum share of script characters required before a secondary script triggers
+# experimental routing or excludes CRNN. Filters isolated OCR hallucinations
+# (e.g. 3 stray Han chars at 0.92% on an English 1860 ledger) while preserving
+# real non-Latin text detection.
+MIN_NON_LATIN_RATIO = 0.02
+
+
+def _significant_scripts(detection: dict, min_ratio: float = MIN_NON_LATIN_RATIO) -> set[str]:
+    raw = detection.get("scripts") or {}
+    primary = detection.get("primary_script")
+    out: set[str] = set()
+    for name, info in raw.items():
+        ratio = info.get("ratio", 0.0) if isinstance(info, dict) else 0.0
+        if ratio >= min_ratio or name == primary:
+            out.add(name)
+    return out
+
 
 def _classify_char(ch: str) -> str | None:
     cp = ord(ch)
@@ -216,7 +233,7 @@ def normalize_unicode(text: str, script: str | None = None) -> str:
 
 
 def _infer_pack(detection: dict) -> str | None:
-    scripts = set((detection.get("scripts") or {}).keys())
+    scripts = _significant_scripts(detection)
     primary = detection.get("primary_script")
     if "Kannada" in scripts and "Latin" in scripts:
         return "en+kn"
@@ -244,7 +261,7 @@ def route_engines_for_script(
 
     suggested_pack = language_pack if language_pack is not None else _infer_pack(detection)
     pack = LANGUAGE_PACKS.get(suggested_pack) if suggested_pack else None
-    scripts = set((detection.get("scripts") or {}).keys())
+    scripts = _significant_scripts(detection)
     non_latin = bool(scripts - {"Latin"})
     mixed = bool(detection.get("mixed_script"))
     non_english_pack = pack is not None and not pack.supports_crnn
@@ -303,7 +320,7 @@ def evaluate_multilingual_readiness(
         full_text = normalize_unicode("\n".join(chunks))
     detection = detect_scripts(full_text)
     accented = _has_accented_latin(full_text)
-    scripts = set(detection["scripts"].keys())
+    scripts = _significant_scripts(detection)
     has_non_latin = bool(scripts - {"Latin"})
     experimental = bool(detection["mixed_script"] or has_non_latin or accented)
 

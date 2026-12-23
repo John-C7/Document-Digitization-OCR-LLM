@@ -1,21 +1,13 @@
 import type { Health, Run } from '../../api/types';
 import { CopyButton } from '../../components/CopyButton';
 import { engineClass } from '../../lib/engines';
-import { dateTime, ms } from '../../lib/format';
+import { dateTime, ms, stageName } from '../../lib/format';
 
 interface Props {
   run: Run;
   health: Health | null;
   pageIndex: number;
   labels: (e: string) => string;
-}
-
-function stageName(k: string, labels: (e: string) => string) {
-  if (k === 'preprocess') return 'Preprocess';
-  if (k === 'detect') return 'Detect lines';
-  if (k === 'rover') return 'ROVER vote';
-  if (k.startsWith('read:')) return `Read: ${labels(k.slice(5))}`;
-  return k;
 }
 
 /** Everything needed to reproduce the run. */
@@ -98,6 +90,19 @@ export function DetailsTab({ run, health, pageIndex, labels }: Props) {
               <dt>Pages in run</dt>
               <dd>{run.pages.length}</dd>
             </div>
+            {Array.isArray(page.tables) &&
+              page.tables.some((t) => typeof t.rows === 'number' && t.rows > 0 && typeof t.cols === 'number' && t.cols > 0) && (
+                <div>
+                  <dt>Detected tables</dt>
+                  <dd>
+                    {
+                      page.tables.filter(
+                        (t) => typeof t.rows === 'number' && t.rows > 0 && typeof t.cols === 'number' && t.cols > 0,
+                      ).length
+                    }
+                  </dd>
+                </div>
+              )}
           </dl>
         </section>
       )}

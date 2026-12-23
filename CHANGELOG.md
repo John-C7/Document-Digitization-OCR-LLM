@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Real-World QA, Fresh Benchmarks & Wave 2 Polish - 2026-12-23
+
+### Added
+- **Opt-in PaddleOCR CPU tuning (`config.py`, `engines/paddle.py`):** Added env-backed `PADDLE_DET_LIMIT_SIDE_LEN`, `PADDLE_DET_LIMIT_TYPE` (`min`/`max`), and `PADDLE_CPU_THREADS` forwarded only when set (defaults unchanged to preserve recall on dense historical handwriting).
+- **Studio polish & WCAG AA contrast (`client/src/`):** Added dedicated high-contrast text tokens (`--conf-low-ink`, `--conf-mid-ink`, `--conf-high-ink`, `--human-ink`), deepened light `--muted` (`#596170`), sticky desktop `WordInspector` and `.panel-right-head`, viewer dot-grid backdrop and Compare corner pills, chart axis baselines, and pure `stageName()` helper with `format.test.ts` (4 tests).
+- **Regression tests:** Added tests for disconnect cancellation (`test_api.py`), 404 CSV on zero tables and `peak_mem_kb` profiling (`test_backend_audit.py`), 2% non-Latin noise threshold (`test_multilingual.py`), PaddleOCR optional CPU knobs (`test_paddle_helpers.py`), and fixed `Page` stub fields (`test_eval.py`).
+- **Fresh benchmarks & documentation (`eval/RESULTS.md`, `eval/results.json`, `docs/findings.md`, `README.md`):** Re-ran `eval/run_eval.py --fresh` on Windows CPU (`samples` ROVER 3.2% CER / 19.2% WER; `iam` 8.0% CER / 30.6% WER), documented real-world 7-image QA findings and negative results (`rover.adaptive_weights`, CPU detection latency, 2-engine flag-recall collapse under `FLAG_BELOW=0.6`, layout edge cases), and added fresh Studio screenshots in `docs/screenshots/`.
+
+### Fixed
+- **Non-streaming `POST /api/runs` disconnect cancellation (`api.py`):** Polls `request.is_disconnected()` / `asyncio.CancelledError`, triggers `job.cancel.set()`, and returns `409` JSON so orphaned runs release `jobs.slot` and clean up partial files.
+- **`StageProfiler` `peak_mem_kb` (`pipeline.py`):** Wrapped `preprocess`, `detect`, `rover`, `tables`, and sequential `read:*` in `profiler.stage(...)` so `tracemalloc` records peak memory cleanly without racing across worker threads.
+- **Empty CSV export (`api.py`):** `GET /api/runs/{run_id}/export/csv` now returns HTTP `404` JSON instead of a silent 0-byte `200 OK` when no tables are detected.
+- **Spurious non-Latin script exclusion (`multilingual.py`):** Added `MIN_NON_LATIN_RATIO = 0.02` so tiny stray noise (e.g., 0.92% `Han` on `03_ledger_table_1860.jpg`) does not trigger experimental routing or exclude `crnn`.
+- **Studio UI bugs (`Studio.tsx`, `Viewer.tsx`, `HistoryDrawer.tsx`):** Fixed `ExtractTab` Jump highlight in Viewer, `Heatmap` `aria-pressed` mismatch when overlays are off, `HistoryDrawer` match-jump pill flex layout and date filter labels, and single-row 8-tab layout at 1440px.
+
 ## [Unreleased] - Phase 4 (Studio Redesign, Analytics Dashboard & P2 Capabilities) - 2026-12-22
 
 ### Added

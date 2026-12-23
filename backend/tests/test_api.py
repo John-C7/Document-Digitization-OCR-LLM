@@ -275,3 +275,60 @@ def test_pdf_export_prefers_deskewed_and_falls_back_to_original(client, monkeypa
     scaled_run["pages"][0]["height"] = run["pages"][0]["height"] * 2
     pdf_bytes = export.to_pdf(scaled_run, [img_bytes])
     assert pdf_bytes.startswith(b"%PDF")
+
+
+def test_non_streaming_create_run_cancels_on_client_disconnect(client, monkeypatch):
+    import asyncio
+    import threading
+
+    from conftest import FakeEngine
+
+    from docdigitize import engines, jobs
+
+    class GatedEngine(FakeEngine):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.entered = threading.Event()
+            self.gate = threading.Event()
+
+        def _read(self, prep, lines):
+            self.entered.set()
+            self.gate.wait(5.0)
+            return super()._read(prep, lines)
+
+    gated = GatedEngine("paddle", ["The doorman turned his attention"])
+    monkeypatch.setitem(engines.REGISTRY, "paddle", gated)
+
+    class DisconnectingRequest:
+        async def is_disconnected(self) -> bool:
+            return gated.entered.is_set()
+
+    async def invoke():
+        return await api.create_run(
+            DisconnectingRequest(),
+            stream=False,
+            file=None,
+            sample_id="sample_2_line",
+            options=None,
+            ground_truth=None,
+        )
+
+    try:
+        resp = asyncio.run(invoke())
+        assert resp.status_code == 409
+        payload = json.loads(resp.body)
+        run_id = payload["run_id"]
+    finally:
+        # Release the worker thread even if an assertion fails above.
+        gated.gate.set()
+    # Wait briefly for the worker thread to hit the next cooperative cancel check and release slot.
+    import time
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end and jobs.active():
+        time.sleep(0.02)
+    assert jobs.active() == []
+    assert client.get(f"/api/runs/{run_id}").status_code == 404
+    # Semaphore slot must be released so a subsequent run succeeds cleanly.
+    assert jobs.slot.acquire(blocking=False)
+    jobs.slot.release()
+
