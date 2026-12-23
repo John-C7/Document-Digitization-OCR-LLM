@@ -146,6 +146,24 @@ class CRNNEngine(Engine):
 
         sha_fn = getattr(reader_mod, "model_sha256", None)
         self.model_hash = sha_fn() if callable(sha_fn) else None
+        if not self.model_hash:
+            model_path_fn = getattr(reader_mod, "model_path", None)
+            if callable(model_path_fn):
+                import hashlib
+
+                digest = hashlib.sha256()
+                hashed_any = False
+                for fname in ("reader.onnx", "reader.json"):
+                    try:
+                        fpath = Path(model_path_fn(fname))
+                        if fpath.is_file():
+                            digest.update(fname.encode("utf-8"))
+                            digest.update(fpath.read_bytes())
+                            hashed_any = True
+                    except Exception:
+                        pass
+                if hashed_any:
+                    self.model_hash = digest.hexdigest()
 
         self._resolve_kenlm_meta(reader_mod)
 

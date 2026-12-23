@@ -87,6 +87,8 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
             page_dict["tables"] = p.tables
         if p.profile is not None:
             page_dict["profile"] = p.profile
+        if p.cache_stats is not None:
+            page_dict["cache_stats"] = p.cache_stats
         page_dicts.append(page_dict)
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
@@ -106,7 +108,8 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
                        "coherence_lambda": opts.coherence_lambda,
                        "coherence_lock_threshold": opts.coherence_lock_threshold,
                        "coherence_min_delta": opts.coherence_min_delta,
-                       "multiview_retry_below": opts.multiview_retry_below},
+                       "multiview_retry_below": opts.multiview_retry_below,
+                       "bypass_cache": opts.bypass_cache},
            "engines_used": used,
            "engines": [{k: s[k] for k in ("name", "label", "version", "model", "case_aware")}
                        for s in engine_statuses() if s["name"] in used],

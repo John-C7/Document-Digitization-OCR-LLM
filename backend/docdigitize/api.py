@@ -42,12 +42,15 @@ from . import (
     security,
     vlm,
 )
+from .cache import SessionLexiconCollector, get_cache
 from .config import DEFAULT_WEIGHTS, settings
 from .correct import PRESETS, CorrectionRequest, correct
 from .errors import InputError, NotFound
 from .imaging import PreprocessOptions, decode
 from .model import ConsensusLine, Hypothesis, Word
 from .pipeline import RunOptions, run_page
+
+_DEFAULT_CORRECT = correct
 
 log = logging.getLogger("docdigitize.api")
 
@@ -224,7 +227,8 @@ def _options(raw: str | None) -> RunOptions:
                       coherence_lambda=float(coherence_lambda),
                       coherence_lock_threshold=float(coherence_lock_threshold),
                       coherence_min_delta=float(coherence_min_delta),
-                      multiview_retry_below=float(multiview_retry_below) if multiview_retry_below is not None else None)
+                      multiview_retry_below=float(multiview_retry_below) if multiview_retry_below is not None else None,
+                      bypass_cache=bool(o.get("bypass_cache", False)))
 
 
 @app.post("/api/runs")
@@ -281,7 +285,11 @@ async def create_run(request: Request, stream: bool = False, file: UploadFile | 
             acquired = True
             t = time.perf_counter()
             emit("queued", "done", {"pages": len(pages_bgr)})
-            pages = [run_page(i, img, opts, emit, cancel_check=job.check) for i, img in enumerate(pages_bgr)]
+            sess_lex = SessionLexiconCollector()
+            pages = [
+                run_page(i, img, opts, emit, cancel_check=job.check, session_lexicon=sess_lex)
+                for i, img in enumerate(pages_bgr)
+            ]
             job.check()
             runs.save_pages(run_id, pages)
             job.check()
@@ -433,6 +441,7 @@ class CorrectBody(BaseModel):
     cloud_consent: bool | None = None
     max_retries: int | None = Field(None, ge=0, le=5)
     timeout_s: float | None = Field(None, gt=0, le=300)
+    bypass_cache: bool = False
 
     @field_validator("model")
     @classmethod
@@ -529,7 +538,10 @@ def correct_run(run_id: str, body: CorrectBody, x_gemini_key: str | None = Heade
             locked_words=locked_by_page.get(p["index"]) or None,
         )
         image = runs.page_image(run_id, p["index"], "deskewed").read_bytes() if body.vision else None
-        res = correct(_lines_of(p), req, image)
+        if correct is _DEFAULT_CORRECT:
+            res = correct(_lines_of(p), req, image, cache=get_cache(), bypass_cache=body.bypass_cache)
+        else:
+            res = correct(_lines_of(p), req, image)
         pages[str(p["index"])] = res["lines"]
         diffs[str(p["index"])] = res["diff"]
         audits[str(p["index"])] = res.get("audit", [])
@@ -738,8 +750,18 @@ def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check
         with jobs._lock:
             job.state = "running"
         t = time.perf_counter()
-        pages = [run_page(i, img, opts, job.progress, cancel_check=lambda: (cancel_check(), job.check()))
-                 for i, img in enumerate(pages_bgr)]
+        sess_lex = SessionLexiconCollector()
+        pages = [
+            run_page(
+                i,
+                img,
+                opts,
+                job.progress,
+                cancel_check=lambda: (cancel_check(), job.check()),
+                session_lexicon=sess_lex,
+            )
+            for i, img in enumerate(pages_bgr)
+        ]
         cancel_check()
         job.check()
         runs.save_pages(run_id, pages)
@@ -886,6 +908,16 @@ def export_run(run_id: str, fmt: str):
     ext = "xml" if fmt == "alto" else fmt
     return Response(body, media_type=EXPORTS[fmt],
                     headers={"Content-Disposition": f'attachment; filename="{stem}.{ext}"'})
+
+
+@app.get("/api/cache/stats")
+def cache_stats() -> dict:
+    return get_cache().stats()
+
+
+@app.delete("/api/cache")
+def clear_cache() -> dict:
+    return get_cache().clear()
 
 
 @app.get("/api/eval")
