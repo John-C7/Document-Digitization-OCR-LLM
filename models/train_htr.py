@@ -1542,6 +1542,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("output_htr_v2"))
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--grad-accum",
+        "--grad-accumulation-steps",
+        dest="grad_accum",
+        type=int,
+        default=1,
+        help="Number of micro-batches to accumulate before each optimizer step.",
+    )
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--dropout", type=float, default=0.1)
@@ -1819,6 +1827,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from torch.utils.data import DataLoader
 
     args = parse_args(argv)
+    if args.grad_accum < 1:
+        raise ValueError(f"--grad-accum must be >= 1, got {args.grad_accum}")
     target_height = _resolve_target_height(args)
     is_v3 = args.arch == V3_MODEL_ARCHITECTURE
 
@@ -1982,21 +1992,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     criterion = nn.CTCLoss(blank=0, zero_infinity=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    steps_per_epoch = max(1, len(train_loader))
-    total_steps = args.epochs * steps_per_epoch
+    updates_per_epoch = max(1, math.ceil(len(train_loader) / args.grad_accum))
+    total_steps = args.epochs * updates_per_epoch
     if args.scheduler == "cosine":
         scheduler = _build_cosine_scheduler(
             optimizer,
             total_steps=total_steps,
             warmup_steps=int(round(total_steps * args.warmup_ratio)),
-            cooldown_steps=args.cooldown_epochs * steps_per_epoch,
+            cooldown_steps=args.cooldown_epochs * updates_per_epoch,
         )
     else:
         scheduler = torch.optim.lr_scheduler.OneCycleLR(
             optimizer,
             max_lr=args.lr,
             epochs=args.epochs,
-            steps_per_epoch=steps_per_epoch,
+            steps_per_epoch=updates_per_epoch,
         )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
 
@@ -2029,16 +2039,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
         active_model.train()
+        optimizer.zero_grad(set_to_none=True)
         train_loss = 0.0
         n_batches = 0
-        for batch in train_loader:
+        for step, batch in enumerate(train_loader, start=1):
             images, targets, input_lengths, target_lengths, _, key_padding_mask = _unpack_batch(batch)
             images = images.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             input_lengths = input_lengths.to(device, non_blocking=True)
             target_lengths = target_lengths.to(device, non_blocking=True)
             kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
-            optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 out = _forward_model(active_model, images, key_padding_mask=kpm, return_aux=is_v3)
             if is_v3 and isinstance(out, tuple):
@@ -2055,17 +2065,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logits = out
                 log_probs = logits.float().log_softmax(dim=-1)
                 loss = criterion(log_probs, targets, input_lengths, target_lengths)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scale_before = scaler.get_scale()
-            scaler.step(optimizer)
-            scaler.update()
-            if not scaler.is_enabled() or scaler.get_scale() >= scale_before:
-                scheduler.step()
-            ema.update(model)
+            scaled_loss = loss / float(args.grad_accum)
+            scaler.scale(scaled_loss).backward()
             train_loss += float(loss.item())
             n_batches += 1
+
+            is_step = (step % args.grad_accum == 0) or (step == len(train_loader))
+            if is_step:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                if not scaler.is_enabled() or scaler.get_scale() >= scale_before:
+                    scheduler.step()
+                ema.update(model)
 
         avg_train_loss = train_loss / max(1, n_batches)
         val_loss, val_cer, val_wer = _evaluate(

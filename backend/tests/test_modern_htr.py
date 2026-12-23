@@ -854,3 +854,18 @@ def test_htr_datasets_fold_latin_accents_preserves_base_letters():
     assert "".join(htr.FULL_ASCII_CHARS[i - 1] for i in encoded) == folded
     with_blanks = [tok for i in encoded for tok in (i, 0)]
     assert htr.decode_ctc_greedy(with_blanks) == folded
+
+
+def test_grad_accum_and_alias_cli_parsing():
+    htr = _load_train_htr()
+    trocr = _load_train_trocr()
+
+    assert htr.parse_args([]).grad_accum == 1
+    assert htr.parse_args(["--grad-accum", "4"]).grad_accum == 4
+    assert htr.parse_args(["--grad-accumulation-steps", "2"]).grad_accum == 2
+
+    assert trocr.parse_args([]).grad_accum == 1
+    assert trocr.parse_args(["--grad-accum", "4"]).grad_accum == 4
+    assert trocr.parse_args(["--grad-accumulation-steps", "3"]).grad_accum == 3
+    assert trocr.parse_args([]).gradient_checkpointing is False
+    assert trocr.parse_args(["--gradient-checkpointing"]).gradient_checkpointing is True

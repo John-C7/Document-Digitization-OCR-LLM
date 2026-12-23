@@ -36,7 +36,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("output_trocr_v3"))
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument(
+        "--grad-accum",
+        "--grad-accumulation-steps",
+        dest="grad_accum",
+        type=int,
+        default=1,
+        help="Number of micro-batches to accumulate before each optimizer step.",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable gradient checkpointing on the TrOCR model to reduce VRAM usage.",
+    )
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
@@ -300,6 +312,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if getattr(model.config, "vocab_size", None) is None:
         model.config.vocab_size = model.config.decoder.vocab_size
     model.to(device)
+    if args.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable()
+            if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+                model.config.use_cache = False
+            print("Enabled gradient checkpointing on TrOCR model.")
+        except Exception as exc:
+            print(f"Warning: gradient_checkpointing_enable() skipped: {exc}")
 
     train_ds = _make_dataset(
         train_raw,
@@ -403,6 +423,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     scheduler.step()
 
         avg_train_loss = train_loss / max(1, n_batches)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         val_cer, val_wer = _evaluate(
             model,
             processor,
@@ -443,6 +465,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         best_model = VisionEncoderDecoderModel.from_pretrained(args.output_dir).to(device)
     else:
         best_model = model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     test_cer, test_wer = _evaluate(
         best_model,
         processor,
