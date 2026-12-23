@@ -93,5 +93,10 @@ class Settings:
     require_cloud_consent: bool = field(default_factory=lambda: _flag("REQUIRE_CLOUD_CONSENT", False))
     run_retention_days: float = field(default_factory=lambda: float(_env("RUN_RETENTION_DAYS", "0")))
 
+    crnn_kenlm_path: str = field(default_factory=lambda: _env("CRNN_KENLM_PATH"))
+    crnn_kenlm_alpha: float = field(default_factory=lambda: float(_env("CRNN_KENLM_ALPHA", "0.5")))
+    crnn_kenlm_beta: float = field(default_factory=lambda: float(_env("CRNN_KENLM_BETA", "1.0")))
+    coherence_mlm_onnx_path: str = field(default_factory=lambda: _env("COHERENCE_MLM_ONNX_PATH"))
+
 
 settings = Settings()

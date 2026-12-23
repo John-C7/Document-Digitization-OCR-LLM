@@ -11,10 +11,10 @@ import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 
-from . import engines, rover, structure, tables
+from . import coherence, engines, rover, structure, tables
 from .config import DEFAULT_WEIGHTS, settings
 from .errors import InputError
 from .imaging import ImageQualityReport, Prepared, PreprocessOptions, preprocess
@@ -47,6 +47,12 @@ class RunOptions:
     detect_tables: bool = False
     max_workers: int | None = None
     profile: bool = False
+    coherence_rescore: bool = False
+    coherence_backend: str = "ngram"
+    coherence_lambda: float = 0.35
+    coherence_lock_threshold: float = 0.85
+    coherence_min_delta: float = 0.15
+    multiview_retry_below: float | None = None
 
 
 @dataclass
@@ -65,6 +71,7 @@ class PageResult:
     structure: dict | None = None
     tables: list[dict] = field(default_factory=list)
     profile: dict | None = None
+    coherence_edits: list[dict] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -111,7 +118,18 @@ def _nfc_hypothesis(engine_name: str, hyp: Hypothesis) -> Hypothesis:
         else tok
         for tok in hyp.tokens
     ]
-    return Hypothesis(engine=engine_name, text=text, conf=hyp.conf, tokens=tokens, ms=hyp.ms)
+    alternatives = [
+        (unicodedata.normalize("NFC", alt_text), float(alt_score))
+        for alt_text, alt_score in hyp.alternatives
+    ]
+    return Hypothesis(
+        engine=engine_name,
+        text=text,
+        conf=hyp.conf,
+        tokens=tokens,
+        ms=hyp.ms,
+        alternatives=alternatives,
+    )
 
 
 def _profile_stage(profiler: StageProfiler | None, name: str):
@@ -236,6 +254,102 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
                                               region_id=line.region_id, reading_order=line.reading_order))
     timings["rover"] = (time.perf_counter() - t) * 1000
     progress("rover", "done", {"page": index, "ms": round(timings["rover"])})
+
+    if opts.multiview_retry_below is not None and result_lines and hyps:
+        def _needs_retry(rl: ConsensusLine, threshold: float) -> bool:
+            if rl.conf < threshold:
+                return True
+            if len(rl.hypotheses) == 1:
+                only_hyp = next(iter(rl.hypotheses.values()))
+                if only_hyp.conf is not None and only_hyp.conf < threshold:
+                    return True
+            return False
+
+        low_idxs = [i for i, rl in enumerate(result_lines) if _needs_retry(rl, opts.multiview_retry_below)]
+        if low_idxs:
+            _check()
+            t_mv = time.perf_counter()
+            progress("multiview_retry", "start", {"page": index, "lines": len(low_idxs)})
+            with _profile_stage(profiler, "multiview_retry"):
+                import cv2
+
+                alt_enhanced = cv2.createCLAHE(clipLimit=3.5, tileGridSize=(8, 8)).apply(prep.normalized)
+                alt_binary = cv2.adaptiveThreshold(
+                    alt_enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 12
+                )
+                alt_prep = Prepared(
+                    original=prep.original,
+                    color=prep.color,
+                    gray=prep.gray,
+                    normalized=prep.normalized,
+                    enhanced=alt_enhanced,
+                    binary=alt_binary,
+                    skew_deg=prep.skew_deg,
+                    stages=dict(prep.stages),
+                    applied_stages=list(prep.applied_stages),
+                    quality=prep.quality,
+                    views=dict(prep.views),
+                )
+                low_lines = [lines[i] for i in low_idxs]
+                updated_idxs: set[int] = set()
+                for name in list(hyps):
+                    _check()
+                    eng = engines.get(name)
+                    if eng is None:
+                        continue
+                    try:
+                        retry_out = eng.read(alt_prep, low_lines)
+                    except Exception as ex:
+                        log.warning("multiview retry failed for engine %s: %s", name, ex)
+                        continue
+                    _check()
+                    for pos, li in enumerate(low_idxs):
+                        if pos >= len(retry_out):
+                            continue
+                        cand = _nfc_hypothesis(name, retry_out[pos])
+                        orig = hyps[name][li]
+                        if (
+                            cand.text
+                            and cand.conf is not None
+                            and orig.conf is not None
+                            and cand.conf > orig.conf
+                        ):
+                            hyps[name][li] = cand
+                            updated_idxs.add(li)
+                if updated_idxs:
+                    case_aware = {name: engines.get(name).case_aware for name in hyps}
+                    for li in sorted(updated_idxs):
+                        per_line = {name: hs[li] for name, hs in hyps.items()}
+                        words = rover.vote(per_line, opts.weights, case_aware, lexicon(), flag_below=opts.flag_below)
+                        rover.sentence_case_fix(words, case_aware)
+                        conf = sum(wd.conf for wd in words) / len(words) if words else 0.0
+                        line = lines[li]
+                        result_lines[li] = ConsensusLine(
+                            id=line.id, box=line.box, quad=line.quad, hypotheses=per_line,
+                            words=words, text=" ".join(wd.text for wd in words), conf=round(conf, 3),
+                            region_id=line.region_id, reading_order=line.reading_order,
+                        )
+            timings["multiview_retry"] = (time.perf_counter() - t_mv) * 1000
+            progress("multiview_retry", "done", {"page": index, "ms": round(timings["multiview_retry"])})
+
+    coherence_edits: list[dict] = []
+    if opts.coherence_rescore:
+        _check()
+        t_coh = time.perf_counter()
+        progress("coherence", "start", {"page": index})
+        with _profile_stage(profiler, "coherence"):
+            result_lines, raw_edits = coherence.rescore_lines(
+                result_lines,
+                backend=opts.coherence_backend,
+                lam=opts.coherence_lambda,
+                lock_threshold=opts.coherence_lock_threshold,
+                min_delta=opts.coherence_min_delta,
+                lexicon=lexicon(),
+            )
+            coherence_edits = [asdict(e) for e in raw_edits]
+        timings["coherence"] = (time.perf_counter() - t_coh) * 1000
+        progress("coherence", "done", {"page": index, "ms": round(timings["coherence"]), "edits": len(coherence_edits)})
+
     page_tables: list[dict] = []
     if opts.detect_tables:
         _check()
@@ -255,4 +369,5 @@ def run_page(index: int, bgr, opts: RunOptions, progress: Progress = _noop,
                       applied_stages=list(prep.applied_stages),
                       structure=structure.structure_to_dict(page_structure) if page_structure is not None else None,
                       tables=page_tables,
-                      profile=profiler.to_dict() if profiler is not None else None)
+                      profile=profiler.to_dict() if profiler is not None else None,
+                      coherence_edits=coherence_edits)

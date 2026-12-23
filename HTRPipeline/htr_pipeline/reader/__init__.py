@@ -12,7 +12,26 @@ import onnxruntime as ort
 
 from ..model_files import model_path
 
-from .ctc import ctc_best_path, ctc_single_word_beam_search, PrefixTree
+from .ctc import (
+    PrefixTree,
+    ctc_best_path,
+    ctc_kenlm_beam_search,
+    ctc_prefix_beam_search,
+    ctc_prefix_beam_search_top_k,
+    ctc_single_word_beam_search,
+)
+
+__all__ = [
+    'PrefixTree',
+    'ctc_best_path',
+    'ctc_kenlm_beam_search',
+    'ctc_prefix_beam_search',
+    'ctc_prefix_beam_search_top_k',
+    'ctc_single_word_beam_search',
+    'model_sha256',
+    'read',
+    'transform',
+]
 
 _GPU_PROVIDERS = (
     'CUDAExecutionProvider',
@@ -130,7 +149,9 @@ def read(img: np.ndarray, decoder: str, prefix_tree: Optional[PrefixTree] = None
         text = ctc_best_path(outputs[0], chars)[0]
     elif decoder == 'word_beam_search':
         text = ctc_single_word_beam_search(outputs[0], chars, 25, prefix_tree)[0]
+    elif decoder == 'prefix_beam_search':
+        text = ctc_prefix_beam_search(outputs[0], chars)[0][0]
     else:
-        raise Exception('Unknown decoder. Available: "best_path" and "word_beam_search".')
+        raise Exception('Unknown decoder. Available: "best_path", "word_beam_search" and "prefix_beam_search".')
 
     return text

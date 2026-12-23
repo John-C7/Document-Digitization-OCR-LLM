@@ -343,6 +343,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fresh", action="store_true", help="ignore the OCR cache")
     ap.add_argument("--llm", action="store_true", help="also evaluate LLM correction (needs a key or local model)")
+    ap.add_argument("--coherence", action="store_true", help="also evaluate local coherence rescoring on cached lines")
+    ap.add_argument("--coherence-backend", choices=["ngram", "mlm_onnx"], default="ngram",
+                    help="coherence rescorer backend (default: ngram)")
     ap.add_argument("--no-preprocess-ablation", action="store_true")
     args = ap.parse_args()
 
@@ -396,6 +399,8 @@ def main() -> int:
             entry["preprocess_off"] = {e: score_system(items, rc, e) for e in ENGINES}
             entry["preprocess_off"]["rover"] = score_system(items, rc, "rover", DEFAULT_WEIGHTS)
             entry["preprocess_off"]["rover_adaptive"] = score_system(items, rc, "rover_adaptive", DEFAULT_WEIGHTS)
+        if args.coherence:
+            entry["coherence"] = coherence_eval(items, cache, DEFAULT_WEIGHTS, backend=args.coherence_backend)
         if args.llm:
             entry["llm"] = llm_eval(items, cache)
         results["datasets"][name] = entry
@@ -407,6 +412,72 @@ def main() -> int:
     (EVAL / "RESULTS.md").write_text(render(results), encoding="utf-8")
     print(render(results))
     return 0
+
+
+def coherence_eval(items: list[dict], cache: dict, weights: dict, *, backend: str = "ngram") -> dict:
+    from docdigitize import coherence
+    from docdigitize.model import ConsensusLine
+
+    base_pairs: list[tuple[str, str]] = []
+    cand_pairs: list[tuple[str, str]] = []
+    totals = {
+        "total_edits": 0,
+        "numeric_total": 0,
+        "numeric_edited": 0,
+        "proper_noun_total": 0,
+        "proper_noun_edited": 0,
+        "helpful_edits": 0,
+        "clean_word_overcorrections": 0,
+    }
+    saw_ref_comparison = False
+    lex = lexicon()
+    for it in items:
+        c = cache[it["id"]]
+        lines: list[ConsensusLine] = []
+        for i, line in enumerate(c["lines"]):
+            hs = hyps_of(line)
+            words = rover.vote(hs, weights, CASE_AWARE, lex)
+            rover.sentence_case_fix(words, CASE_AWARE)
+            conf = sum(w.conf for w in words) / len(words) if words else 0.0
+            lines.append(ConsensusLine(i, (0, 0, 0, 0), [], hs, words, " ".join(w.text for w in words), conf))
+        rescored, edits = coherence.rescore_lines(lines, backend=backend, lexicon=lex)
+        base_pairs.append((it["gt"], "\n".join(cl.text for cl in lines if cl.text)))
+        cand_pairs.append((it["gt"], "\n".join(cl.text for cl in rescored if cl.text)))
+        ref_lines = it["gt"].splitlines() if len(lines) > 1 else [it["gt"]]
+        item_stats = coherence.evaluate_preservation_stats(
+            edits, orig_lines=lines, ref_lines=ref_lines
+        )
+        for key in ("total_edits", "numeric_total", "numeric_edited", "proper_noun_total", "proper_noun_edited"):
+            totals[key] += item_stats[key]
+        if item_stats["helpful_edits"] is not None and item_stats["clean_word_overcorrections"] is not None:
+            saw_ref_comparison = True
+            totals["helpful_edits"] += item_stats["helpful_edits"]
+            totals["clean_word_overcorrections"] += item_stats["clean_word_overcorrections"]
+    preservation = {
+        "total_edits": totals["total_edits"],
+        "numeric_total": totals["numeric_total"],
+        "numeric_edited": totals["numeric_edited"],
+        "numeric_preserved_rate": (
+            round(1.0 - totals["numeric_edited"] / totals["numeric_total"], 4)
+            if totals["numeric_total"]
+            else None
+        ),
+        "proper_noun_total": totals["proper_noun_total"],
+        "proper_noun_edited": totals["proper_noun_edited"],
+        "proper_noun_preserved_rate": (
+            round(1.0 - totals["proper_noun_edited"] / totals["proper_noun_total"], 4)
+            if totals["proper_noun_total"]
+            else None
+        ),
+        "helpful_edits": totals["helpful_edits"] if saw_ref_comparison else None,
+        "clean_word_overcorrections": totals["clean_word_overcorrections"] if saw_ref_comparison else None,
+    }
+    return {
+        "backend": backend,
+        "metrics": metrics.pooled(cand_pairs),
+        "bootstrap_vs_rover": paired_bootstrap_ci(base_pairs, cand_pairs),
+        "preservation": preservation,
+    }
 
 
 def llm_eval(items: list[dict], cache: dict) -> dict:
@@ -502,6 +573,22 @@ def render(r: dict) -> str:
             if pr.get("stage_mean_ms"):
                 stage_str = ", ".join(f"{k}={v:.1f}ms" for k, v in pr["stage_mean_ms"].items())
                 out += [f"Mean stage latency (note: `read:*` stages run concurrently; `read:paddle` retrieves text already recognized during `detect`): {stage_str}.", ""]
+        if "coherence" in d:
+            coh = d["coherence"]
+            cm = coh["metrics"]
+            cp = coh["preservation"]
+            cb = coh["bootstrap_vs_rover"]["cer"]
+            pn_rate = pct(cp["proper_noun_preserved_rate"])
+            num_rate = pct(cp["numeric_preserved_rate"])
+            out += [
+                (
+                    f"Coherence rescoring (`{coh['backend']}`): CER {pct(cm['cer'])}%, WER {pct(cm['wer'])}% "
+                    f"(CER delta vs ROVER {cb['delta'] * 100:+.2f} pp [{cb['ci_low'] * 100:+.2f}, {cb['ci_high'] * 100:+.2f}]); "
+                    f"{cp['total_edits']} edits, proper-noun preservation {pn_rate}%, numeric preservation {num_rate}%, "
+                    f"clean-word overcorrections {cp['clean_word_overcorrections']}."
+                ),
+                "",
+            ]
         if "llm" in d:
             out += ["LLM correction:", "", "| Mode | CER | WER | failures |", "|---|---:|---:|---:|"]
             for mode, m in d["llm"].items():

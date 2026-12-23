@@ -34,6 +34,25 @@ export interface RunOptions {
   detect_tables?: boolean;
   max_workers?: number;
   profile?: boolean;
+  coherence_rescore?: boolean;
+  coherence_backend?: 'ngram' | 'mlm_onnx';
+  coherence_lambda?: number;
+  coherence_lock_threshold?: number;
+  coherence_min_delta?: number;
+  multiview_retry_below?: number | null;
+}
+
+export interface CoherenceEdit {
+  line_id: number;
+  word_idx: number;
+  original: string;
+  replacement: string;
+  candidates_scored: number;
+  ocr_score: number;
+  lm_score: number;
+  margin: number;
+  backend: string;
+  reason: string;
 }
 
 export interface Word {
@@ -52,7 +71,7 @@ export interface Word {
 
 export interface Line {
   id: number; box: Box; quad: number[][]; text: string; conf: number;
-  hypotheses: Record<string, { text: string; conf: number | null }>;
+  hypotheses: Record<string, { text: string; conf: number | null; alternatives?: [string, number][] }>;
   words: Word[];
   region_id?: string | null;
   reading_order?: number | null;
@@ -63,6 +82,7 @@ export interface Page {
   timings_ms: Record<string, number>;        // preprocess, detect, read:<engine>, rover
   images: Record<Stage, string>;             // URLs (JPEG)
   lines: Line[];
+  coherence_edits?: CoherenceEdit[];
   structure?: Record<string, unknown> | null;
   tables?: Record<string, unknown>[];
   profile?: { page_index: number; total_ms: number; peak_mem_kb: number | null;

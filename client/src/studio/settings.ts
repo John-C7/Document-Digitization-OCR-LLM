@@ -9,6 +9,10 @@ export interface StudioSettings {
   enabled: Record<EngineName, boolean>;
   weights: Record<EngineName, number>;
   run_zero_weight?: boolean;
+  coherence_rescore: boolean;
+  coherence_backend: 'ngram' | 'mlm_onnx';
+  coherence_lambda: number;
+  coherence_lock_threshold: number;
 }
 
 const KEY = 'dd-studio-settings';
@@ -22,6 +26,10 @@ export function defaults(weights: Partial<Record<EngineName, number>> = FALLBACK
     enabled: { paddle: true, crnn: true, tesseract: true, easyocr: true },
     weights: { ...FALLBACK_WEIGHTS, ...weights },
     run_zero_weight: false,
+    coherence_rescore: false,
+    coherence_backend: 'ngram',
+    coherence_lambda: 0.35,
+    coherence_lock_threshold: 0.85,
   };
 }
 
@@ -31,11 +39,23 @@ function load(): StudioSettings | null {
     if (!raw) return null;
     const s = JSON.parse(raw) as Partial<StudioSettings>;
     const d = defaults();
+    const backend = s.coherence_backend === 'mlm_onnx' || s.coherence_backend === 'ngram'
+      ? s.coherence_backend
+      : d.coherence_backend;
     return {
       preprocess: { ...d.preprocess, ...s.preprocess },
       enabled: { ...d.enabled, ...s.enabled },
       weights: { ...d.weights, ...s.weights },
       run_zero_weight: s.run_zero_weight ?? d.run_zero_weight,
+      coherence_rescore: typeof s.coherence_rescore === 'boolean' ? s.coherence_rescore : d.coherence_rescore,
+      coherence_backend: backend,
+      coherence_lambda: typeof s.coherence_lambda === 'number' && Number.isFinite(s.coherence_lambda)
+        ? Math.min(5, Math.max(0, s.coherence_lambda))
+        : d.coherence_lambda,
+      coherence_lock_threshold:
+        typeof s.coherence_lock_threshold === 'number' && Number.isFinite(s.coherence_lock_threshold)
+          ? Math.min(1, Math.max(0, s.coherence_lock_threshold))
+          : d.coherence_lock_threshold,
     };
   } catch {
     return null;
@@ -74,10 +94,17 @@ export function useStudioSettings() {
 
 export function toOptions(s: StudioSettings): RunOptions {
   const engines = ENGINES.filter((e) => s.enabled[e]);
-  return {
+  const opts: RunOptions = {
     preprocess: s.preprocess,
     engines,
     weights: Object.fromEntries(engines.map((e) => [e, s.weights[e]])),
     run_zero_weight: Boolean(s.run_zero_weight),
   };
+  if (s.coherence_rescore) {
+    opts.coherence_rescore = true;
+    opts.coherence_backend = s.coherence_backend;
+    opts.coherence_lambda = s.coherence_lambda;
+    opts.coherence_lock_threshold = s.coherence_lock_threshold;
+  }
+  return opts;
 }

@@ -162,6 +162,48 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
         </label>
       </section>
 
+      <section className="panel-section" aria-labelledby="h-coh">
+        <h2 id="h-coh" className="panel-title">
+          Line coherence rescorer
+        </h2>
+        <label className="switch">
+          <span>Rescore flagged words</span>
+          <input
+            type="checkbox"
+            checked={settings.coherence_rescore}
+            onChange={(ev) => update((s) => ({ ...s, coherence_rescore: ev.target.checked }))}
+            disabled={disabled}
+          />
+        </label>
+        {settings.coherence_rescore && (
+          <div className="field-row">
+            <span className="field-label" id="coh-backend-label">
+              Backend
+            </span>
+            <div className="seg" role="radiogroup" aria-labelledby="coh-backend-label">
+              {([
+                { value: 'ngram', label: 'N-gram' },
+                { value: 'mlm_onnx', label: 'MLM (ONNX)' },
+              ] as const).map((b) => (
+                <button
+                  key={b.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={settings.coherence_backend === b.value}
+                  onClick={() => update((s) => ({ ...s, coherence_backend: b.value }))}
+                  disabled={disabled}
+                >
+                  {b.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <p className="hint">
+          Runs offline on flagged words only, picking among existing OCR candidates using line context.
+        </p>
+      </section>
+
       <section className="panel-section" aria-labelledby="h-gt">
         <h2 id="h-gt" className="panel-title">
           Ground truth <span className="optional">optional</span>

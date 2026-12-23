@@ -33,6 +33,21 @@ class Hypothesis:
     conf: float | None = None
     tokens: list[Token] = field(default_factory=list)
     ms: float = 0.0
+    alternatives: list[tuple[str, float]] = field(default_factory=list)
+
+
+@dataclass
+class CoherenceEdit:
+    line_id: int
+    word_idx: int
+    original: str
+    replacement: str
+    candidates_scored: int
+    ocr_score: float
+    lm_score: float
+    margin: float
+    backend: str
+    reason: str
 
 
 @dataclass
