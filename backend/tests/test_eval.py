@@ -177,6 +177,9 @@ def test_SC_005_02_ocr_runs_once_then_comes_from_the_cache(tmp_path, monkeypatch
 
     class Page:
         timings_ms = {}
+        applied_stages = ()
+        quality = None
+        profile = None
         lines = [ConsensusLine(0, (0, 0, 1, 1), [], {"paddle": Hypothesis("paddle", "hi", 0.9)}, [], "hi", 1.0)]
 
     monkeypatch.setattr(run_eval, "CACHE", tmp_path)

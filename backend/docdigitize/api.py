@@ -13,6 +13,7 @@ The built studio (client/dist) is served at / when present, so `make serve` is o
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -202,8 +203,9 @@ def _options(raw: str | None) -> RunOptions:
 
 
 @app.post("/api/runs")
-async def create_run(stream: bool = False, file: UploadFile | None = File(None), sample_id: str | None = Form(None),
-                     options: str | None = Form(None), ground_truth: str | None = Form(None)):
+async def create_run(request: Request, stream: bool = False, file: UploadFile | None = File(None),
+                     sample_id: str | None = Form(None), options: str | None = Form(None),
+                     ground_truth: str | None = Form(None)):
     opts = _options(options)
     if file is not None and file.filename:
         max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -286,13 +288,28 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
                 yield json.dumps(ev) + "\n"
         return StreamingResponse(gen(), media_type="application/x-ndjson")
 
-    def drain() -> dict | None:
-        last = None
-        while (ev := events.get()) is not None:
-            last = ev
-        return last
-
-    last = await run_in_threadpool(drain)
+    last = None
+    done = False
+    try:
+        while not done:
+            while True:
+                try:
+                    ev = events.get_nowait()
+                except queue.Empty:
+                    break
+                if ev is None:
+                    done = True
+                    break
+                last = ev
+            if done:
+                break
+            if await request.is_disconnected():
+                job.cancel.set()
+                return JSONResponse({"error": "The run was cancelled.", "run_id": run_id}, status_code=409)
+            await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
+        job.cancel.set()
+        raise
     if last and last["type"] == "result":
         return last["run"]
     if last and last["type"] == "cancelled":
@@ -830,6 +847,8 @@ def export_run(run_id: str, fmt: str):
     else:
         body = {"txt": export.to_text, "md": export.to_markdown, "json": export.to_json,
                 "alto": export.to_alto, "csv": export.to_tables_csv}[fmt](run)
+        if fmt == "csv" and not body:
+            raise NotFound("No tables were detected in this run.")
     ext = "xml" if fmt == "alto" else fmt
     return Response(body, media_type=EXPORTS[fmt],
                     headers={"Content-Disposition": f'attachment; filename="{stem}.{ext}"'})

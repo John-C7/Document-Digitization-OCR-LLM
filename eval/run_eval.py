@@ -18,13 +18,16 @@ Corpus rates are pooled (total edits / total reference length).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import itertools
 import json
 import platform
 import random
+import statistics
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "HTRPipeline")]
@@ -72,10 +75,13 @@ def ocr(dataset: str, item: dict, fresh: bool, tag: str = "", popts: PreprocessO
     if path.exists() and not fresh:
         return json.loads(path.read_text(encoding="utf-8"))
     opts = RunOptions(engines=list(ENGINES), weights={e: 1.0 for e in ENGINES},
-                      preprocess=popts or PreprocessOptions())
+                      preprocess=popts or PreprocessOptions(), profile=True)
     t = time.perf_counter()
     page = run_page(0, cv2.imread(str(item["image"])), opts)
     data = {"id": item["id"], "seconds": round(time.perf_counter() - t, 2), "timings_ms": page.timings_ms,
+            "applied_stages": list(page.applied_stages),
+            "quality": dataclasses.asdict(page.quality) if page.quality is not None else None,
+            "profile": page.profile,
             "lines": [{e: {"text": h.text, "conf": h.conf, "tokens": [[tk.text, tk.conf] for tk in h.tokens]}
                        for e, h in line.hypotheses.items()} for line in page.lines]}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,20 +96,93 @@ def hyps_of(line: dict) -> dict[str, Hypothesis]:
 CASE_AWARE = {"paddle": True, "crnn": False, "tesseract": True, "easyocr": True}
 
 
+def adaptive_weights_for(cached: dict, base_weights: dict) -> dict:
+    q = cached.get("quality")
+    return rover.adaptive_weights(base_weights, SimpleNamespace(**q) if isinstance(q, dict) else q)
+
+
 def system_text(cached: dict, system: str, weights: dict | None = None,
                 bonus: float = rover.LEXICON_BONUS) -> tuple[str, list]:
     """Text of one system on one item, plus ROVER words (for calibration)."""
     lines, words_all = [], []
+    eff_weights = adaptive_weights_for(cached, weights or DEFAULT_WEIGHTS) if system == "rover_adaptive" else weights
     for line in cached["lines"]:
         if system in ENGINES:
             lines.append(line.get(system, {}).get("text", ""))
             continue
         hs = hyps_of(line)
-        words = rover.vote(hs, weights, CASE_AWARE, lexicon(), bonus)
+        words = rover.vote(hs, eff_weights, CASE_AWARE, lexicon(), bonus)
         rover.sentence_case_fix(words, CASE_AWARE)
         lines.append(" ".join(w.text for w in words))
         words_all += words
     return "\n".join(x for x in lines if x), words_all
+
+
+def summarize_profile(cache: dict) -> dict:
+    stage_vals: dict[str, list[float]] = {}
+    wall_totals: list[float] = []
+    summed_totals: list[float] = []
+    peaks: list[float] = []
+    for c in cache.values():
+        t_ms = c.get("timings_ms") or {}
+        if t_ms:
+            for k, v in t_ms.items():
+                stage_vals.setdefault(k, []).append(float(v))
+            summed_totals.append(sum(float(v) for v in t_ms.values()))
+        secs = c.get("seconds")
+        if secs is not None:
+            wall_totals.append(float(secs) * 1000.0)
+        prof = c.get("profile") or {}
+        pm = prof.get("peak_mem_kb")
+        if pm is not None:
+            peaks.append(float(pm))
+
+    def _p95(vals: list[float]) -> float:
+        s = sorted(vals)
+        return round(_quantile(s, 0.95), 2) if s else 0.0
+
+    stage_mean_ms = {k: round(statistics.fmean(v), 2) for k, v in sorted(stage_vals.items())}
+    totals = wall_totals if wall_totals else summed_totals
+    return {
+        "total_ms": {
+            "mean": round(statistics.fmean(totals), 2) if totals else None,
+            "median": round(statistics.median(totals), 2) if totals else None,
+            "p95": _p95(totals) if totals else None,
+            "basis": "wall_clock" if wall_totals else "summed_stages",
+        },
+        "summed_stage_ms": {
+            "mean": round(statistics.fmean(summed_totals), 2) if summed_totals else None,
+        },
+        "stage_mean_ms": stage_mean_ms,
+        "peak_mem_kb": {
+            "mean": round(statistics.fmean(peaks), 2) if peaks else None,
+            "max": round(max(peaks), 2) if peaks else None,
+            "note": "StageProfiler/tracemalloc Python heap peak (excludes native C++/ONNX/Paddle allocations)",
+        },
+    }
+
+
+def check_llm_status() -> dict:
+    import urllib.error
+    import urllib.request
+
+    ollama_ok = False
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=1.5) as resp:
+            ollama_ok = resp.status == 200
+    except (urllib.error.URLError, OSError, TimeoutError):
+        ollama_ok = False
+    gemini_set = bool(settings.gemini_api_key)
+    openai_set = bool(settings.openai_api_key)
+    configured = gemini_set or openai_set or ollama_ok
+    return {
+        "configured": configured,
+        "provider": settings.llm_provider,
+        "ollama_reachable": ollama_ok,
+        "gemini_api_key_set": gemini_set,
+        "openai_api_key_set": openai_set,
+        "status": "available" if configured else "not_configured",
+    }
 
 
 def score_system(items: list[dict], cache: dict, system: str, weights: dict | None = None,
@@ -270,7 +349,7 @@ def main() -> int:
     sets = datasets()
     results: dict = {"version": __version__, "generated": time.strftime("%Y-%m-%d"), "machine":
                      f"{platform.machine()} {platform.system()}, CPU only", "commit": git_commit(),
-                     "command": "make eval", "datasets": {}}
+                     "command": "make eval", "llm_status": check_llm_status(), "datasets": {}}
     for e in ENGINES:
         eng = engines.get(e)
         if eng:
@@ -282,15 +361,21 @@ def main() -> int:
         cache = {it["id"]: ocr(name, it, args.fresh) for it in items}
         systems = {e: score_system(items, cache, e) for e in ENGINES}
         systems["rover"] = score_system(items, cache, "rover", DEFAULT_WEIGHTS)
+        systems["rover_adaptive"] = score_system(items, cache, "rover_adaptive", DEFAULT_WEIGHTS)
         systems["rover_equal"] = score_system(items, cache, "rover", {e: 1.0 for e in ENGINES})
         systems["rover_no_lexicon"] = score_system(items, cache, "rover", DEFAULT_WEIGHTS, 1.0)
         ablation = {f"without_{e}": score_system(items, cache, "rover", {**DEFAULT_WEIGHTS, e: 0.0}) for e in ENGINES}
         secs = [c["seconds"] for c in cache.values()]
+        adaptive_changed = sum(1 for c in cache.values() if adaptive_weights_for(c, DEFAULT_WEIGHTS) != DEFAULT_WEIGHTS)
         base_pairs = [(it["gt"], system_text(cache[it["id"]], "paddle")[0]) for it in items]
         cand_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", DEFAULT_WEIGHTS)[0]) for it in items]
+        adap_pairs = [(it["gt"], system_text(cache[it["id"]], "rover_adaptive", DEFAULT_WEIGHTS)[0]) for it in items]
         entry = {"items": len(items), "systems": systems, "ablation": ablation,
                  "calibration": calibration(items, cache, DEFAULT_WEIGHTS),
-                 "bootstrap": {"rover_vs_paddle": paired_bootstrap_ci(base_pairs, cand_pairs)},
+                 "adaptive_rover_items_adjusted": adaptive_changed,
+                 "profiling": summarize_profile(cache),
+                 "bootstrap": {"rover_vs_paddle": paired_bootstrap_ci(base_pairs, cand_pairs),
+                               "rover_adaptive_vs_rover": paired_bootstrap_ci(cand_pairs, adap_pairs)},
                  "seconds_per_item": round(sum(secs) / len(secs), 2)}
         if name == "iam" and len(items) >= 20:
             half = len(items) // 2
@@ -301,13 +386,16 @@ def main() -> int:
             entry["weight_search"] = {"dev_items": len(dev), "test_items": len(test), "weights": w, "lexicon_bonus": b,
                                       "test_tuned": score_system(test, cache, "rover", w, b),
                                       "test_default": score_system(test, cache, "rover", DEFAULT_WEIGHTS),
+                                      "test_adaptive": score_system(test, cache, "rover_adaptive", DEFAULT_WEIGHTS),
                                       "test_paddle": score_system(test, cache, "paddle"),
                                       "bootstrap_tuned_vs_default": paired_bootstrap_ci(ws_default_pairs, ws_tuned_pairs)}
         if not args.no_preprocess_ablation:
-            raw = PreprocessOptions(deskew=False, normalize_illumination=False, binarization="otsu")
+            raw = PreprocessOptions(deskew=False, normalize_illumination=False, binarization="otsu",
+                                    adaptive=False, clahe=False, denoise=False, perspective_correct=False)
             rc = {it["id"]: ocr(name, it, args.fresh, tag=".raw", popts=raw) for it in items}
             entry["preprocess_off"] = {e: score_system(items, rc, e) for e in ENGINES}
             entry["preprocess_off"]["rover"] = score_system(items, rc, "rover", DEFAULT_WEIGHTS)
+            entry["preprocess_off"]["rover_adaptive"] = score_system(items, rc, "rover_adaptive", DEFAULT_WEIGHTS)
         if args.llm:
             entry["llm"] = llm_eval(items, cache)
         results["datasets"][name] = entry
@@ -362,6 +450,8 @@ def render(r: dict) -> str:
         rows = [(LABELS[e], d["systems"][e]) for e in ENGINES] + [
             ("ROVER, equal weights", d["systems"]["rover_equal"]), ("ROVER, no lexicon bonus", d["systems"]["rover_no_lexicon"]),
             ("**ROVER (default)**", d["systems"]["rover"])]
+        if "rover_adaptive" in d["systems"]:
+            rows.append(("ROVER (adaptive weights)", d["systems"]["rover_adaptive"]))
         for label, m in rows:
             out.append(f"| {label} | {pct(m['cer'])} | {pct(m['wer'])} | {pct(m['cer_norm'])} | {pct(m['wer_norm'])} |")
         out += ["", "Ablation (ROVER without one engine):", "", "| Without | CER | CER norm |", "|---|---:|---:|"]
@@ -369,10 +459,12 @@ def render(r: dict) -> str:
             m = d["ablation"][f"without_{e}"]
             out.append(f"| {LABELS[e]} | {pct(m['cer'])} | {pct(m['cer_norm'])} |")
         if "preprocess_off" in d:
-            out += ["", "Preprocessing off (no deskew, no illumination normalisation, Otsu):", "",
+            out += ["", "Preprocessing off (no deskew, no illumination normalisation, no CLAHE, no adaptive denoise, Otsu):", "",
                     "| System | CER with | CER without |", "|---|---:|---:|"]
-            for e in ENGINES + ["rover"]:
-                out.append(f"| {LABELS.get(e, 'ROVER')} | {pct(d['systems'][e]['cer'])} | {pct(d['preprocess_off'][e]['cer'])} |")
+            for e in ENGINES + ["rover", "rover_adaptive"]:
+                if e in d["preprocess_off"]:
+                    lbl = LABELS.get(e, {"rover": "ROVER (default)", "rover_adaptive": "ROVER (adaptive weights)"}.get(e, e))
+                    out.append(f"| {lbl} | {pct(d['systems'][e]['cer'])} | {pct(d['preprocess_off'][e]['cer'])} |")
         c = d["calibration"]
         brier_part = f", Brier {c['brier']:.3f}" if "brier" in c else ""
         del_part = f" (incl. {c['deletions']} deletions)" if c.get("deletions") else ""
@@ -398,11 +490,25 @@ def render(r: dict) -> str:
             out += [f"Weights searched on {ws['dev_items']} dev lines, scored on {ws['test_items']} held-out lines: "
                     f"`{ws['weights']}`, lexicon bonus {ws['lexicon_bonus']} → CER {pct(ws['test_tuned']['cer'])} (default weights {pct(ws['test_default']['cer'])}, "
                     f"PP-OCRv6 alone {pct(ws['test_paddle']['cer'])}{ci_note}).", ""]
+        if "profiling" in d:
+            pr = d["profiling"]
+            tm = pr.get("total_ms") or {}
+            pk = pr.get("peak_mem_kb") or {}
+            if tm.get("mean") is not None:
+                basis = "wall-clock" if tm.get("basis") == "wall_clock" else "summed stages"
+                out += [f"Latency ({basis}): mean {tm['mean']:.1f} ms, median {tm['median']:.1f} ms, p95 {tm['p95']:.1f} ms."]
+            if pk.get("max") is not None:
+                out += [f"Peak Python heap (`tracemalloc`): mean {pk['mean']:.1f} KB, max {pk['max']:.1f} KB (excludes native allocations)."]
+            if pr.get("stage_mean_ms"):
+                stage_str = ", ".join(f"{k}={v:.1f}ms" for k, v in pr["stage_mean_ms"].items())
+                out += [f"Mean stage latency (note: `read:*` stages run concurrently; `read:paddle` retrieves text already recognized during `detect`): {stage_str}.", ""]
         if "llm" in d:
             out += ["LLM correction:", "", "| Mode | CER | WER | failures |", "|---|---:|---:|---:|"]
             for mode, m in d["llm"].items():
                 out.append(f"| {mode} ({m['model']}) | {pct(m['cer'])} | {pct(m['wer'])} | {m['failures']} |")
             out.append("")
+        elif r.get("llm_status") and not r["llm_status"].get("configured"):
+            out += ["LLM correction / selective VLM: **unmeasured** (no Ollama server at `localhost:11434`, `GEMINI_API_KEY` and `OPENAI_API_KEY` unset).", ""]
         out.append(f"Average time per item: {d['seconds_per_item']} s.")
         out.append("")
     return "\n".join(out)

@@ -26,6 +26,16 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def _opt_int(name: str) -> int | None:
+    v = _env(name)
+    if not v:
+        return None
+    try:
+        return int(v)
+    except ValueError as ex:
+        raise ValueError(f"Environment variable {name} must be an integer, got {v!r}") from ex
+
+
 def _flag(name: str, default: bool) -> bool:
     v = _env(name)
     return default if not v else v.lower() in ("1", "true", "yes", "on")
@@ -52,6 +62,13 @@ class Settings:
         e.strip() for e in (_env("ENGINES") or "paddle,crnn,tesseract,easyocr").split(",") if e.strip()))
     paddle_det_model: str = field(default_factory=lambda: _env("PADDLE_DET_MODEL", "PP-OCRv6_medium_det"))
     paddle_rec_model: str = field(default_factory=lambda: _env("PADDLE_REC_MODEL", "PP-OCRv6_medium_rec"))
+    paddle_det_limit_side_len: int | None = field(
+        default_factory=lambda: _opt_int("PADDLE_DET_LIMIT_SIDE_LEN")
+    )
+    paddle_det_limit_type: str = field(default_factory=lambda: _env("PADDLE_DET_LIMIT_TYPE").lower())
+    paddle_cpu_threads: int | None = field(
+        default_factory=lambda: _opt_int("PADDLE_CPU_THREADS")
+    )
     tesseract_cmd: str = field(default_factory=lambda: _env("TESSERACT_CMD"))
     warm_up: bool = field(default_factory=lambda: _flag("WARM_UP", True))
 

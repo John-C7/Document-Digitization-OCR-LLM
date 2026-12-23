@@ -57,8 +57,16 @@ interface Props {
   onQueueReview?: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
+function isValidTable(t: Record<string, unknown>): boolean {
+  return typeof t.rows === 'number' && t.rows > 0 && typeof t.cols === 'number' && t.cols > 0;
+}
+
 export function Summary({ run }: { run: Run }) {
   const s = run.summary;
+  const tableCount = run.pages.reduce(
+    (acc, p) => acc + (Array.isArray(p.tables) ? p.tables.filter(isValidTable).length : 0),
+    0,
+  );
   return (
     <ul className="chips" aria-label="Summary">
       <li className="chip">
@@ -71,11 +79,16 @@ export function Summary({ run }: { run: Run }) {
         flagged <b>{s.flagged}</b>
       </li>
       <li className="chip">
-        mean conf. <b>{pct(s.mean_conf, 0)}%</b>
+        conf. <b>{pct(s.mean_conf, 0)}%</b>
       </li>
       <li className="chip">
         time <b>{s.seconds.toFixed(1)} s</b>
       </li>
+      {tableCount > 0 && (
+        <li className="chip">
+          tables <b>{tableCount}</b>
+        </li>
+      )}
       {run.review && (
         <li className="chip chip-human">
           checked <b>{run.review.summary.flagged_decided}/{run.review.summary.flagged}</b>
@@ -121,14 +134,18 @@ export function TranscriptTab(props: Props) {
   const unsavedCount = dirtyCount(drafts);
   const undoEnabled = Boolean(props.onUndo && props.history && canUndo(props.history));
   const redoEnabled = Boolean(props.onRedo && props.history && canRedo(props.history));
-  const hasTables = run.pages.some((p) => Array.isArray(p.tables) && p.tables.length > 0);
+  const hasTables = run.pages.some(
+    (p) => Array.isArray(p.tables) && p.tables.some(isValidTable),
+  );
   const visibleExports = EXPORTS.filter((x) => !x.requiresTables || hasTables);
 
   // scroll the selected line into view when the viewer selected it
   useEffect(() => {
     if (!props.revealToken || selectedLine == null) return;
-    list.current?.querySelector(`[data-line="${selectedLine}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [props.revealToken, selectedLine]);
+    list.current?.querySelector(`[data-line="${selectedLine}"]`)?.scrollIntoView({
+      block: activeWord != null ? 'center' : 'nearest',
+    });
+  }, [props.revealToken, selectedLine, activeWord]);
 
   const enter = (ref: WordRef, el: HTMLElement) => {
     const w = wrap.current?.getBoundingClientRect();
@@ -378,7 +395,10 @@ export function TranscriptTab(props: Props) {
             </li>
           ))}
         </ul>
-        <p className="hint">Exports use the final text: your review, then the LLM correction, then the consensus.</p>
+        <p className="hint">
+          Exports use the final text: your review, then the LLM correction, then the consensus.
+          {!hasTables && ' Tables CSV appears when tables are detected.'}
+        </p>
       </div>
     </div>
   );

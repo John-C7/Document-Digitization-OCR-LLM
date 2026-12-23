@@ -52,6 +52,29 @@
   text-align: right;
 }
 
+.compare-badges {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.compare-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.14);
+}
+
 .canvas .compare-layer {
   position: absolute;
   inset: 0;
@@ -149,7 +172,7 @@
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: 0.01em;
-  color: color-mix(in srgb, var(--conf-mid) 68%, var(--ink));
+  color: var(--conf-mid-ink);
   background: color-mix(in srgb, var(--conf-mid) 16%, var(--surface));
   border: 1px solid color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
   white-space: nowrap;
@@ -200,6 +223,21 @@
   box-shadow: var(--shadow);
 }
 
+@media (min-width: 1100px) {
+  .tabpanel {
+    scroll-padding-bottom: min(46vh, 410px);
+  }
+
+  .word-inspector {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    max-height: min(46vh, 410px);
+    overflow-y: auto;
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--rule));
+  }
+}
+
 .wi-head {
   display: flex;
   align-items: flex-start;
@@ -229,7 +267,7 @@
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-  color: var(--c, var(--ink));
+  color: var(--c-ink, var(--ink));
   background: color-mix(in srgb, var(--c, var(--accent)) 14%, var(--surface));
   border: 1px solid color-mix(in srgb, var(--c, var(--accent)) 35%, var(--rule));
 }
@@ -351,12 +389,12 @@
 
 .risk-pill.mid {
   border-color: color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
-  color: var(--conf-mid);
+  color: var(--conf-mid-ink);
 }
 
 .risk-pill.high {
   border-color: color-mix(in srgb, var(--conf-low) 50%, var(--rule));
-  color: var(--conf-low);
+  color: var(--conf-low-ink);
 }
 
 .wi-line {
@@ -502,7 +540,7 @@
 }
 
 .audit-status.s-accepted {
-  color: var(--conf-high);
+  color: var(--conf-high-ink);
   border-color: color-mix(in srgb, var(--conf-high) 40%, var(--rule));
   background: color-mix(in srgb, var(--conf-high) 12%, var(--surface));
 }
@@ -514,7 +552,7 @@
 }
 
 .audit-status.s-pending_review {
-  color: color-mix(in srgb, var(--conf-mid) 68%, var(--ink));
+  color: var(--conf-mid-ink);
   border-color: color-mix(in srgb, var(--conf-mid) 45%, var(--rule));
   background: color-mix(in srgb, var(--conf-mid) 14%, var(--surface));
 }
@@ -562,22 +600,17 @@
 
 /* ---------------------------------------------------------------- Collection search filters & tab overflow (Phase 4) */
 
-.tablist {
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
-
 .history-filters {
   display: grid;
   gap: 8px;
-  margin-top: 8px;
+  margin-top: 2px;
 }
 
 .history-filter-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .history-chip-toggle {
@@ -586,16 +619,25 @@
   gap: 5px;
   font-size: var(--fs-xs);
   color: var(--ink);
-  padding: 3px 8px;
+  padding: 4px 9px;
   border: 1px solid var(--rule);
   border-radius: 999px;
   background: var(--paper);
   cursor: pointer;
 }
 
+.history-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
 .history-date input {
   font-size: var(--fs-xs);
   padding: 3px 6px;
+  min-height: 30px;
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
   background: var(--surface);
@@ -610,5 +652,25 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  padding: 0 0 8px 60px;
+  padding: 0 8px 8px 80px;
+  border-top: 1px dashed var(--rule);
+  padding-top: 6px;
+}
+
+.history-locations .btn-small {
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 0.72rem;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+}
+
+.history-locations .btn-small::after {
+  content: none;
+}
+
+@media (max-width: 560px) {
+  .history-locations {
+    padding-left: 8px;
+  }
 }
