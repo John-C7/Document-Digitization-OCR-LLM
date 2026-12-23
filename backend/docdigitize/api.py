@@ -189,6 +189,25 @@ def _options(raw: str | None) -> RunOptions:
     max_workers = o.get("max_workers")
     if max_workers is not None and (isinstance(max_workers, bool) or not isinstance(max_workers, int) or not 1 <= max_workers <= 8):
         raise InputError("max_workers must be an integer from 1 to 8")
+    coherence_backend = o.get("coherence_backend", "ngram")
+    if coherence_backend not in ("ngram", "mlm_onnx"):
+        raise InputError("coherence_backend must be ngram or mlm_onnx")
+    coherence_lambda = o.get("coherence_lambda", 0.35)
+    if isinstance(coherence_lambda, bool) or not isinstance(coherence_lambda, (int, float)) or not 0 <= coherence_lambda <= 5:
+        raise InputError("coherence_lambda must be a number from 0 to 5")
+    coherence_lock_threshold = o.get("coherence_lock_threshold", 0.85)
+    if isinstance(coherence_lock_threshold, bool) or not isinstance(coherence_lock_threshold, (int, float)) or not 0 <= coherence_lock_threshold <= 1:
+        raise InputError("coherence_lock_threshold must be a number from 0 to 1")
+    coherence_min_delta = o.get("coherence_min_delta", 0.15)
+    if isinstance(coherence_min_delta, bool) or not isinstance(coherence_min_delta, (int, float)) or not 0 <= coherence_min_delta <= 5:
+        raise InputError("coherence_min_delta must be a number from 0 to 5")
+    multiview_retry_below = o.get("multiview_retry_below")
+    if multiview_retry_below is not None and (
+        isinstance(multiview_retry_below, bool)
+        or not isinstance(multiview_retry_below, (int, float))
+        or not 0 <= multiview_retry_below <= 1
+    ):
+        raise InputError("multiview_retry_below must be a number from 0 to 1")
     return RunOptions(preprocess=PreprocessOptions(deskew=bool(pre.get("deskew", True)),
                                                    normalize_illumination=bool(pre.get("normalize_illumination", True)),
                                                    binarization=pre.get("binarization", "sauvola")),
@@ -199,7 +218,13 @@ def _options(raw: str | None) -> RunOptions:
                       analyze_structure=bool(o.get("analyze_structure", True)),
                       detect_tables=bool(o.get("detect_tables", False)),
                       max_workers=max_workers,
-                      profile=bool(o.get("profile", False)))
+                      profile=bool(o.get("profile", False)),
+                      coherence_rescore=bool(o.get("coherence_rescore", False)),
+                      coherence_backend=coherence_backend,
+                      coherence_lambda=float(coherence_lambda),
+                      coherence_lock_threshold=float(coherence_lock_threshold),
+                      coherence_min_delta=float(coherence_min_delta),
+                      multiview_retry_below=float(multiview_retry_below) if multiview_retry_below is not None else None)
 
 
 @app.post("/api/runs")
@@ -427,7 +452,16 @@ def _lines_of(page: dict) -> list[ConsensusLine]:
             box=tuple(line["box"]),
             quad=line["quad"],
             hypotheses={
-                eng: Hypothesis(engine=eng, text=h["text"], conf=h.get("conf"))
+                eng: Hypothesis(
+                    engine=eng,
+                    text=h["text"],
+                    conf=h.get("conf"),
+                    alternatives=[
+                        (str(item[0]), float(item[1]))
+                        for item in (h.get("alternatives") or [])
+                        if isinstance(item, (list, tuple)) and len(item) == 2
+                    ],
+                )
                 for eng, h in (line.get("hypotheses") or {}).items()
             },
             words=[
