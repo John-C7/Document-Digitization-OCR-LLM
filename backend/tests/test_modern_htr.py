@@ -795,3 +795,62 @@ def test_v3_a100_colab_notebook_is_valid_nbformat_v4():
         "generate_hard_ascii_benchmark",
     ):
         assert expected in joined, f"Expected {expected!r} in v3 A100 Colab notebook"
+
+
+def test_htr_datasets_finevision_bentham_row_normalization():
+    ds = _load_htr_datasets()
+    line_img = np.full((104, 1705), 240, dtype=np.uint8)
+    rows = [
+        {
+            "images": [line_img],
+            "texts": [{"user": "Please provide the text content of this handwritten line.", "assistant": "\u201cHello\u201d \u2014 it\u2019s ready."}],
+        },
+        {
+            "images": [],
+            "texts": [{"user": "ignored", "assistant": "missing image"}],
+        },
+        {
+            "images": [line_img],
+            "texts": [{"user": "ignored"}],
+        },
+    ]
+    out = ds._normalize_hf_split(rows, dataset_name="bentham", split_name="train", single_line_only=True, fold_latin_accents=True)
+    assert len(out) == 1
+    assert out[0]["dataset"] == "bentham"
+    assert out[0]["image"] is line_img
+    assert out[0]["text"] == "\"Hello\" - it's ready."
+
+
+def test_htr_datasets_single_line_hygiene_filters_full_pages(capsys):
+    ds = _load_htr_datasets()
+    full_page_a = np.full((3000, 4000), 255, dtype=np.uint8)
+    full_page_b = np.full((1280, 1675), 255, dtype=np.uint8)
+    line_img = np.full((104, 1705), 255, dtype=np.uint8)
+    word_img = np.full((64, 120), 255, dtype=np.uint8)
+
+    rows = [
+        {"image": full_page_a, "text": "single line label on full page"},
+        {"image": full_page_b, "text": "another full page"},
+        {"image": line_img, "text": "line one\nline two"},
+        {"image": line_img, "text": "%math% x + y = 2"},
+        {"image": line_img, "text": "%SC% header text"},
+        {"image": line_img, "text": "clean handwritten line"},
+        {"image": word_img, "text": "word"},
+    ]
+    out = ds._normalize_hf_split(rows, dataset_name="gnhk", split_name="train", single_line_only=True)
+    assert [r["text"] for r in out] == ["clean handwritten line", "word"]
+    captured = capsys.readouterr()
+    assert "Filtered 5 multi-line/full-page records from gnhk (train)" in captured.out
+
+
+def test_htr_datasets_fold_latin_accents_preserves_base_letters():
+    ds = _load_htr_datasets()
+    htr = _load_train_htr()
+    raw = "retrouve en grande difficult\u00e9 financi\u00e8re."
+    folded = ds._fold_latin_text(raw)
+    assert folded == "retrouve en grande difficulte financiere."
+    encoded = htr.encode_text(folded)
+    assert len(encoded) == len(folded)
+    assert "".join(htr.FULL_ASCII_CHARS[i - 1] for i in encoded) == folded
+    with_blanks = [tok for i in encoded for tok in (i, 0)]
+    assert htr.decode_ctc_greedy(with_blanks) == folded

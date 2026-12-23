@@ -24,6 +24,7 @@ import math
 import random
 import re
 import string
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -392,23 +393,96 @@ def _first_present(row: dict[str, Any], keys: Sequence[str]) -> Any:
     return None
 
 
+def _fold_latin_text(text: str) -> str:
+    """Fold Latin accents and common typographic punctuation to ASCII equivalents."""
+    translated = text.translate(
+        str.maketrans({
+            "\u2019": "'",
+            "\u2018": "'",
+            "\u201c": '"',
+            "\u201d": '"',
+            "\u00ab": '"',
+            "\u00bb": '"',
+            "\u2013": "-",
+            "\u2014": "-",
+        })
+    )
+    decomposed = unicodedata.normalize("NFKD", translated)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
+def _extract_image_and_text_from_row(row: dict[str, Any]) -> tuple[Any, str | None]:
+    """Extract (image, text) from standard HF rows or FineVision-style conversation rows."""
+    image = _first_present(row, _IMAGE_KEYS)
+    if image is None and "images" in row and row["images"] is not None:
+        imgs = row["images"]
+        if isinstance(imgs, (list, tuple)) and imgs:
+            image = imgs[0]
+        elif not isinstance(imgs, (list, tuple)):
+            image = imgs
+
+    text_raw = _first_present(row, _TEXT_KEYS)
+    text: str | None = None
+    if text_raw is not None:
+        text = str(text_raw)
+    elif "texts" in row and row["texts"] is not None:
+        texts = row["texts"]
+        if isinstance(texts, (list, tuple)) and texts:
+            first = texts[0]
+            if isinstance(first, dict) and first.get("assistant") is not None:
+                text = str(first["assistant"])
+        elif isinstance(texts, dict) and texts.get("assistant") is not None:
+            text = str(texts["assistant"])
+
+    return image, text
+
+
+def _is_full_page_image(image: Any) -> bool:
+    """Return True if an image appears to be a full page rather than a single line/word crop."""
+    w: int | None = None
+    h: int | None = None
+    size = getattr(image, "size", None)
+    if isinstance(size, (tuple, list)) and len(size) == 2 and all(isinstance(v, (int, float)) for v in size):
+        w, h = int(size[0]), int(size[1])
+    else:
+        shape = getattr(image, "shape", None)
+        if isinstance(shape, (tuple, list)) and len(shape) >= 2 and all(isinstance(v, (int, float)) for v in shape[:2]):
+            h, w = int(shape[0]), int(shape[1])
+    if w is None or h is None or h <= 0:
+        return False
+    return h >= 600 and (w / max(1, h)) < 2.2
+
+
+def _is_multiline_or_markup_text(text: str) -> bool:
+    """Return True if text spans multiple lines or carries page-level markup tokens."""
+    return "\n" in text or "\r" in text or "%math%" in text or "%SC%" in text
+
+
 def _normalize_hf_split(
     ds_split: Any,
     *,
     dataset_name: str,
     split_name: str,
     use_iam_regex: bool = False,
+    single_line_only: bool = True,
+    fold_latin_accents: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert a HuggingFace dataset split into normalized HTR record dicts."""
     records: list[dict[str, Any]] = []
+    skipped = 0
     for idx, row in enumerate(ds_split):
         if not isinstance(row, dict):
             continue
-        image = _first_present(row, _IMAGE_KEYS)
-        text_raw = _first_present(row, _TEXT_KEYS)
+        image, text_raw = _extract_image_and_text_from_row(row)
         if image is None or text_raw is None:
             continue
-        text = str(text_raw).strip()
+        if single_line_only and (_is_multiline_or_markup_text(text_raw) or _is_full_page_image(image)):
+            skipped += 1
+            continue
+        text = text_raw.strip()
+        if fold_latin_accents:
+            text = _fold_latin_text(text)
         if not text:
             continue
 
@@ -435,6 +509,8 @@ def _normalize_hf_split(
             "is_word_crop": False,
             "image": image,
         })
+    if skipped > 0:
+        print(f"[htr_datasets] Filtered {skipped} multi-line/full-page records from {dataset_name} ({split_name})")
     return records
 
 
@@ -474,27 +550,34 @@ def load_iam_hf(
 def _load_optional_hf_dataset(
     hf_name: str,
     *,
+    hf_config: str | None = None,
     dataset_name: str,
     val_ratio: float = 0.1,
     test_ratio: float = 0.1,
     seed: int = 42,
+    single_line_only: bool = True,
+    fold_latin_accents: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Load an optional HuggingFace handwriting dataset with writer-disjoint splitting."""
     from datasets import load_dataset
 
     try:
-        ds = load_dataset(hf_name)
+        ds = load_dataset(hf_name, hf_config) if hf_config is not None else load_dataset(hf_name)
     except Exception as exc:
         print(f"[htr_datasets] Warning: could not load {dataset_name} ({hf_name}): {exc}. Returning empty splits.")
         return [], [], []
 
+    norm_kwargs = {
+        "single_line_only": single_line_only,
+        "fold_latin_accents": fold_latin_accents,
+    }
     try:
         if hasattr(ds, "keys"):
             available = list(ds.keys())
             val_key = "validation" if "validation" in available else ("val" if "val" in available else ("dev" if "dev" in available else None))
-            train = _normalize_hf_split(ds["train"], dataset_name=dataset_name, split_name="train") if "train" in available else []
-            val = _normalize_hf_split(ds[val_key], dataset_name=dataset_name, split_name="validation") if val_key else []
-            test = _normalize_hf_split(ds["test"], dataset_name=dataset_name, split_name="test") if "test" in available else []
+            train = _normalize_hf_split(ds["train"], dataset_name=dataset_name, split_name="train", **norm_kwargs) if "train" in available else []
+            val = _normalize_hf_split(ds[val_key], dataset_name=dataset_name, split_name="validation", **norm_kwargs) if val_key else []
+            test = _normalize_hf_split(ds["test"], dataset_name=dataset_name, split_name="test", **norm_kwargs) if "test" in available else []
 
             # Preserve official splits if all three are populated and writer-disjoint.
             if train and val and test and not _has_real_writer_overlap(train, val, test):
@@ -503,9 +586,9 @@ def _load_optional_hf_dataset(
             combined: list[dict[str, Any]] = train + val + test
             if not combined:
                 for split_key in available:
-                    combined.extend(_normalize_hf_split(ds[split_key], dataset_name=dataset_name, split_name=str(split_key)))
+                    combined.extend(_normalize_hf_split(ds[split_key], dataset_name=dataset_name, split_name=str(split_key), **norm_kwargs))
         else:
-            combined = _normalize_hf_split(ds, dataset_name=dataset_name, split_name="train")
+            combined = _normalize_hf_split(ds, dataset_name=dataset_name, split_name="train", **norm_kwargs)
 
         if not combined:
             print(f"[htr_datasets] Warning: {dataset_name} ({hf_name}) yielded 0 usable records.")
@@ -523,30 +606,35 @@ def load_gnhk_hf(
     test_ratio: float = 0.1,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load GNHK dataset from HuggingFace with graceful fallback and writer-disjoint splitting."""
+    """Load GNHK dataset from HuggingFace with single-line hygiene filtering."""
     return _load_optional_hf_dataset(
         hf_name,
         dataset_name="gnhk",
         val_ratio=val_ratio,
         test_ratio=test_ratio,
         seed=seed,
+        single_line_only=True,
     )
 
 
 def load_bentham_hf(
-    hf_name: str = "staghado/Bentham",
+    hf_name: str = "HuggingFaceM4/FineVision",
+    hf_config: str | None = "bentham",
     *,
     val_ratio: float = 0.1,
     test_ratio: float = 0.1,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load Bentham dataset from HuggingFace with graceful fallback and writer-disjoint splitting."""
+    """Load line-level Bentham handwriting from FineVision with accent/quote folding."""
     return _load_optional_hf_dataset(
         hf_name,
+        hf_config=hf_config,
         dataset_name="bentham",
         val_ratio=val_ratio,
         test_ratio=test_ratio,
         seed=seed,
+        single_line_only=True,
+        fold_latin_accents=True,
     )
 
 
@@ -557,13 +645,15 @@ def load_rimes_hf(
     test_ratio: float = 0.1,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load RIMES-2011-line dataset from HuggingFace with graceful fallback and writer-disjoint splitting."""
+    """Load RIMES-2011-line dataset from HuggingFace with Latin accent folding."""
     return _load_optional_hf_dataset(
         hf_name,
         dataset_name="rimes",
         val_ratio=val_ratio,
         test_ratio=test_ratio,
         seed=seed,
+        single_line_only=True,
+        fold_latin_accents=True,
     )
 
 

@@ -182,7 +182,12 @@ Section 21 classifications for audited items:
 - **Legacy limitation:** The original `models/rcnn_train.py` (fixed 64x512 resize, VGG + BiLSTM, random line-level split that can leak writers across train/val) did not match `HTRPipeline`'s 48px aspect-preserving ONNX contract, and the shipped `models/reader.onnx` only supports 42 uppercase/digit/`'`/`-` symbols.
 - **Upgraded architecture (`models/train_htr.py`):** Replaced with a Hybrid Residual-CNN + Squeeze-and-Excitation + Pre-Norm Transformer-CTC model (`d_model=256`, `nhead=8`, 4 layers, `dim_feedforward=1024`, height `48 -> 1`, width stride `4x`), full 95-char printable ASCII vocabulary, writer-disjoint splits, handwriting-safe augmentations, `AdamW`/`OneCycleLR`/AMP/EMA/early-stopping, opset-17 ONNX export with softmax wrapper matching `HTRPipeline` CTC decoders, optional INT8 dynamic quantization, and versioned `reader.json` metadata.
 - **Backwards-compatible engine upgrades:** `HTRPipeline` exposes `_load_model_meta()` and `CRNNEngine` sets instance `self.case_aware` dynamically when a mixed-case `reader.json` is loaded (legacy 42-symbol models remain `case_aware=False`; class attribute `CRNNEngine.case_aware` stays `False`). An optional lazy-loaded `TrOCREngine` (`microsoft/trocr-base-handwritten`) is registered in `engines._ALL` without changing default `ENGINES` or `DEFAULT_WEIGHTS`.
-- **Evaluation status (no GPU locally):** Training and held-out test benchmarking are packaged in `notebooks/train_modern_htr_colab.ipynb` (for Google Colab T4/L4/A100 GPUs). **No accuracy numbers are claimed or fabricated here**; measured CER, WER, latency, and model-size comparisons (legacy CRNN vs. Hybrid CNN-Transformer-CTC FP32/INT8 vs. TrOCR) will be recorded after executing the Colab benchmark and running `make eval` locally.
+- **Evaluation results (T4 Colab benchmark, 2026-12-23):** Measured directly from `/content/drive/MyDrive/OCR-LLM-Models/htr_v2/benchmark_report.json` on 250 held-out `Teklia/IAM-line` test lines (`htr_v2_bundle.zip`, 22.99 MB), plus full-split `--export-only` verification (`cer=0.0815`, `wer=0.2990`, `onnx_max_abs_diff=1.49e-06` across dynamic widths 256/512/384):
+  - `legacy_htr_crnn_fp32` (v1, 42 uppercase symbols): 26.02 MB | 106.76 ms/line CPU | CER **46.62%** | WER **99.84%** | case-folded CER **46.62%**
+  - `hybrid_cnn_transformer_fp32` (v2 T4, 95 ASCII): 19.54 MB | 68.91 ms/line CPU | CER **10.53%** | WER **36.12%** | case-folded CER **10.20%** (4.4× lower CER and 1.55× faster CPU than legacy v1)
+  - `hybrid_cnn_transformer_int8` (v2 T4 dynamic INT8): 5.82 MB | 364.05 ms/line CPU | CER **10.55%** | WER **35.83%** | case-folded CER **10.21%** (**finding:** dynamic INT8 is 3.3× smaller on disk but 5.3× slower on generic CPU; FP32 `reader.onnx` is recommended for CPU deployment)
+  - `trocr_base_handwritten` (zero-shot pretrained, CUDA): 226.29 ms/line | CER **4.94%** | WER **12.72%** | case-folded CER **4.68%**
+  - Local `make eval` integration numbers remain pending until after the A100 v3 run completes.
 
 ## HTR v3 Conformer-CTC Architecture, Anti-Overfitting Design & A100 Benchmark Plan (2026-12-23)
 
@@ -196,29 +201,31 @@ HTR v3 upgrades the model, data pipeline, decoding, and A100 training workflow i
 - **Confidence calibration (`calibrate_temperature()`):** Optimizes scalar softmax temperature `T` in `[0.5, 3.0]` on validation CTC NLL (coarse grid + golden-section search) and bakes it into `ConformerHTRForONNX` and `reader.json`.
 
 ### Multi-dataset & anti-overfitting design (`models/htr_datasets.py`, `models/train_trocr.py`)
-- **Dataset adapters & balancing:** Normalized loaders for `Teklia/IAM-line` (`load_iam_hf`), `bhavya777/GNHK-dataset` (`load_gnhk_hf`), `staghado/Bentham` (`load_bentham_hf`), and optional `Teklia/RIMES-2011-line` (`load_rimes_hf`) with graceful fallback and writer-disjoint splitting, paired with $\sqrt{N}$ power-balanced sampling weights (`compute_dataset_sampling_weights(counts, alpha=0.5)`).
+- **Dataset adapters & balancing:** Normalized loaders for `Teklia/IAM-line` (`load_iam_hf`), `HuggingFaceM4/FineVision` config `"bentham"` (`load_bentham_hf`, 10,843 real English line images — replacing `staghado/Bentham` after probing showed it only hosted raw `.tbz` archives with no `image` feature), `Teklia/RIMES-2011-line` (`load_rimes_hf`, French lines with NFKD Latin-accent folding for ASCII CTC compatibility), and `bhavya777/GNHK-dataset` (`load_gnhk_hf`, guarded by single-line hygiene filtering because the repo contains full-page `4000×3000` multi-line phone photos with `\n` and `%math%` tags that must not be squashed into `H=64` single-line training). Paired with $\sqrt{N}$ power-balanced sampling weights (`compute_dataset_sampling_weights(counts, alpha=0.5)`).
 - **Synthetic & stress-test coverage:** `SyntheticHandwritingDataset` renders diverse OFL handwriting fonts onto textured/ruled/shaded paper at `H=64`; `generate_hard_ascii_benchmark(n=200, seed=12345, target_height=64)` creates a deterministic held-out stress set covering dates, currency, percentages, emails, reference codes, punctuation, arithmetic, alphanumeric codes, and printable symbols.
 - **Realistic paper/camera augmentations (`augment_handwriting_v3`):** Adds optional faint ruled/grid paper, horizontal stretch, rotation/shear, smooth elastic/grid distortion, perspective jitter, margin jitter, linear/radial illumination shadows, contrast/brightness/gamma jitter, morphological ink thickness jitter, blur/noise, and JPEG compression — all geometric warps use `cv2.BORDER_REPLICATE` to avoid artificial white-border cues.
 - **Data hygiene & zero leakage:** `audit_typography()` reports vocabulary coverage, OOV characters, and spaced-punctuation artifacts read-only; `verify_zero_leakage()` asserts zero writer-ID and zero image SHA-256 overlap across train/val/test splits before training begins.
 - **Two-stage curriculum & Track B:**
   - *Ablation (`v3-iam-only`):* `conformer_ctc` trained on IAM only (40 epochs) to isolate architecture gains from extra data.
-  - *Stage 1 (`v3-multi-stage1`):* Multi-dataset pretraining (IAM + GNHK + Bentham + RIMES + 60k synthetic, 25 epochs, `lr=1e-3`).
-  - *Stage 2 (`v3-multi-stage2`):* Real English fine-tuning initialized via `--init-weights` from Stage 1 (IAM + GNHK + Bentham + 5k synthetic, `--word-crop-prob 0.15`, 40 epochs, `lr=1.5e-4`, 5-epoch cooldown).
-  - *Optional Track B (`models/train_trocr.py`):* Gated fine-tuning of `microsoft/trocr-base-handwritten` on IAM + GNHK with `--bf16`, label smoothing (`0.1`), and `--augment-v3`.
+  - *Stage 1 (`v3-multi-stage1`):* Multi-dataset pretraining (IAM + FineVision Bentham + RIMES + 60k synthetic, 25 epochs, `lr=1e-3`).
+  - *Stage 2 (`v3-multi-stage2`):* Real English fine-tuning initialized via `--init-weights` from Stage 1 (IAM + FineVision Bentham + 5k synthetic, `--word-crop-prob 0.15`, 40 epochs, `lr=1.5e-4`, 5-epoch cooldown).
+  - *Track B (`models/train_trocr.py`, enabled by default via `RUN_TROCR_FINETUNE = True`):* Fine-tuning of `microsoft/trocr-base-handwritten` on `iam,bentham` with `--bf16`, label smoothing (`0.1`), and `--augment-v3`.
 
 ### Runtime integration (Phase 2)
 - **`HTRPipeline`:** Forwards model `input_height` from `reader.json` (`48` for legacy/v2, `64` for v3) into image preprocessing.
 - **CTC decoding (`htr_pipeline.reader.ctc`):** Adds `ctc_prefix_beam_search` and `ctc_best_path_with_spans` alongside greedy `ctc_best_path`.
 - **`CRNNEngine`:** Supports `granularity="line"` mode for full-line v3 Conformer-CTC inference while preserving legacy word-level mode and keeping the class attribute `CRNNEngine.case_aware = False`.
 
-### Pending GPU benchmarks (zero fabricated metrics)
+### GPU benchmarks (v2 T4 measured; v3 A100 pending)
 
-All entries below are **Pending GPU run completion**. Exact measured values will be populated directly from `benchmark_report.json` (v2 T4), `benchmark_report_v3.json` (v3 A100), and local `make eval`.
+All v3 A100 entries below are **Pending GPU run completion**. Exact measured values will be populated directly from `benchmark_report_v3.json` (v3 A100) and local `make eval`.
 
-| Model / Variant | Input H | Decoder | IAM Test (2,915 lines) CER / WER | GNHK Test (writer-disjoint) CER / WER | Hard-ASCII (200) CER / WER | Size (MB) / CPU ms/line |
+| Model / Variant | Input H | Decoder | IAM Test CER / WER | Bentham / GNHK Test (writer-disjoint) CER / WER | Hard-ASCII (200) CER / WER | Size (MB) / CPU ms/line |
 |---|---|---|---|---|---|---|
-| v2 T4 `hybrid_cnn_transformer_ctc` (FP32) | 48 | greedy | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| v2 T4 `hybrid_cnn_transformer_ctc` (FP32) | 48 | greedy | 10.53% / 36.12% (250-line IAM test); checkpoint full-split 8.15% / 29.90% | N/A | N/A | 19.54 MB / 68.91 ms/line CPU |
+| v2 T4 `hybrid_cnn_transformer_ctc` (INT8) | 48 | greedy | 10.55% / 35.83% (250-line IAM test) | N/A | N/A | 5.82 MB / 364.05 ms/line CPU |
+| Zero-shot `trocr_base_handwritten` (baseline) | ViT | beam/greedy | 4.94% / 12.72% (250-line IAM test) | N/A | N/A | CUDA 226.29 ms/line |
 | v3 A100 `v3-iam-only` (`conformer_ctc`, FP32) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
 | v3 A100 `v3-multi-stage2` (`conformer_ctc`, FP32) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
 | v3 A100 `v3-multi-stage2` (`conformer_ctc`, INT8) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
-| Optional Track B `trocr_v3` (fine-tuned) | ViT | beam/greedy | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| Track B `trocr_v3` (fine-tuned) | ViT | beam/greedy | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
