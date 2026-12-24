@@ -414,17 +414,17 @@ class CRNNEngine(Engine):
         candidates.sort(key=lambda kv: kv[1], reverse=True)
         return candidates[:eff_limit]
 
-    def _infer_line(
+    def _infer_line_with_alts(
         self,
         crop: np.ndarray,
         line_box: tuple[int, int, int, int],
-    ) -> tuple[str, float | None, list[Token]]:
-        """Recognize an entire line crop in a single forward pass with proportional word boxes."""
+    ) -> tuple[str, float | None, list[Token], list[tuple[str, float]]]:
+        """Recognize an entire line crop in a single forward pass with proportional word boxes and optional beams."""
         if crop is None or crop.size == 0 or crop.ndim < 2:
-            return "", None, []
+            return "", None, [], []
         h, w = crop.shape[0], crop.shape[1]
         if h <= _MIN_WORD_DIM or w <= _MIN_WORD_DIM:
-            return "", None, []
+            return "", None, [], []
 
         lx0, ly0, lx1, ly1 = line_box
         bx0, bx1 = min(int(lx0), int(lx1)), max(int(lx0), int(lx1))
@@ -445,6 +445,7 @@ class CRNNEngine(Engine):
         if self._session is not None and self._transform is not None and self._read_word is self._default_read:
             from htr_pipeline.reader.ctc import (
                 ctc_best_path_with_spans,
+                ctc_kenlm_beam_search,
                 ctc_prefix_beam_search,
             )
 
@@ -453,6 +454,8 @@ class CRNNEngine(Engine):
             total_t = max(1, int(probs.shape[0]))
 
             if self.decoder in ("best_path", "word_beam_search"):
+                if self.decoder == "word_beam_search":
+                    log.warning("CRNN line granularity does not support single-word beam search; using ctc_best_path_with_spans")
                 _raw_text, line_conf, spans = ctc_best_path_with_spans(probs, self._chars)[0]
                 tokens: list[Token] = []
                 for word, word_conf, start_t, end_t in spans:
@@ -464,27 +467,77 @@ class CRNNEngine(Engine):
                     tokens.append(Token(norm_word, word_conf, (wx0, by0, wx1, by1)))
                 text = " ".join(t.text for t in tokens)
                 if not tokens:
-                    return "", None, []
-                return text, line_conf, tokens
+                    return "", None, [], []
+                return text, line_conf, tokens, []
 
             if self.decoder == "prefix_beam_search":
+                eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
+                if self.kenlm_path:
+                    beams = ctc_kenlm_beam_search(
+                        probs,
+                        self._chars,
+                        kenlm_path=self.kenlm_path,
+                        alpha=self.kenlm_alpha,
+                        beta=self.kenlm_beta,
+                        beam_width=max(25, eff_top_k, self.beam_width),
+                        top_k=eff_top_k,
+                    )[0]
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(s))
+                        for t, s in beams
+                        if t.strip()
+                    ]
+                    if not norm_beams:
+                        return "", None, [], []
+                    top_text = norm_beams[0][0]
+                    bp_text, bp_conf, _ = ctc_best_path_with_spans(probs, self._chars)[0]
+                    line_conf = bp_conf if unicodedata.normalize("NFC", bp_text.strip()) == top_text else None
+                    tokens = _proportional_tokens(top_text, line_conf)
+                    return " ".join(t.text for t in tokens), line_conf, tokens, norm_beams
+                if self.top_k_beams > 1:
+                    beams = ctc_prefix_beam_search(
+                        probs,
+                        self._chars,
+                        beam_width=max(self.beam_width, self.top_k_beams),
+                        return_top_k=self.top_k_beams,
+                    )[0]
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(s))
+                        for t, s in beams
+                        if t.strip()
+                    ]
+                    if not norm_beams:
+                        return "", None, [], []
+                    top_text, top_lp = norm_beams[0]
+                    line_conf = float(min(1.0, max(0.0, math.exp(top_lp))))
+                    tokens = _proportional_tokens(top_text, line_conf)
+                    return " ".join(t.text for t in tokens), line_conf, tokens, norm_beams
                 raw_text, line_conf = ctc_prefix_beam_search(
-                    probs, self._chars, beam_width=self.beam_width
+                    probs, self._chars, beam_width=self.beam_width, return_top_k=1
                 )[0]
                 text = unicodedata.normalize("NFC", raw_text.strip())
                 if not text:
-                    return "", None, []
+                    return "", None, [], []
                 tokens = _proportional_tokens(text, line_conf)
-                return " ".join(t.text for t in tokens), line_conf, tokens
+                return " ".join(t.text for t in tokens), line_conf, tokens, []
 
             raise ValueError(f"Unknown CRNN decoder: {self.decoder!r}")
 
         raw_text = self._read_word(crop, self.decoder, self._tree)
         text = unicodedata.normalize("NFC", raw_text.strip())
         if not text:
-            return "", None, []
+            return "", None, [], []
         tokens = _proportional_tokens(text, None)
-        return " ".join(t.text for t in tokens), None, tokens
+        return " ".join(t.text for t in tokens), None, tokens, []
+
+    def _infer_line(
+        self,
+        crop: np.ndarray,
+        line_box: tuple[int, int, int, int],
+    ) -> tuple[str, float | None, list[Token]]:
+        """Recognize an entire line crop in a single forward pass with proportional word boxes."""
+        text, line_conf, tokens, _ = self._infer_line_with_alts(crop, line_box)
+        return text, line_conf, tokens
 
     def compare_decoders(self, word: np.ndarray, *, prefix_tree=None) -> dict[str, dict]:
         """Run greedy best-path, word beam search, and prefix beam search on a single crop."""
@@ -524,8 +577,8 @@ class CRNNEngine(Engine):
         for line in lines:
             if self.granularity == "line":
                 crop = crop_quad(page, np.asarray(line.quad), pad=4)
-                text, hyp_conf, tokens = self._infer_line(crop, line.box)
-                out.append(Hypothesis(self.name, text, hyp_conf, tokens))
+                text, hyp_conf, tokens, alternatives = self._infer_line_with_alts(crop, line.box)
+                out.append(Hypothesis(self.name, text, hyp_conf, tokens, alternatives=alternatives))
                 continue
             words_with_boxes = [(w, box) for seg in line.segments for w, box in seg["words"]]
             tokens = []

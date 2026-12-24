@@ -171,6 +171,9 @@ def _engine_fingerprint(eng: object, name: str) -> tuple[str, str, dict[str, Any
     decode_opts: dict[str, Any] = {
         "case_aware": bool(getattr(eng, "case_aware", True)),
         "decoder": getattr(eng, "decoder", None),
+        "beam_width": getattr(eng, "beam_width", None),
+        "granularity": getattr(eng, "granularity", None),
+        "input_height": getattr(eng, "input_height", None),
         "top_k_beams": getattr(eng, "top_k_beams", None),
         "kenlm_path": getattr(eng, "kenlm_path", None) or None,
         "kenlm_alpha": getattr(eng, "kenlm_alpha", None),

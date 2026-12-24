@@ -446,10 +446,11 @@ def coherence_eval(items: list[dict], cache: dict, weights: dict, *, backend: st
     for it in items:
         c = cache[it["id"]]
         lines: list[ConsensusLine] = []
+        ca = case_aware_map()
         for i, line in enumerate(c["lines"]):
             hs = hyps_of(line)
-            words = rover.vote(hs, weights, CASE_AWARE, lex)
-            rover.sentence_case_fix(words, CASE_AWARE)
+            words = rover.vote(hs, weights, ca, lex)
+            rover.sentence_case_fix(words, ca)
             conf = sum(w.conf for w in words) / len(words) if words else 0.0
             lines.append(ConsensusLine(i, (0, 0, 0, 0), [], hs, words, " ".join(w.text for w in words), conf))
         rescored, edits = coherence.rescore_lines(lines, backend=backend, lexicon=lex)
