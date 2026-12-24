@@ -339,3 +339,68 @@ Commit `6e06369+dirty`, `DEFAULT_WEIGHTS = {paddle: 1.0, crnn: 0.59, tesseract: 
 - **2% non-Latin noise threshold (`backend/docdigitize/multilingual.py`).** Added `MIN_NON_LATIN_RATIO = 0.02` so sub-2% spurious characters (e.g., 3 stray `Han` chars at `0.92%` on `03_ledger_table_1860.jpg`) no longer set `experimental=True` or exclude `crnn`; `detect_scripts()` continues reporting every detected script honestly.
 - **Opt-in PaddleOCR CPU knobs (`backend/docdigitize/config.py`, `engines/paddle.py`).** Exposed `PADDLE_DET_LIMIT_SIDE_LEN`, `PADDLE_DET_LIMIT_TYPE`, and `PADDLE_CPU_THREADS` (forwarded only when set).
 - **Studio WCAG AA contrast & UI/UX polish (`client/src/`).** Fixed all `< 4.5:1` contrast failures with dedicated `--conf-*-ink` / `--human-ink` tokens and deepened light `--muted` to `#596170` (`5.20:1–11.21:1` across both themes); fit all 8 tabs on a single row at 1440px; added sticky `WordInspector` and `.panel-right-head`; added dot-grid viewer backdrop and Compare corner pills; fixed `ExtractTab` jump highlight, `Heatmap` `aria-pressed`, `HistoryDrawer` jump-pill layout & date filter labels, and added pure `stageName()` helper + unit tests. Verified live with zero console/page/network errors.
+
+## Phase 1 Upgrade (0 CU) — ROVER v3 Alignment, Fast Detection/Cascade & Tier-4 Writer Cache
+
+Specs `011`, `012`, and `013` implemented on `feat/phase1-rover-speed-tier4` (base `origin/main` `1afd1ac`), evaluated locally on Windows AMD64 CPU with installed HTR v3 FP32 (`conformer_ctc`, `sha256:1cdc7229`, `H=64`, `granularity=line`, `case_aware=True`). All weights/thresholds tuned **exclusively** on IAM dev-50 (`iam[:50]`); held-out IAM-50 (`iam[50:]`) never tuned on. Tracked `models/reader.json` stays v1 uppercase for fresh clones.
+
+### 1. Accuracy Before vs After (`origin/main` baseline → Phase 1)
+
+**Bundled samples (3 pages, CPU, `V3_DEFAULT_WEIGHTS = {"paddle": 0.5, "crnn": 0.9, "tesseract": 0.0, "easyocr": 0.0}`):**
+
+| System | Raw CER / WER (`origin/main`) | Raw CER / WER (Phase 1) | Norm CER / WER (`origin/main`) | Norm CER / WER (Phase 1) |
+|---|---:|---:|---:|---:|
+| PP-OCRv6 (`medium`) | 4.6% / 24.0% | 4.92% / 23.08% | 3.8% / 17.1% | 4.19% / 17.14% |
+| Custom CRNN-CTC v3 | 3.9% / 37.5% | **1.36% / 6.73%** | 0.5% / 4.8% | **0.52% / 1.90%** |
+| **ROVER (default)** | 2.5% / 15.4% | **1.19% / 6.73%** | 1.4% / 6.7% | **0.17% / 0.95%** |
+
+**IAM test subset (n=100; weights searched on dev-50, scored once on held-out-50):**
+
+| Split | PP-OCRv6 CER / WER (norm) | CRNN v3 CER / WER (norm) | ROVER tuned CER / WER (norm) | ROVER + beam corrob |
+|---|---:|---:|---:|---:|
+| IAM dev-50 (tuning) | 10.39% / 32.67% (9.37% / 28.21%) | 4.39% / 21.20% (3.65% / 16.62%) | **3.85% / 18.95% (3.09% / 14.11%)** | 3.81% / 18.45% (3.05% / 13.60%) |
+| IAM held-out-50 | 11.62% / 40.76% (10.09% / 32.63%) | 7.24% / 29.11% (5.57% / 19.63%) | **6.91% / 28.35% (5.17% / 18.04%)** | **6.77% / 27.59% (5.02% / 17.24%)** |
+| **IAM ALL-100** | 10.99% / 36.68% (9.72% / 30.36%) | 5.77% / 25.13% (4.57% / 18.09%) | **5.33% / 23.62% (4.09% / 16.02%)** | **5.24% / 22.99% (3.99% / 15.37%)** |
+
+Paired bootstrap 95% CIs (1,000 resamples, seed 0) for tuned ROVER (`crnn=0.9, paddle=0.5, bonus=2.0`):
+- **IAM ALL-100 `ROVER − CRNN`:** CER **`−0.44 pp [−0.68, −0.21]`**, WER **`−1.51 pp [−2.45, −0.51]`** (statistically significant).
+- **IAM ALL-100 `ROVER − PP-OCRv6`:** CER **`−5.66 pp [−8.36, −3.28]`**.
+- **IAM held-out-50 `ROVER − CRNN`:** CER `−0.33 pp [−0.70, +0.00]`, WER `−0.76 pp [−2.08, +0.51]`; **`ROVER − PP-OCRv6`:** CER **`−4.72 pp [−6.71, −2.97]`**.
+
+Note: On IAM dev-50, PP-OCRv6 raw `rec_score` averaged **0.9338** (min 0.638, median 0.961) despite 32.67% WER; CRNN v3 length-normalized `exp(norm_lp)` averaged **0.9537** (min 0.563, median 0.973), with mean acoustic `beam_margin` **0.0302** (median 0.015).
+
+### 2. Detection & End-to-End Latency (`origin/main` → Phase 1)
+
+| Benchmark | `origin/main` Total / Detect | Phase 1 Total / Detect | Speedup (Total / Detect) |
+|---|---:|---:|---:|
+| Bundled samples (3 pages mean) | 41,520.0 ms / 37,197.5 ms | **6,917.9 ms / 358.6 ms** | **6.0× / 103.7×** |
+| IAM single lines (100 mean) | 5,204.5 ms / 4,487.2 ms | **1,171.3 ms / 142.0 ms** | **4.4× / 31.6×** |
+
+Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single_line_fastpath → optional onnx_db → projection → htr_det → paddle_det fallback`):
+- `sample_1` (1040×483, 5 GT lines): `projection` rejected (`merged_line:1`, CRNN 45.0% CER) → **`HTR word detector`** (`669.5 ms`, **5/5 lines** after `group_lines` post-merge pass fix).
+- `sample_2` (2116×2016, 11 GT lines): **`Projection fastpath`** (`396.1 ms`, **11/11 lines** after thin-sliver re-merge fix & ignoring false bimodal warning on short ~0.96× median-height line `"you see?"`).
+- `sample_2_line` (2116×198, 1 GT line): **`single_line_fastpath`** (`10.3 ms`, **1/1 line**, **599.8 ms total**).
+- `rapidocr-onnxruntime` is not installed locally (skipped gracefully); Paddle `detect_only` alone measured `18,684.2 ms` on `sample_1` and `>109 s` on `sample_2` on Windows CPU (`enable_mkldnn=False`).
+
+### 3. Cascade Pareto Curve & Tier-4 Multi-Page Benchmark
+
+| `(conf, word_conf, margin)` | IAM dev-50 skip / CER / WER | IAM held-out-50 skip / CER / WER |
+|---|---:|---:|
+| `(0.98, 0.95, 0.25)` | 2.0% / 3.85% / 18.95% | 0.0% / 6.91% / 28.35% |
+| `(0.95, 0.90, 0.15)` | 2.0% / 3.85% / 18.95% | 2.0% / 6.91% / 28.35% |
+| `(0.92, 0.85, 0.10)` | 4.0% / 3.85% / 18.95% | 4.0% / 6.91% / 28.35% |
+| **`(0.88, 0.80, 0.05)`** | **12.0% / 3.85% / 18.95%** | **12.0% / 6.91% / 28.35%** |
+| `(0.80, 0.70, 0.00)` | 32.0% / 3.85% / 18.95% | 44.0% / 6.96% / 28.10% |
+
+**6-page same-writer Tier-4 ephemeral benchmark** (4× `sample_2` + 2× `sample_2_line`, simulated 1 human edit):
+- Cold (`routing_mode="all"`): **49.84 s** | CER `0.69%`, WER `3.73%` (norm `0.00% / 0.00%`).
+- Tier-4 ephemeral cascade: **21.02 s** (**2.37× faster**, **28/46 = 60.9% lines skipped Paddle**) | exact same CER `0.69%`, WER `3.73%`, norm `0.00% / 0.00%`.
+- `WriterProfile` accumulated **43 verified words, 45 bigrams, 1 human-verified confusion pair**; hysteresis kept `tightened=False` because line-level raw agreement against typo-heavy Paddle stayed `< 95%` (anti-poisoning working as designed).
+
+### 4. Bugs Caught & Negative / Neutral Results (Kept Honestly)
+- **Self-deadlock bug fixed (`engines/base.py`):** `Engine._lock` changed from `threading.Lock` → `threading.RLock` after `PaddleEngine._read()` → `read_lines()` deadlocked on the same thread.
+- **Crop-margin left-border leak fixed (`engines/crnn.py`):** Initial `pad_x = max(8, 0.15 * line_h)` (~25 px) picked up left page margin ink on `sample_2` (`"Iabsolutely"`, `"Ito"`, `"Idark"`). Tightened to `min(10, max(6, int(0.08 * line_h)))`.
+- **Negative — Coherence `reasons_or_risk` local n-gram proxy (without KenLM):** Regressed dev-50 (`3.85% → 4.84%`), held-out-50 (`6.91% → 7.53%`), and samples (`7.12% → 8.31%`). Kept `coherence_rescore=False` default until Phase 2 trains the real 4-gram KenLM binary.
+- **Neutral — Power-scaling confidence calibrator (`paddle^p, crnn^q`):** Dev-50 best (`p=1.0, q=0.5`) gave `3.85% / 18.95%` (identical to uncalibrated). Kept disabled by default.
+- **Mixed — Beam-corroborated voting (`bonus=1.8, delta=0.15`):** Improved IAM dev-50 (`3.85%/18.95% → 3.81%/18.45%`) and held-out-50 (`6.91%/28.35% → 6.77%/27.59%`), slightly hurt 3-page samples (`7.12% → 7.29%` on earlier run; `1.53% → 1.69%` on fixed-box run). Kept opt-in default `beam_corrob_bonus=1.0` for Opus review in Gate #1.
+- **Note on `routing_mode`:** Kept `"all"` default pending Opus Gate #1 review of the cascade Pareto trade-off.

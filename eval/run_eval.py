@@ -35,7 +35,7 @@ sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "HTRPipeline")]
 import cv2  # noqa: E402
 
 from docdigitize import __version__, engines, metrics, rover  # noqa: E402
-from docdigitize.config import DEFAULT_WEIGHTS, settings  # noqa: E402
+from docdigitize.config import DEFAULT_WEIGHTS, resolve_default_weights, settings  # noqa: E402
 from docdigitize.imaging import PreprocessOptions  # noqa: E402
 from docdigitize.model import Hypothesis, Token  # noqa: E402
 from docdigitize.pipeline import RunOptions, lexicon, run_page  # noqa: E402
@@ -82,15 +82,40 @@ def ocr(dataset: str, item: dict, fresh: bool, tag: str = "", popts: PreprocessO
             "applied_stages": list(page.applied_stages),
             "quality": dataclasses.asdict(page.quality) if page.quality is not None else None,
             "profile": page.profile,
-            "lines": [{e: {"text": h.text, "conf": h.conf, "tokens": [[tk.text, tk.conf] for tk in h.tokens]}
-                       for e, h in line.hypotheses.items()} for line in page.lines]}
+            "lines": [{
+                e: {
+                    "text": h.text,
+                    "conf": h.conf,
+                    "tokens": [[tk.text, tk.conf] for tk in h.tokens],
+                    "alternatives": [[at, float(ascore)] for at, ascore in h.alternatives],
+                    "beam_margin": h.beam_margin,
+                    "beam_margin_scale": h.beam_margin_scale,
+                }
+                for e, h in line.hypotheses.items()
+            } for line in page.lines]}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data), encoding="utf-8")
     return data
 
 
 def hyps_of(line: dict) -> dict[str, Hypothesis]:
-    return {e: Hypothesis(e, h["text"], h["conf"], [Token(t, c) for t, c in h["tokens"]]) for e, h in line.items()}
+    out: dict[str, Hypothesis] = {}
+    for e, h in line.items():
+        alts = [(str(a[0]), float(a[1])) for a in (h.get("alternatives") or [])]
+        raw_margin = h.get("beam_margin")
+        margin = float(raw_margin) if raw_margin is not None else None
+        raw_scale = h.get("beam_margin_scale")
+        scale = str(raw_scale) if raw_scale is not None else None
+        out[e] = Hypothesis(
+            e,
+            h["text"],
+            h["conf"],
+            [Token(t, c) for t, c in h["tokens"]],
+            alternatives=alts,
+            beam_margin=margin,
+            beam_margin_scale=scale,
+        )
+    return out
 
 
 def case_aware_map() -> dict[str, bool]:
@@ -371,22 +396,23 @@ def main() -> int:
             eng.ensure_loaded()
     results["engines"] = [engines.get(e).status() for e in ENGINES if engines.get(e)]
 
+    eff_default = resolve_default_weights(engines.get("crnn"))
     for name, items in sets.items():
         print(f"[{name}] OCR on {len(items)} items", file=sys.stderr)
         cache = {it["id"]: ocr(name, it, args.fresh) for it in items}
         systems = {e: score_system(items, cache, e) for e in ENGINES}
-        systems["rover"] = score_system(items, cache, "rover", DEFAULT_WEIGHTS)
-        systems["rover_adaptive"] = score_system(items, cache, "rover_adaptive", DEFAULT_WEIGHTS)
+        systems["rover"] = score_system(items, cache, "rover", eff_default)
+        systems["rover_adaptive"] = score_system(items, cache, "rover_adaptive", eff_default)
         systems["rover_equal"] = score_system(items, cache, "rover", {e: 1.0 for e in ENGINES})
-        systems["rover_no_lexicon"] = score_system(items, cache, "rover", DEFAULT_WEIGHTS, 1.0)
-        ablation = {f"without_{e}": score_system(items, cache, "rover", {**DEFAULT_WEIGHTS, e: 0.0}) for e in ENGINES}
+        systems["rover_no_lexicon"] = score_system(items, cache, "rover", eff_default, 1.0)
+        ablation = {f"without_{e}": score_system(items, cache, "rover", {**eff_default, e: 0.0}) for e in ENGINES}
         secs = [c["seconds"] for c in cache.values()]
-        adaptive_changed = sum(1 for c in cache.values() if adaptive_weights_for(c, DEFAULT_WEIGHTS) != DEFAULT_WEIGHTS)
+        adaptive_changed = sum(1 for c in cache.values() if adaptive_weights_for(c, eff_default) != eff_default)
         base_pairs = [(it["gt"], system_text(cache[it["id"]], "paddle")[0]) for it in items]
-        cand_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", DEFAULT_WEIGHTS)[0]) for it in items]
-        adap_pairs = [(it["gt"], system_text(cache[it["id"]], "rover_adaptive", DEFAULT_WEIGHTS)[0]) for it in items]
+        cand_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", eff_default)[0]) for it in items]
+        adap_pairs = [(it["gt"], system_text(cache[it["id"]], "rover_adaptive", eff_default)[0]) for it in items]
         entry = {"items": len(items), "systems": systems, "ablation": ablation,
-                 "calibration": calibration(items, cache, DEFAULT_WEIGHTS),
+                 "calibration": calibration(items, cache, eff_default),
                  "adaptive_rover_items_adjusted": adaptive_changed,
                  "profiling": summarize_profile(cache),
                  "bootstrap": {"rover_vs_paddle": paired_bootstrap_ci(base_pairs, cand_pairs),
@@ -396,12 +422,12 @@ def main() -> int:
             half = len(items) // 2
             dev, test = items[:half], items[half:]
             w, b = search_weights(dev, cache)
-            ws_default_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", DEFAULT_WEIGHTS)[0]) for it in test]
+            ws_default_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", eff_default)[0]) for it in test]
             ws_tuned_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", w, b)[0]) for it in test]
             entry["weight_search"] = {"dev_items": len(dev), "test_items": len(test), "weights": w, "lexicon_bonus": b,
                                       "test_tuned": score_system(test, cache, "rover", w, b),
-                                      "test_default": score_system(test, cache, "rover", DEFAULT_WEIGHTS),
-                                      "test_adaptive": score_system(test, cache, "rover_adaptive", DEFAULT_WEIGHTS),
+                                      "test_default": score_system(test, cache, "rover", eff_default),
+                                      "test_adaptive": score_system(test, cache, "rover_adaptive", eff_default),
                                       "test_paddle": score_system(test, cache, "paddle"),
                                       "bootstrap_tuned_vs_default": paired_bootstrap_ci(ws_default_pairs, ws_tuned_pairs)}
         if not args.no_preprocess_ablation:
@@ -409,10 +435,10 @@ def main() -> int:
                                     adaptive=False, clahe=False, denoise=False, perspective_correct=False)
             rc = {it["id"]: ocr(name, it, args.fresh, tag=".raw", popts=raw) for it in items}
             entry["preprocess_off"] = {e: score_system(items, rc, e) for e in ENGINES}
-            entry["preprocess_off"]["rover"] = score_system(items, rc, "rover", DEFAULT_WEIGHTS)
-            entry["preprocess_off"]["rover_adaptive"] = score_system(items, rc, "rover_adaptive", DEFAULT_WEIGHTS)
+            entry["preprocess_off"]["rover"] = score_system(items, rc, "rover", eff_default)
+            entry["preprocess_off"]["rover_adaptive"] = score_system(items, rc, "rover_adaptive", eff_default)
         if args.coherence:
-            entry["coherence"] = coherence_eval(items, cache, DEFAULT_WEIGHTS, backend=args.coherence_backend)
+            entry["coherence"] = coherence_eval(items, cache, eff_default, backend=args.coherence_backend)
         if args.llm:
             entry["llm"] = llm_eval(items, cache)
         results["datasets"][name] = entry
@@ -497,6 +523,14 @@ def llm_eval(items: list[dict], cache: dict) -> dict:
     from docdigitize.correct import CorrectionRequest, correct
     from docdigitize.model import ConsensusLine
 
+    crnn_eng = engines.get("crnn")
+    eff_w = (
+        resolve_default_weights(crnn_eng)
+        if crnn_eng is not None
+        and bool(getattr(crnn_eng, "case_aware", False))
+        and getattr(crnn_eng, "granularity", "word") == "line"
+        else DEFAULT_WEIGHTS
+    )
     out = {}
     for mode in ("constrained", "free"):
         pairs, failures = [], 0
@@ -506,7 +540,7 @@ def llm_eval(items: list[dict], cache: dict) -> dict:
             for i, line in enumerate(c["lines"]):
                 hs = hyps_of(line)
                 ca = case_aware_map()
-                words = rover.vote(hs, DEFAULT_WEIGHTS, ca, lexicon())
+                words = rover.vote(hs, eff_w, ca, lexicon())
                 rover.sentence_case_fix(words, ca)
                 lines.append(ConsensusLine(i, (0, 0, 0, 0), [], hs, words, " ".join(w.text for w in words), 0))
             try:

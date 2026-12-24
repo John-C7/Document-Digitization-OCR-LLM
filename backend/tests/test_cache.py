@@ -684,6 +684,11 @@ def test_cache_api_stats_clear_and_bypass(client, tmp_path, monkeypatch):
         "tier2_rejects",
         "tier3_hits",
         "tier3_misses",
+        "tier4_lexicon_boosts",
+        "tier4_proto_hits",
+        "tier4_proto_rejects",
+        "tier4_cascade_skips",
+        "tier4_saved_ms",
         "saved_ms",
         "hit_rate",
     }

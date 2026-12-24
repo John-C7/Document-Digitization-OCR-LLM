@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -128,6 +129,37 @@ CREATE TABLE IF NOT EXISTS tier3_entries (
 
 CREATE INDEX IF NOT EXISTS idx_tier3_lru ON tier3_entries(last_accessed_at);
 
+CREATE TABLE IF NOT EXISTS tier4_writer_profiles (
+    writer_id TEXT PRIMARY KEY,
+    lexicon_json TEXT NOT NULL DEFAULT '{}',
+    bigrams_json TEXT NOT NULL DEFAULT '{}',
+    confusions_json TEXT NOT NULL DEFAULT '{}',
+    rolling_stats_json TEXT NOT NULL DEFAULT '{}',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    last_accessed_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tier4_word_prototypes (
+    cache_key TEXT PRIMARY KEY,
+    writer_id TEXT NOT NULL,
+    proto_id TEXT NOT NULL,
+    word_text TEXT NOT NULL,
+    embedding_space_id TEXT NOT NULL,
+    centroid BLOB NOT NULL,
+    running_var REAL NOT NULL DEFAULT 0.0,
+    aspect_ratio REAL NOT NULL DEFAULT 1.0,
+    sample_count INTEGER NOT NULL DEFAULT 1,
+    human_verified INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    last_accessed_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tier4_writer_lru ON tier4_writer_profiles(last_accessed_at);
+CREATE INDEX IF NOT EXISTS idx_tier4_proto_writer ON tier4_word_prototypes(writer_id);
+CREATE INDEX IF NOT EXISTS idx_tier4_proto_lru ON tier4_word_prototypes(last_accessed_at);
+
 CREATE TABLE IF NOT EXISTS cache_meta (
     key TEXT PRIMARY KEY,
     value REAL NOT NULL DEFAULT 0.0
@@ -141,8 +173,25 @@ _STAT_KEYS = (
     "tier2_rejects",
     "tier3_hits",
     "tier3_misses",
+    "tier4_lexicon_boosts",
+    "tier4_proto_hits",
+    "tier4_proto_rejects",
+    "tier4_cascade_skips",
+    "tier4_saved_ms",
     "saved_ms",
 )
+
+_ALL_TABLES = (
+    ("tier1_entries", "cache_key"),
+    ("tier2_regions", "cache_key"),
+    ("tier3_entries", "cache_key"),
+    ("tier4_writer_profiles", "writer_id"),
+    ("tier4_word_prototypes", "cache_key"),
+)
+
+CLASSICAL_EMBEDDING_SPACE = "classical-hog-proj-v1"
+MAX_PROTOTYPES_PER_WRITER = 1000
+_WRITER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _canonical_json(obj: Any) -> str:
@@ -183,6 +232,12 @@ class CacheStats:
     tier2_rejects: int = 0
     tier3_hits: int = 0
     tier3_misses: int = 0
+    tier4_lexicon_boosts: int = 0
+    tier4_proto_hits: int = 0
+    tier4_proto_rejects: int = 0
+    tier4_cascade_skips: int = 0
+    tier4_saved_ms: float = 0.0
+    writer_profile_words: int = 0
     saved_ms: float = 0.0
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
@@ -195,6 +250,12 @@ class CacheStats:
         tier2_rejects: int = 0,
         tier3_hits: int = 0,
         tier3_misses: int = 0,
+        tier4_lexicon_boosts: int = 0,
+        tier4_proto_hits: int = 0,
+        tier4_proto_rejects: int = 0,
+        tier4_cascade_skips: int = 0,
+        tier4_saved_ms: float = 0.0,
+        writer_profile_words: int | None = None,
         saved_ms: float = 0.0,
     ) -> None:
         with self._lock:
@@ -204,6 +265,13 @@ class CacheStats:
             self.tier2_rejects += tier2_rejects
             self.tier3_hits += tier3_hits
             self.tier3_misses += tier3_misses
+            self.tier4_lexicon_boosts += tier4_lexicon_boosts
+            self.tier4_proto_hits += tier4_proto_hits
+            self.tier4_proto_rejects += tier4_proto_rejects
+            self.tier4_cascade_skips += tier4_cascade_skips
+            self.tier4_saved_ms += float(tier4_saved_ms)
+            if writer_profile_words is not None:
+                self.writer_profile_words = int(writer_profile_words)
             self.saved_ms += float(saved_ms)
 
     def merge(self, other: CacheStats) -> None:
@@ -215,6 +283,12 @@ class CacheStats:
             tier2_rejects=snap.tier2_rejects,
             tier3_hits=snap.tier3_hits,
             tier3_misses=snap.tier3_misses,
+            tier4_lexicon_boosts=snap.tier4_lexicon_boosts,
+            tier4_proto_hits=snap.tier4_proto_hits,
+            tier4_proto_rejects=snap.tier4_proto_rejects,
+            tier4_cascade_skips=snap.tier4_cascade_skips,
+            tier4_saved_ms=snap.tier4_saved_ms,
+            writer_profile_words=snap.writer_profile_words or None,
             saved_ms=snap.saved_ms,
         )
 
@@ -227,6 +301,12 @@ class CacheStats:
                 tier2_rejects=self.tier2_rejects,
                 tier3_hits=self.tier3_hits,
                 tier3_misses=self.tier3_misses,
+                tier4_lexicon_boosts=self.tier4_lexicon_boosts,
+                tier4_proto_hits=self.tier4_proto_hits,
+                tier4_proto_rejects=self.tier4_proto_rejects,
+                tier4_cascade_skips=self.tier4_cascade_skips,
+                tier4_saved_ms=self.tier4_saved_ms,
+                writer_profile_words=self.writer_profile_words,
                 saved_ms=self.saved_ms,
             )
 
@@ -239,6 +319,12 @@ class CacheStats:
                 "tier2_rejects": int(self.tier2_rejects),
                 "tier3_hits": int(self.tier3_hits),
                 "tier3_misses": int(self.tier3_misses),
+                "tier4_lexicon_boosts": int(self.tier4_lexicon_boosts),
+                "tier4_proto_hits": int(self.tier4_proto_hits),
+                "tier4_proto_rejects": int(self.tier4_proto_rejects),
+                "tier4_cascade_skips": int(self.tier4_cascade_skips),
+                "tier4_saved_ms": round(float(self.tier4_saved_ms), 3),
+                "writer_profile_words": int(self.writer_profile_words),
                 "saved_ms": round(float(self.saved_ms), 3),
             }
 
@@ -365,6 +451,8 @@ def serialize_hypotheses(hyps: Sequence[Hypothesis]) -> str:
                 for t in h.tokens
             ],
             "alternatives": [[str(alt_text), float(alt_score)] for alt_text, alt_score in h.alternatives],
+            "beam_margin": h.beam_margin,
+            "beam_margin_scale": h.beam_margin_scale,
         })
     return _canonical_json(rows)
 
@@ -386,6 +474,10 @@ def deserialize_hypotheses(raw: str) -> list[Hypothesis]:
             (str(alt[0]), float(alt[1]))
             for alt in (item.get("alternatives") or [])
         ]
+        raw_margin = item.get("beam_margin")
+        beam_margin = float(raw_margin) if raw_margin is not None else None
+        raw_scale = item.get("beam_margin_scale")
+        beam_margin_scale = str(raw_scale) if raw_scale is not None else None
         out.append(
             Hypothesis(
                 engine=item["engine"],
@@ -394,6 +486,8 @@ def deserialize_hypotheses(raw: str) -> list[Hypothesis]:
                 tokens=tokens,
                 ms=float(item.get("ms", 0.0)),
                 alternatives=alternatives,
+                beam_margin=beam_margin,
+                beam_margin_scale=beam_margin_scale,
             )
         )
     return out
@@ -693,7 +787,7 @@ class LocalScanCache:
             return 0
         cutoff = now - (self.ttl_days * _SECONDS_PER_DAY)
         removed = 0
-        for table in ("tier1_entries", "tier2_regions", "tier3_entries"):
+        for table, _pk in _ALL_TABLES:
             cur = conn.execute(f"DELETE FROM {table} WHERE created_at < ?", (cutoff,))
             removed += max(0, cur.rowcount)
         return removed
@@ -701,7 +795,7 @@ class LocalScanCache:
     def _total_size_locked(self, conn: sqlite3.Connection) -> tuple[int, int]:
         entries = 0
         total_bytes = 0
-        for table in ("tier1_entries", "tier2_regions", "tier3_entries"):
+        for table, _pk in _ALL_TABLES:
             row = conn.execute(
                 f"SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS sz FROM {table}"
             ).fetchone()
@@ -717,15 +811,21 @@ class LocalScanCache:
         while total_bytes > self.max_bytes:
             row = conn.execute(
                 """
-                SELECT tbl, cache_key, size_bytes, last_accessed_at FROM (
-                    SELECT 'tier1_entries' AS tbl, cache_key, size_bytes, last_accessed_at
+                SELECT tbl, pk_col, pk_val, size_bytes, last_accessed_at FROM (
+                    SELECT 'tier1_entries' AS tbl, 'cache_key' AS pk_col, cache_key AS pk_val, size_bytes, last_accessed_at
                     FROM tier1_entries
                     UNION ALL
-                    SELECT 'tier2_regions' AS tbl, cache_key, size_bytes, last_accessed_at
+                    SELECT 'tier2_regions' AS tbl, 'cache_key' AS pk_col, cache_key AS pk_val, size_bytes, last_accessed_at
                     FROM tier2_regions
                     UNION ALL
-                    SELECT 'tier3_entries' AS tbl, cache_key, size_bytes, last_accessed_at
+                    SELECT 'tier3_entries' AS tbl, 'cache_key' AS pk_col, cache_key AS pk_val, size_bytes, last_accessed_at
                     FROM tier3_entries
+                    UNION ALL
+                    SELECT 'tier4_writer_profiles' AS tbl, 'writer_id' AS pk_col, writer_id AS pk_val, size_bytes, last_accessed_at
+                    FROM tier4_writer_profiles
+                    UNION ALL
+                    SELECT 'tier4_word_prototypes' AS tbl, 'cache_key' AS pk_col, cache_key AS pk_val, size_bytes, last_accessed_at
+                    FROM tier4_word_prototypes
                 )
                 ORDER BY last_accessed_at ASC
                 LIMIT 1
@@ -733,7 +833,7 @@ class LocalScanCache:
             ).fetchone()
             if row is None:
                 break
-            conn.execute(f"DELETE FROM {row['tbl']} WHERE cache_key = ?", (row["cache_key"],))
+            conn.execute(f"DELETE FROM {row['tbl']} WHERE {row['pk_col']} = ?", (row["pk_val"],))
             total_bytes -= int(row["size_bytes"])
 
     # -- Tier 1: exact SHA-256 cache --
@@ -1218,9 +1318,61 @@ class LocalScanCache:
             "tier2_rejects": t2_rejects,
             "tier3_hits": t3_hits,
             "tier3_misses": t3_misses,
+            "tier4_lexicon_boosts": int(meta.get("tier4_lexicon_boosts", 0.0)),
+            "tier4_proto_hits": int(meta.get("tier4_proto_hits", 0.0)),
+            "tier4_proto_rejects": int(meta.get("tier4_proto_rejects", 0.0)),
+            "tier4_cascade_skips": int(meta.get("tier4_cascade_skips", 0.0)),
+            "tier4_saved_ms": round(meta.get("tier4_saved_ms", 0.0), 3),
             "saved_ms": saved_ms,
             "hit_rate": hit_rate,
         }
+
+    def list_writers(self) -> list[dict[str, Any]]:
+        if not self.enabled:
+            return []
+        with self._lock:
+            conn = self._conn()
+            rows = conn.execute(
+                """
+                SELECT p.writer_id, p.size_bytes, p.last_accessed_at, p.lexicon_json,
+                       (SELECT COUNT(*) FROM tier4_word_prototypes w WHERE w.writer_id = p.writer_id) AS proto_count
+                FROM tier4_writer_profiles p
+                ORDER BY p.last_accessed_at DESC
+                """
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                lex_data = json.loads(r["lexicon_json"] or "{}")
+            except Exception:
+                lex_data = {}
+            out.append({
+                "writer_id": str(r["writer_id"]),
+                "words": sum(1 for v in lex_data.values() if isinstance(v, (int, float)) and v >= 2),
+                "prototypes": int(r["proto_count"]),
+                "size_bytes": int(r["size_bytes"]),
+                "last_accessed_at": float(r["last_accessed_at"]),
+            })
+        return out
+
+    def delete_writer(self, writer_id: str) -> bool:
+        wid = validate_writer_id(writer_id)
+        if not wid or not self.enabled:
+            return False
+        with self._lock:
+            conn = self._conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                c1 = conn.execute("DELETE FROM tier4_word_prototypes WHERE writer_id = ?", (wid,))
+                c2 = conn.execute("DELETE FROM tier4_writer_profiles WHERE writer_id = ?", (wid,))
+                conn.execute("COMMIT")
+                return (c1.rowcount + c2.rowcount) > 0
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
     def clear(self) -> dict[str, Any]:
         if not self.enabled:
@@ -1230,7 +1382,7 @@ class LocalScanCache:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 removed = 0
-                for table in ("tier1_entries", "tier2_regions", "tier3_entries"):
+                for table, _pk in _ALL_TABLES:
                     cur = conn.execute(f"DELETE FROM {table}")
                     removed += max(0, cur.rowcount)
                 for key in _STAT_KEYS:
@@ -1303,3 +1455,530 @@ def reset_default_cache() -> None:
             _default_cache.close()
         _default_cache = None
         _default_sig = None
+
+
+# -- Tier-4 Writer-Adaptive Bulk Cache (Spec 013) --
+
+def validate_writer_id(writer_id: str | None) -> str | None:
+    """Validate and return a sanitized writer_id slug (1..64 of [A-Za-z0-9_-]), or None."""
+    if not writer_id or not isinstance(writer_id, str):
+        return None
+    s = writer_id.strip()
+    if not _WRITER_ID_RE.match(s):
+        return None
+    return s
+
+
+def _is_protected_numeric(token: str) -> bool:
+    """True for numbers, dates, currency amounts, ordinals, and alphanumeric reference codes."""
+    core = _extract_core_token(token)
+    if not core:
+        return True
+    if _DATE_RE.match(core) or _REF_CODE_RE.match(core):
+        return True
+    if any(ch.isdigit() for ch in core):
+        return True
+    return False
+
+
+def classical_word_descriptor(crop: np.ndarray) -> np.ndarray:
+    """Compute a 96-D L2-normalized grayscale word descriptor (projections + coarse Sobel HOG).
+
+    Pure NumPy + OpenCV (0 GPU CU, < 0.1 ms per word crop). Used for Phase 1 Tier-4 prototypes
+    under ``embedding_space_id = 'classical-hog-proj-v1'``.
+    """
+    gray = _to_gray(crop)
+    if gray.size == 0 or gray.ndim != 2:
+        return np.zeros((96,), dtype=np.float32)
+    h, w = gray.shape[:2]
+    # Aspect-preserving resize onto 32x64 canvas centered on local paper background.
+    target_h, target_w = 32, 64
+    scale = min(target_h / max(1, h), target_w / max(1, w))
+    nw = max(1, min(target_w, int(round(w * scale))))
+    nh = max(1, min(target_h, int(round(h * scale))))
+    bg = float(np.median(gray))
+    canvas = np.full((target_h, target_w), bg, dtype=np.float32)
+    resized = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    oy = (target_h - nh) // 2
+    ox = (target_w - nw) // 2
+    canvas[oy : oy + nh, ox : ox + nw] = resized
+
+    ink = np.clip((bg - canvas) / max(1.0, bg + 1e-3), 0.0, 1.0)
+    # Horizontal projection: 16 bins; vertical projection: 32 bins -> 48 dims
+    h_proj = ink.reshape(16, 2, target_w).mean(axis=(1, 2))
+    v_proj = ink.reshape(target_h, 32, 2).mean(axis=(0, 2))
+
+    # Coarse 4x2 grid x 6 unsigned Sobel orientation bins -> 48 dims
+    gx = cv2.Sobel(ink, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(ink, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    ang = (np.degrees(np.arctan2(gy, gx)) % 180.0)
+    hog = np.zeros((2, 4, 6), dtype=np.float32)
+    cell_h, cell_w = target_h // 2, target_w // 4
+    bin_idx = np.clip((ang / 30.0).astype(np.int32), 0, 5)
+    for ry in range(2):
+        for cx in range(4):
+            m_cell = mag[ry * cell_h : (ry + 1) * cell_h, cx * cell_w : (cx + 1) * cell_w]
+            b_cell = bin_idx[ry * cell_h : (ry + 1) * cell_h, cx * cell_w : (cx + 1) * cell_w]
+            np.add.at(hog[ry, cx], b_cell.ravel(), m_cell.ravel())
+    hog_vec = hog.ravel()
+    h_norm = float(np.linalg.norm(hog_vec))
+    if h_norm > 1e-6:
+        hog_vec = hog_vec / h_norm
+    p_vec = np.concatenate([h_proj, v_proj]).astype(np.float32)
+    p_norm = float(np.linalg.norm(p_vec))
+    if p_norm > 1e-6:
+        p_vec = p_vec / p_norm
+
+    vec = np.concatenate([p_vec, hog_vec]).astype(np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-6:
+        vec /= norm
+    return vec
+
+
+@dataclass
+class _WordPrototype:
+    proto_id: str
+    word_text: str
+    embedding_space_id: str
+    centroid: np.ndarray
+    running_var: float
+    aspect_ratio: float
+    sample_count: int
+    human_verified: bool
+    last_accessed_at: float
+
+
+class WriterProfile:
+    """Tier-4 writer-adaptive lexicon, bigram, confusion, prototype & cascade profile.
+
+    Ephemeral in-memory by default (zero disk writes). Persistent SQLite storage activates
+    strictly when an explicit valid ``writer_id`` AND an enabled ``LocalScanCache`` are provided.
+    """
+
+    def __init__(
+        self,
+        *,
+        writer_id: str | None = None,
+        cache: LocalScanCache | None = None,
+        min_conf: float = 0.92,
+        min_count: int = 2,
+        max_prototypes: int = MAX_PROTOTYPES_PER_WRITER,
+    ) -> None:
+        self.writer_id = validate_writer_id(writer_id) if writer_id is not None else None
+        self.cache = cache if (cache is not None and cache.enabled and self.writer_id is not None) else None
+        self.min_conf = float(min_conf)
+        self.min_count = max(1, int(min_count))
+        self.max_prototypes = max(1, int(max_prototypes))
+        self._lock = threading.RLock()
+        self._lex_counts: Counter[str] = Counter()
+        self._human_words: set[str] = set()
+        self._bigram_counts: Counter[tuple[str, str]] = Counter()
+        self._confusion_counts: Counter[tuple[str, str]] = Counter()
+        self._human_confusions: dict[str, str] = {}
+        self._prototypes: list[_WordPrototype] = []
+        self._mat_cache: dict[str, tuple[np.ndarray, list[int]]] = {}
+        self._pages_seen: int = 0
+        self._rolling_lines: list[tuple[int, int]] = []  # (total_lines, agreed_lines)
+        self._tightened: bool = False
+        self._cooldown_pages: int = 0
+
+    def _invalidate_mat_cache(self) -> None:
+        self._mat_cache.clear()
+
+    def observe_lines(self, lines: Sequence[ConsensusLine]) -> None:
+        """Observe consensus lines to update verified non-numeric lexicon, bigrams, and confusions."""
+        lex_hits: list[str] = []
+        bigram_hits: list[tuple[str, str]] = []
+        confusion_hits: list[tuple[str, str]] = []
+        for line in lines:
+            prev_verified: str | None = None
+            for w in line.words:
+                core = _extract_core_token(w.text)
+                if not core or _is_protected_numeric(core):
+                    prev_verified = None
+                    continue
+                low = core.casefold()
+                no_disagreement = "engine_disagreement" not in (w.flag_reasons or ())
+                if not w.flagged and w.conf >= self.min_conf and no_disagreement:
+                    if core.isalpha() and len(core) >= 2:
+                        lex_hits.append(low)
+                        if prev_verified is not None:
+                            bigram_hits.append((prev_verified, low))
+                        prev_verified = low
+                        # Check if a competing engine repeatedly misread this verified word.
+                        for _eng, v in (w.votes or {}).items():
+                            if v is None:
+                                continue
+                            vcore = _extract_core_token(v)
+                            if vcore and vcore.isalpha() and not _is_protected_numeric(vcore):
+                                vlow = vcore.casefold()
+                                if vlow != low:
+                                    confusion_hits.append((vlow, low))
+                    else:
+                        prev_verified = None
+                else:
+                    prev_verified = None
+        if lex_hits or bigram_hits or confusion_hits:
+            with self._lock:
+                self._lex_counts.update(lex_hits)
+                self._bigram_counts.update(bigram_hits)
+                self._confusion_counts.update(confusion_hits)
+
+    def record_human_edit(self, original: str, corrected: str) -> None:
+        """Human ReviewTab edit enters verified lexicon and confusion memory immediately."""
+        orig_core = _extract_core_token(original)
+        corr_core = _extract_core_token(corrected)
+        if not corr_core or _is_protected_numeric(corr_core):
+            return
+        if _contains_secret({"o": orig_core, "c": corr_core}):
+            return
+        clow = corr_core.casefold()
+        with self._lock:
+            self._human_words.add(clow)
+            self._lex_counts[clow] = max(self._lex_counts[clow], self.min_count)
+            if orig_core and not _is_protected_numeric(orig_core):
+                olow = orig_core.casefold()
+                if olow != clow:
+                    self._human_confusions[olow] = clow
+                    self._confusion_counts[(olow, clow)] = max(
+                        self._confusion_counts[(olow, clow)], self.min_count
+                    )
+
+    def lexicon(self) -> frozenset[str]:
+        with self._lock:
+            out = set(self._human_words)
+            out.update(tok for tok, cnt in self._lex_counts.items() if cnt >= self.min_count)
+            return frozenset(out)
+
+    def bigrams(self) -> frozenset[tuple[str, str]]:
+        with self._lock:
+            return frozenset(pair for pair, cnt in self._bigram_counts.items() if cnt >= self.min_count)
+
+    def confusions(self) -> dict[str, str]:
+        with self._lock:
+            out: dict[str, str] = {}
+            best_cnt: dict[str, int] = {}
+            for (src, dst), cnt in self._confusion_counts.items():
+                if cnt >= self.min_count and cnt > best_cnt.get(src, 0):
+                    out[src] = dst
+                    best_cnt[src] = cnt
+            out.update(self._human_confusions)
+            return out
+
+    def prototype_count(self) -> int:
+        with self._lock:
+            return len(self._prototypes)
+
+    def add_prototype(
+        self,
+        word_text: str,
+        embedding: np.ndarray,
+        *,
+        aspect_ratio: float,
+        conf: float,
+        embedding_space_id: str = CLASSICAL_EMBEDDING_SPACE,
+        human_verified: bool = False,
+        drift_min_cosine: float = 0.70,
+    ) -> bool:
+        """Insert or update a bounded writer word prototype with anti-drift & numeric guards."""
+        core = _extract_core_token(word_text)
+        if not core or _is_protected_numeric(core):
+            return False
+        if not human_verified and conf < self.min_conf:
+            return False
+        if _contains_secret({"word": core}):
+            return False
+        vec = np.asarray(embedding, dtype=np.float32).ravel()
+        norm = float(np.linalg.norm(vec))
+        if vec.size == 0 or not math.isfinite(norm) or norm < 1e-6:
+            return False
+        vec = vec / norm
+        now = time.time()
+        with self._lock:
+            # Find matching existing prototype for (word_text, embedding_space_id)
+            for p in self._prototypes:
+                if p.word_text == core and p.embedding_space_id == embedding_space_id and p.centroid.shape == vec.shape:
+                    sim = float(np.dot(p.centroid, vec))
+                    if sim < drift_min_cosine and not human_verified:
+                        return False
+                    n = p.sample_count + 1
+                    new_c = (p.centroid * p.sample_count + vec) / float(n)
+                    cn = float(np.linalg.norm(new_c))
+                    if cn > 1e-6:
+                        new_c /= cn
+                    p.running_var = ((p.running_var * p.sample_count) + max(0.0, 1.0 - sim) ** 2) / float(n)
+                    p.centroid = new_c.astype(np.float32)
+                    p.aspect_ratio = (p.aspect_ratio * p.sample_count + float(aspect_ratio)) / float(n)
+                    p.sample_count = n
+                    p.human_verified = p.human_verified or bool(human_verified)
+                    p.last_accessed_at = now
+                    self._invalidate_mat_cache()
+                    return True
+            if len(self._prototypes) >= self.max_prototypes:
+                # Evict lowest-priority prototype: unverified first, then lowest (sample_count, last_accessed_at).
+                evict_idx = min(
+                    range(len(self._prototypes)),
+                    key=lambda idx: (
+                        1 if self._prototypes[idx].human_verified else 0,
+                        self._prototypes[idx].sample_count,
+                        self._prototypes[idx].last_accessed_at,
+                    ),
+                )
+                self._prototypes.pop(evict_idx)
+            proto_id = hashlib.sha256(f"{embedding_space_id}:{core}:{now:.6f}".encode()).hexdigest()[:16]
+            self._prototypes.append(
+                _WordPrototype(
+                    proto_id=proto_id,
+                    word_text=core,
+                    embedding_space_id=embedding_space_id,
+                    centroid=vec.astype(np.float32),
+                    running_var=0.0,
+                    aspect_ratio=float(aspect_ratio),
+                    sample_count=1,
+                    human_verified=bool(human_verified),
+                    last_accessed_at=now,
+                )
+            )
+            self._invalidate_mat_cache()
+            return True
+
+    def lookup_prototype(
+        self,
+        embedding: np.ndarray,
+        *,
+        aspect_ratio: float,
+        embedding_space_id: str = CLASSICAL_EMBEDDING_SPACE,
+        word_len: int = 0,
+        crop_w: int = 0,
+        min_cosine: float = 0.92,
+        max_aspect_diff: float = 0.12,
+    ) -> tuple[str, float] | None:
+        """Vectorized NumPy cosine lookup with space, aspect-ratio, and short-word guards."""
+        if embedding_space_id == CLASSICAL_EMBEDDING_SPACE:
+            if word_len < 4 or crop_w < 20:
+                return None
+        vec = np.asarray(embedding, dtype=np.float32).ravel()
+        norm = float(np.linalg.norm(vec))
+        if vec.size == 0 or not math.isfinite(norm) or norm < 1e-6:
+            return None
+        q = vec / norm
+        with self._lock:
+            cached = self._mat_cache.get(embedding_space_id)
+            if cached is None:
+                idxs = [
+                    i for i, p in enumerate(self._prototypes)
+                    if p.embedding_space_id == embedding_space_id and p.centroid.shape == q.shape
+                ]
+                if not idxs:
+                    return None
+                mat = np.stack([self._prototypes[i].centroid for i in idxs], axis=0).astype(np.float32)
+                cached = (mat, idxs)
+                self._mat_cache[embedding_space_id] = cached
+            mat, idxs = cached
+            if mat.shape[1] != q.shape[0]:
+                return None
+            sims = mat @ q
+            best_pos = int(np.argmax(sims))
+            best_sim = float(sims[best_pos])
+            if best_sim < min_cosine:
+                return None
+            proto = self._prototypes[idxs[best_pos]]
+            ar_denom = max(1e-3, max(proto.aspect_ratio, float(aspect_ratio)))
+            if abs(proto.aspect_ratio - float(aspect_ratio)) / ar_denom > max_aspect_diff:
+                return None
+            proto.last_accessed_at = time.time()
+            return proto.word_text, best_sim
+
+    def can_rescue(
+        self,
+        candidate: str,
+        current_word: str,
+        *,
+        ctc_beams: Sequence[str] = (),
+        stats: CacheStats | None = None,
+    ) -> bool:
+        """Anti-poisoning safety gate for Tier-4 prototype rescue/rerank."""
+        from rapidfuzz.distance import Levenshtein
+
+        if _is_protected_numeric(current_word) or _is_protected_numeric(candidate):
+            if stats is not None:
+                stats.add(tier4_proto_rejects=1)
+            return False
+        ck = _extract_core_token(candidate).casefold()
+        wk = _extract_core_token(current_word).casefold()
+        if not ck:
+            return False
+        for b in ctc_beams:
+            if any(_extract_core_token(tok).casefold() == ck for tok in b.split()):
+                if stats is not None:
+                    stats.add(tier4_proto_hits=1)
+                return True
+        if wk and Levenshtein.distance(ck, wk) <= 2:
+            if stats is not None:
+                stats.add(tier4_proto_hits=1)
+            return True
+        if stats is not None:
+            stats.add(tier4_proto_rejects=1)
+        return False
+
+    def record_page_agreement(self, *, total_lines: int, agreed_lines: int) -> None:
+        """Track rolling HTR-vs-Paddle agreement for writer-adaptive cascade hysteresis (SC-013-05)."""
+        if total_lines <= 0:
+            return
+        page_rate = float(agreed_lines) / float(total_lines)
+        with self._lock:
+            self._pages_seen += 1
+            self._rolling_lines.append((int(total_lines), int(agreed_lines)))
+            if len(self._rolling_lines) > 10:
+                self._rolling_lines = self._rolling_lines[-10:]
+            if self._cooldown_pages > 0:
+                self._cooldown_pages -= 1
+                self._tightened = False
+                return
+            if self._pages_seen <= 3:
+                self._tightened = False
+                return
+            # Abrupt single-page drop < 80% reverts immediately with 2-page cooldown
+            if page_rate < 0.80:
+                self._tightened = False
+                self._cooldown_pages = 2
+                return
+            tot = sum(t for t, _a in self._rolling_lines)
+            agr = sum(a for _t, a in self._rolling_lines)
+            roll_rate = (float(agr) / float(tot)) if tot > 0 else 0.0
+            if self._tightened:
+                if roll_rate < 0.85:
+                    self._tightened = False
+                    self._cooldown_pages = 2
+            elif tot >= 20 and roll_rate >= 0.95:
+                self._tightened = True
+
+    def cascade_tightened(self) -> bool:
+        with self._lock:
+            return self._tightened
+
+    def save(self) -> None:
+        """Persist profile and prototypes to SQLite when persistent mode is enabled."""
+        if self.cache is None or not self.cache.enabled or self.writer_id is None:
+            return
+        now = time.time()
+        with self._lock:
+            lex_json = _canonical_json(dict(self._lex_counts))
+            bi_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in self._bigram_counts.items()})
+            conf_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in self._confusion_counts.items()})
+            roll_json = _canonical_json({
+                "pages_seen": self._pages_seen,
+                "rolling_lines": self._rolling_lines,
+                "tightened": self._tightened,
+                "cooldown_pages": self._cooldown_pages,
+                "human_words": sorted(self._human_words),
+                "human_confusions": self._human_confusions,
+            })
+            prof_size = len(lex_json) + len(bi_json) + len(conf_json) + len(roll_json)
+            protos = list(self._prototypes)
+        if _contains_secret({"lex": lex_json, "conf": conf_json}):
+            return
+        with self.cache._lock:
+            conn = self.cache._conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO tier4_writer_profiles
+                        (writer_id, lexicon_json, bigrams_json, confusions_json, rolling_stats_json, size_bytes, created_at, last_accessed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(writer_id) DO UPDATE SET
+                        lexicon_json = excluded.lexicon_json,
+                        bigrams_json = excluded.bigrams_json,
+                        confusions_json = excluded.confusions_json,
+                        rolling_stats_json = excluded.rolling_stats_json,
+                        size_bytes = excluded.size_bytes,
+                        last_accessed_at = excluded.last_accessed_at
+                    """,
+                    (self.writer_id, lex_json, bi_json, conf_json, roll_json, prof_size, now, now),
+                )
+                conn.execute("DELETE FROM tier4_word_prototypes WHERE writer_id = ?", (self.writer_id,))
+                for p in protos:
+                    blob = p.centroid.astype(np.float32).tobytes()
+                    psize = len(blob) + len(p.word_text) + len(p.embedding_space_id) + 32
+                    conn.execute(
+                        """
+                        INSERT INTO tier4_word_prototypes
+                            (cache_key, writer_id, proto_id, word_text, embedding_space_id, centroid, running_var,
+                             aspect_ratio, sample_count, human_verified, size_bytes, created_at, last_accessed_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"{self.writer_id}:{p.proto_id}",
+                            self.writer_id,
+                            p.proto_id,
+                            p.word_text,
+                            p.embedding_space_id,
+                            blob,
+                            float(p.running_var),
+                            float(p.aspect_ratio),
+                            int(p.sample_count),
+                            1 if p.human_verified else 0,
+                            psize,
+                            now,
+                            float(p.last_accessed_at),
+                        ),
+                    )
+                self.cache._enforce_budget_locked(conn, now)
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    @classmethod
+    def load(cls, writer_id: str, cache: LocalScanCache | None) -> WriterProfile:
+        wid = validate_writer_id(writer_id)
+        prof = cls(writer_id=wid, cache=cache)
+        if wid is None or cache is None or not cache.enabled:
+            return prof
+        with cache._lock:
+            conn = cache._conn()
+            row = conn.execute(
+                "SELECT * FROM tier4_writer_profiles WHERE writer_id = ?", (wid,)
+            ).fetchone()
+            proto_rows = conn.execute(
+                "SELECT * FROM tier4_word_prototypes WHERE writer_id = ?", (wid,)
+            ).fetchall()
+        if row is not None:
+            prof._lex_counts = Counter(json.loads(row["lexicon_json"] or "{}"))
+            bi_raw = json.loads(row["bigrams_json"] or "{}")
+            prof._bigram_counts = Counter({
+                tuple(k.split("\t", 1)): int(v) for k, v in bi_raw.items() if "\t" in k
+            })
+            cf_raw = json.loads(row["confusions_json"] or "{}")
+            prof._confusion_counts = Counter({
+                tuple(k.split("\t", 1)): int(v) for k, v in cf_raw.items() if "\t" in k
+            })
+            roll = json.loads(row["rolling_stats_json"] or "{}")
+            prof._pages_seen = int(roll.get("pages_seen", 0))
+            prof._rolling_lines = [(int(a), int(b)) for a, b in (roll.get("rolling_lines") or [])]
+            prof._tightened = bool(roll.get("tightened", False))
+            prof._cooldown_pages = int(roll.get("cooldown_pages", 0))
+            prof._human_words = set(roll.get("human_words") or [])
+            prof._human_confusions = dict(roll.get("human_confusions") or {})
+        for pr in proto_rows:
+            arr = np.frombuffer(pr["centroid"], dtype=np.float32).copy()
+            prof._prototypes.append(
+                _WordPrototype(
+                    proto_id=str(pr["proto_id"]),
+                    word_text=str(pr["word_text"]),
+                    embedding_space_id=str(pr["embedding_space_id"]),
+                    centroid=arr,
+                    running_var=float(pr["running_var"]),
+                    aspect_ratio=float(pr["aspect_ratio"]),
+                    sample_count=int(pr["sample_count"]),
+                    human_verified=bool(pr["human_verified"]),
+                    last_accessed_at=float(pr["last_accessed_at"]),
+                )
+            )
+        return prof

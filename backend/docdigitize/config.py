@@ -49,6 +49,21 @@ def _flag(name: str, default: bool) -> bool:
 # unless explicitly enabled.
 DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.59, "tesseract": 0.0, "easyocr": 0.0}
 
+# Model-capability-aware defaults for line-level, case-aware HTR v3/v4 models (Conformer-CTC).
+# Locked strictly by grid search on IAM dev-50 (Phase 1 M1.2; held-out IAM-50 never tuned on).
+V3_DEFAULT_WEIGHTS = {"paddle": 0.5, "crnn": 0.9, "tesseract": 0.0, "easyocr": 0.0}
+
+
+def resolve_default_weights(crnn_engine=None) -> dict[str, float]:
+    """Select legacy v1 defaults or v3/v4 line-mode defaults based on CRNN capabilities."""
+    if (
+        crnn_engine is not None
+        and bool(getattr(crnn_engine, "case_aware", False))
+        and getattr(crnn_engine, "granularity", "word") == "line"
+    ):
+        return dict(V3_DEFAULT_WEIGHTS)
+    return dict(DEFAULT_WEIGHTS)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -69,6 +84,8 @@ class Settings:
     paddle_cpu_threads: int | None = field(
         default_factory=lambda: _opt_int("PADDLE_CPU_THREADS")
     )
+    fast_detector: str = field(default_factory=lambda: (_env("FAST_DETECTOR", "auto") or "auto").lower())
+    crnn_batch_size: int = field(default_factory=lambda: max(1, int(_env("CRNN_BATCH_SIZE", "8"))))
     tesseract_cmd: str = field(default_factory=lambda: _env("TESSERACT_CMD"))
     trocr_model: str = field(default_factory=lambda: _env("TROCR_MODEL", "microsoft/trocr-base-handwritten"))
     trocr_max_new_tokens: int = field(default_factory=lambda: int(_env("TROCR_MAX_NEW_TOKENS", "64")))

@@ -21,6 +21,7 @@ from ..imaging import Prepared, crop_quad
 from ..layout import group_lines, quad_box
 from ..model import Hypothesis, Line, Token
 from .base import Engine
+from .textnorm import detokenize_tokens, glue_punctuation, join_contractions
 
 
 class PaddleEngine(Engine):
@@ -65,9 +66,10 @@ class PaddleEngine(Engine):
             **det_kwargs,
             **common_kwargs,
         )
-        # Reuse the recognition predictor already owned by PaddleOCR's pipeline
-        # instead of loading a second TextRecognition model (~10.7s extra startup).
+        # Reuse predictors already owned by PaddleOCR's pipeline
+        # instead of loading second TextDetection / TextRecognition models.
         pipeline = getattr(self._ocr, "paddlex_pipeline", None)
+        self._det = getattr(pipeline, "text_det_model", None) if pipeline is not None else None
         rec_model = getattr(pipeline, "text_rec_model", None) if pipeline is not None else None
         if rec_model is not None:
             self._rec = rec_model
@@ -80,6 +82,95 @@ class PaddleEngine(Engine):
             )
         self.version = paddleocr.__version__
         self.model = f"{settings.paddle_det_model} + {settings.paddle_rec_model}"
+
+    def detect_only(self, prep: Prepared) -> list[Line]:
+        """Run text detection ONLY (no recognition) for decoupled cascade routing."""
+        det_model = getattr(self, "_det", None)
+        if det_model is None:
+            return self.detect(prep)
+        with self._lock:
+            results = list(det_model.predict(prep.color))
+        if not results:
+            return []
+        res = results[0]
+        polys = res.get("dt_polys")
+        if polys is None:
+            polys = res.get("rec_polys") or []
+        segments = []
+        for poly in polys:
+            quad = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+            if quad.shape[0] < 4:
+                continue
+            segments.append({
+                "box": quad_box(quad),
+                "quad": quad.tolist(),
+                "text": "",
+                "score": None,
+                "words": [],
+            })
+        return group_lines(segments)
+
+    def _recognize_crop(self, prep: Prepared, seg: dict) -> tuple[str, float | None]:
+        """Recognize a single line segment crop via ``self._rec`` with collapsed-line retry."""
+        crop = crop_quad(prep.color, np.asarray(seg["quad"], dtype=np.float32), pad=4)
+        if crop.size == 0 or crop.shape[0] <= 2 or crop.shape[1] <= 2:
+            return "", None
+        with self._lock:
+            res = list(self._rec.predict([crop]))
+        if not res:
+            return "", None
+        r = res[0]
+        raw_text = r["rec_text"][0] if isinstance(r["rec_text"], (tuple, list)) else r["rec_text"]
+        text = str(raw_text).strip()
+        score = float(r["rec_score"]) if r.get("rec_score") is not None else None
+        probe = {"box": seg["box"], "quad": seg["quad"], "text": text, "score": score or 0.0, "words": []}
+        if collapsed(probe):
+            self._reread_in_chunks(prep, probe)
+            text = str(probe.get("text", text)).strip()
+            score = float(probe["score"]) if probe.get("score") is not None else score
+        return text, score
+
+    def read_lines(self, prep: Prepared, lines: list[Line]) -> list[Hypothesis]:
+        """Recognize ONLY the specified lines using batched ``self._rec.predict``."""
+        if not lines:
+            return []
+        crops: list[np.ndarray] = []
+        valid_idxs: list[int] = []
+        for idx, line in enumerate(lines):
+            crop = crop_quad(prep.color, np.asarray(line.quad, dtype=np.float32), pad=4)
+            if crop.size > 0 and crop.shape[0] > 2 and crop.shape[1] > 2:
+                crops.append(crop)
+                valid_idxs.append(idx)
+        rec_map: dict[int, tuple[str, float | None]] = {}
+        if crops:
+            with self._lock:
+                results = list(self._rec.predict(crops))
+            for idx, r in zip(valid_idxs, results):
+                raw_text = r["rec_text"][0] if isinstance(r["rec_text"], (tuple, list)) else r["rec_text"]
+                text = str(raw_text).strip()
+                score = float(r["rec_score"]) if r.get("rec_score") is not None else None
+                probe = {
+                    "box": lines[idx].box,
+                    "quad": lines[idx].quad,
+                    "text": text,
+                    "score": score or 0.0,
+                    "words": [],
+                }
+                if collapsed(probe):
+                    self._reread_in_chunks(prep, probe)
+                    text = str(probe.get("text", text)).strip()
+                    score = float(probe["score"]) if probe.get("score") is not None else score
+                rec_map[idx] = (text, score)
+
+        out: list[Hypothesis] = []
+        for idx, _line in enumerate(lines):
+            text, score = rec_map.get(idx, ("", None))
+            if not text:
+                out.append(Hypothesis(self.name, "", None, []))
+                continue
+            tokens = detokenize_tokens([Token(w, score) for w in text.split()])
+            out.append(Hypothesis(self.name, " ".join(t.text for t in tokens), score, tokens))
+        return out
 
     def detect(self, prep: Prepared) -> list[Line]:
         """Find the text lines (and read them: detection and recognition are one predict call)."""
@@ -137,9 +228,26 @@ class PaddleEngine(Engine):
             seg["rechunked"] = True
 
     def _read(self, prep: Prepared, lines: list[Line]) -> list[Hypothesis]:
-        """The text came with detection: join each line's segments left to right."""
-        out = []
-        for line in lines:
+        """Join pre-recognized segments, or call ``_rec.predict`` on empty short-circuited lines."""
+        out: list[Hypothesis] = []
+        need_rec_idxs: list[int] = []
+        for i, line in enumerate(lines):
+            has_text = any(s.get("text") or s.get("words") for s in line.segments)
+            if not has_text:
+                need_rec_idxs.append(i)
+
+        if need_rec_idxs and len(need_rec_idxs) == len(lines) and getattr(self, "_rec", None) is not None:
+            return self.read_lines(prep, lines)
+
+        rec_fallback = (
+            dict(zip(need_rec_idxs, self.read_lines(prep, [lines[i] for i in need_rec_idxs])))
+            if need_rec_idxs and getattr(self, "_rec", None) is not None
+            else {}
+        )
+        for i, line in enumerate(lines):
+            if i in rec_fallback:
+                out.append(rec_fallback[i])
+                continue
             tokens = [Token(w, s["score"], box) for s in line.segments for w, box in s["words"]]
             if not tokens:  # no word regions: split the segment text and share its score
                 tokens = [Token(w, s["score"]) for s in line.segments for w in s["text"].split()]
@@ -148,121 +256,6 @@ class PaddleEngine(Engine):
             out.append(Hypothesis(self.name, " ".join(t.text for t in tokens),
                                   float(np.mean(scores)) if scores else None, tokens))
         return out
-
-
-_SUFFIXES = {"t", "s", "d", "m", "ll", "re", "ve"}
-_OPEN_PUNCT = frozenset("([{\u201c\u2018")
-_CLOSE_PUNCT = frozenset(",.;:!?)]}\u201d\u2019")
-
-
-def _merge_boxes(a: tuple | None, b: tuple | None) -> tuple | None:
-    if a and b:
-        return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
-    return a or b
-
-
-def glue_punctuation(items: list[tuple[str, tuple | None]]) -> list[tuple[str, tuple | None]]:
-    """Attach split opening punctuation to the next word and closing punctuation to the previous.
-
-    Straight quotes (\" and ') open when not currently inside a matching quote and another token
-    follows, and close otherwise.
-    """
-    cleaned = [(text.strip(), box) for text, box in items if text.strip()]
-    words: list[tuple[str, tuple | None]] = []
-    pending: list[tuple[str, tuple | None]] = []
-    in_dquote = False
-    in_squote = False
-    n = len(cleaned)
-    for idx, (s, box) in enumerate(cleaned):
-        is_punct = not any(c.isalnum() for c in s)
-        if not is_punct:
-            if pending:
-                prefix = "".join(p for p, _ in pending)
-                pbox = box
-                for _, pb in pending:
-                    pbox = _merge_boxes(pb, pbox)
-                words.append((prefix + s, pbox))
-                pending.clear()
-            else:
-                words.append((s, box))
-            continue
-
-        has_next = idx + 1 < n
-        next_s = cleaned[idx + 1][0] if has_next else ""
-        next_is_close = bool(next_s) and all(c in _CLOSE_PUNCT for c in next_s)
-        is_split_apostrophe = (
-            s in ("'", "\u2019")
-            and bool(words)
-            and words[-1][0][-1:].isalnum()
-            and has_next
-            and _is_contraction_suffix(next_s)
-        )
-        if all(c in _OPEN_PUNCT for c in s):
-            pending.append((s, box))
-        elif all(c == '"' for c in s):
-            if words and (in_dquote or not has_next or next_is_close):
-                prev, pb = words[-1]
-                words[-1] = (prev + s, _merge_boxes(pb, box))
-                in_dquote = False
-            else:
-                pending.append((s, box))
-                in_dquote = True
-        elif all(c == "'" for c in s):
-            if is_split_apostrophe:
-                prev, pb = words[-1]
-                words[-1] = (prev + s, _merge_boxes(pb, box))
-            elif words and (in_squote or not has_next or next_is_close):
-                prev, pb = words[-1]
-                words[-1] = (prev + s, _merge_boxes(pb, box))
-                in_squote = False
-            else:
-                pending.append((s, box))
-                in_squote = True
-        elif words:
-            prev, pb = words[-1]
-            words[-1] = (prev + s, _merge_boxes(pb, box))
-        else:
-            pending.append((s, box))
-
-    if pending:
-        if words and all(c in {'"', "'"} for p, _ in pending for c in p):
-            suffix = "".join(p for p, _ in pending)
-            prev, pb = words[-1]
-            for _, pbox in pending:
-                pb = _merge_boxes(pb, pbox)
-            words[-1] = (prev + suffix, pb)
-        else:
-            words.extend(pending)
-    return words
-
-
-_CLOSE_PUNCT_STR = "".join(_CLOSE_PUNCT)
-
-
-def _is_contraction_suffix(text: str) -> bool:
-    core = text.rstrip(_CLOSE_PUNCT_STR)
-    return bool(core) and core.casefold() in _SUFFIXES
-
-
-def join_contractions(tokens: list[Token]) -> list[Token]:
-    """PP-OCRv6 writes "can' t" and "we' ve" with a space after the apostrophe. Joining them back
-    took WER on the bundled samples from 34.6% to 24.0% (eval/RESULTS.md)."""
-    out: list[Token] = []
-    for t in tokens:
-        if out and out[-1].text.endswith(("'", "\u2019")) and _is_contraction_suffix(t.text) and len(out[-1].text) > 1:
-            prev = out[-1]
-            out[-1] = Token(prev.text + t.text, prev.conf, _merge_boxes(prev.box, t.box))
-        elif (
-            out
-            and out[-1].text[-1:].isalnum()
-            and t.text.startswith(("'", "\u2019"))
-            and _is_contraction_suffix(t.text[1:])
-        ):
-            prev = out[-1]
-            out[-1] = Token(prev.text + t.text, prev.conf, _merge_boxes(prev.box, t.box))
-        else:
-            out.append(t)
-    return out
 
 
 def collapsed(seg: dict) -> bool:

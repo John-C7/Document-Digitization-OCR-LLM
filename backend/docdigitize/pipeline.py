@@ -24,6 +24,7 @@ from .cache import (
     CacheStats,
     LocalScanCache,
     SessionLexiconCollector,
+    WriterProfile,
     deserialize_hypotheses,
     deserialize_lines,
     get_cache,
@@ -33,16 +34,18 @@ from .cache import (
     serialize_hypotheses,
     serialize_lines,
 )
-from .config import DEFAULT_WEIGHTS, settings
+from .config import DEFAULT_WEIGHTS, resolve_default_weights, settings
 from .errors import InputError
 from .imaging import ImageQualityReport, Prepared, PreprocessOptions, preprocess
 from .layout import (
     DetectionReport,
     ProjectionFallbackDetector,
     group_lines,
+    is_single_line_strip,
     safe_crop_box,
     segments_from_boxes,
     validate_lines,
+    validate_lines_fallback_reason,
 )
 from .model import ConsensusLine, Hypothesis, Line, Token
 from .profiling import StageProfiler
@@ -56,9 +59,13 @@ Progress = Callable[[str, str, dict], None]   # (stage, status "start"|"done"|"s
 class RunOptions:
     preprocess: PreprocessOptions = field(default_factory=PreprocessOptions)
     engines: list[str] = field(default_factory=lambda: list(DEFAULT_WEIGHTS))
-    weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
+    weights: dict[str, float] | None = None
     run_zero_weight: bool = False  # set True to load/run engines even when their weight is 0.0
-    detector: str = "auto"         # auto | paddle | htr | projection
+    detector: str = "auto"         # auto | paddle | htr | htr_det | onnx_db | projection
+    routing_mode: str = "all"      # all | cascade
+    cascade_conf_thresh: float = 0.90
+    cascade_word_conf_thresh: float = 0.85
+    cascade_margin_thresh: float = 0.12
     crop_pad: int = 4
     flag_below: float = rover.FLAG_BELOW
     analyze_structure: bool = True
@@ -72,6 +79,7 @@ class RunOptions:
     coherence_min_delta: float = 0.15
     multiview_retry_below: float | None = None
     bypass_cache: bool = False
+    writer_id: str | None = None
 
 
 @dataclass
@@ -110,22 +118,149 @@ def _noop(stage: str, status: str, details: dict) -> None:
     pass
 
 
-def detect_lines(prep: Prepared, *, detector: str = "auto") -> tuple[list[Line], str]:
-    if detector == "projection":
-        return ProjectionFallbackDetector().detect(prep), "Projection fallback"
-    if detector in ("auto", "paddle"):
+def _single_line_strip_line(prep: Prepared) -> Line:
+    h, w = prep.gray.shape[:2]
+    quad = [[0.0, 0.0], [float(w), 0.0], [float(w), float(h)], [0.0, float(h)]]
+    seg = {"box": (0, 0, w, h), "quad": quad, "text": "", "score": None, "words": []}
+    return Line(id=0, box=(0, 0, w, h), quad=quad, segments=[seg])
+
+
+def _try_onnx_db_detect(prep: Prepared) -> tuple[list[Line] | None, str | None]:
+    """Optional lightweight ONNX DBNet detector (fails gracefully if absent)."""
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+    except Exception:
+        return None, "rapidocr_unavailable"
+    try:
+        engine = RapidOCR()
+        dt_boxes, _ = engine(prep.color, use_det=True, use_cls=False, use_rec=False)
+        if not dt_boxes:
+            return [], None
+        segs = []
+        for poly in dt_boxes:
+            arr = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+            xs, ys = arr[:, 0], arr[:, 1]
+            box = (int(np.floor(xs.min())), int(np.floor(ys.min())), int(np.ceil(xs.max())), int(np.ceil(ys.max())))
+            segs.append({"box": box, "quad": arr.tolist(), "text": "", "score": None, "words": []})
+        return group_lines(segs), None
+    except Exception as ex:
+        log.warning("optional onnx_db detector failed: %s", ex)
+        return None, f"onnx_db_error:{type(ex).__name__}"
+
+
+def detect_lines(
+    prep: Prepared,
+    *,
+    detector: str = "auto",
+    detect_only: bool = False,
+) -> tuple[list[Line], str]:
+    # SC-012-01: Single-line strip short-circuit before any 2D neural detector.
+    if detector in ("auto", "paddle", "htr", "htr_det", "onnx_db") and is_single_line_strip(prep):
+        return [_single_line_strip_line(prep)], "single_line_fastpath"
+
+    eff_detector = detector
+    if detector == "auto":
+        cfg_fast = str(getattr(settings, "fast_detector", "auto") or "auto").lower()
+        if cfg_fast in ("onnx_db", "htr_det", "projection", "paddle"):
+            eff_detector = cfg_fast
+
+    h, w = prep.gray.shape[:2]
+
+    def _with_fallback(cand_lines: list[Line], label: str) -> tuple[list[Line], str]:
+        reason = validate_lines_fallback_reason(cand_lines, w, h, prep.gray)
+        if reason is None:
+            return cand_lines, label
         paddle = engines.get("paddle")
         if paddle and paddle.ensure_loaded():
+            log.info("Fast detector %s fell back to %s (%s)", label, paddle.label, reason)
+            fb_lines = (
+                paddle.detect_only(prep)
+                if detect_only and hasattr(paddle, "detect_only")
+                else paddle.detect(prep)
+            )
+            return fb_lines, f"{paddle.label} det (fallback:{reason})"
+        return cand_lines, f"{label} (unverified:{reason})"
+
+    if eff_detector == "projection":
+        lines = ProjectionFallbackDetector().detect(prep)
+        if detector == "auto":
+            return _with_fallback(lines, "Projection fallback")
+        return lines, "Projection fallback"
+
+    if eff_detector == "onnx_db":
+        cand_lines, err = _try_onnx_db_detect(prep)
+        if cand_lines is not None:
+            return _with_fallback(cand_lines, "ONNX DBNet det")
+        if detector == "onnx_db":
+            log.warning("onnx_db detector unavailable (%s); falling back", err)
+
+    if eff_detector in ("htr", "htr_det"):
+        crnn = engines.get("crnn")
+        if crnn and crnn.ensure_loaded():
+            cand_lines = group_lines(segments_from_boxes(crnn.detect_words(prep.enhanced)))
+            if detector == "auto":
+                return _with_fallback(cand_lines, "HTR word detector")
+            return cand_lines, "HTR word detector"
+        if detector in ("htr", "htr_det"):
+            raise InputError("HTR word detector is not available.")
+
+    # SC-012-02/03: When line-mode CRNN is active (no need for Paddle word boxes), run
+    # quality-gated fast CPU tiers before expensive PaddlePaddle DBNet:
+    #   single_line_fastpath -> optional onnx_db -> projection -> htr_det -> paddle fallback.
+    if eff_detector == "auto":
+        crnn_auto = engines.get("crnn")
+        crnn_is_line_mode = (
+            crnn_auto is not None
+            and getattr(crnn_auto, "granularity", "word") == "line"
+            and bool(getattr(crnn_auto, "case_aware", False))
+        )
+        if crnn_is_line_mode:
+            cand_onnx, _err = _try_onnx_db_detect(prep)
+            if cand_onnx is not None:
+                reason = validate_lines_fallback_reason(cand_onnx, w, h, prep.gray)
+                if reason is None:
+                    return cand_onnx, "ONNX DBNet det"
+            proj_lines = ProjectionFallbackDetector().detect(prep)
+            proj_reason = validate_lines_fallback_reason(proj_lines, w, h, prep.gray)
+            if proj_lines and proj_reason is None:
+                return proj_lines, "Projection fastpath"
+            if crnn_auto.ensure_loaded():
+                try:
+                    raw_boxes = crnn_auto.detect_words(prep.enhanced)
+                    htr_lines = group_lines(segments_from_boxes(raw_boxes))
+                    htr_reason = validate_lines_fallback_reason(htr_lines, w, h, prep.gray)
+                    if htr_lines and htr_reason is None:
+                        return htr_lines, "HTR word detector"
+                    fb_reason = htr_reason or proj_reason or "fast_det_empty"
+                except Exception as ex:
+                    fb_reason = f"htr_det_error:{type(ex).__name__}"
+            else:
+                fb_reason = proj_reason or "no_fast_det"
+            paddle = engines.get("paddle")
+            if paddle and paddle.ensure_loaded():
+                log.info("Fast detectors fell back to %s (%s)", paddle.label, fb_reason)
+                fb_lines = (
+                    paddle.detect_only(prep)
+                    if detect_only and hasattr(paddle, "detect_only")
+                    else paddle.detect(prep)
+                )
+                return fb_lines, f"{paddle.label} det (fallback:{fb_reason})"
+            if proj_lines:
+                return proj_lines, f"Projection fallback (unverified:{fb_reason})"
+
+    if eff_detector in ("auto", "paddle"):
+        paddle = engines.get("paddle")
+        if paddle and paddle.ensure_loaded():
+            if detect_only and hasattr(paddle, "detect_only"):
+                return paddle.detect_only(prep), paddle.label + " det_only"
             return paddle.detect(prep), paddle.label + " det"
         if detector == "paddle":
             raise InputError("PaddleOCR detector is not available.")
-    if detector in ("auto", "htr"):
-        crnn = engines.get("crnn")
-        if crnn and crnn.ensure_loaded():  # fallback: the HTR word detector, words clustered into lines
-            return group_lines(segments_from_boxes(crnn.detect_words(prep.enhanced))), "HTR word detector"
-        if detector == "htr":
-            raise InputError("HTR word detector is not available.")
+
     if detector == "auto":
+        crnn = engines.get("crnn")
+        if crnn and crnn.ensure_loaded():
+            return group_lines(segments_from_boxes(crnn.detect_words(prep.enhanced))), "HTR word detector"
         return ProjectionFallbackDetector().detect(prep), "Projection fallback"
     raise InputError(f"Unknown detector: {detector!r}.")
 
@@ -149,6 +284,8 @@ def _nfc_hypothesis(engine_name: str, hyp: Hypothesis) -> Hypothesis:
         tokens=tokens,
         ms=hyp.ms,
         alternatives=alternatives,
+        beam_margin=hyp.beam_margin,
+        beam_margin_scale=hyp.beam_margin_scale,
     )
 
 
@@ -199,6 +336,7 @@ def _prepare_detector_for_sig(detector_name: str) -> None:
 def _detector_model_sig(detector_name: str) -> str:
     payload: dict[str, Any] = {
         "detector": detector_name,
+        "fast_detector": str(getattr(settings, "fast_detector", "auto") or "auto").lower(),
         "paddle_det_model": settings.paddle_det_model,
         "paddle_rec_model": settings.paddle_rec_model,
         "paddle_det_limit_side_len": settings.paddle_det_limit_side_len,
@@ -311,6 +449,7 @@ def run_page(
     cancel_check: Callable[[], None] | None = None,
     cache: LocalScanCache | None = None,
     session_lexicon: SessionLexiconCollector | None = None,
+    writer_profile: WriterProfile | None = None,
 ) -> PageResult:
     def _check() -> None:
         if cancel_check is not None:
@@ -356,7 +495,25 @@ def run_page(
                 det_cached = True
         if not det_cached:
             t_det_call = time.perf_counter()
-            lines, detector = detect_lines(prep) if opts.detector == "auto" else detect_lines(prep, detector=opts.detector)
+            crnn_probe = engines.get("crnn")
+            use_detect_only = (
+                opts.routing_mode == "cascade"
+                and crnn_probe is not None
+                and getattr(crnn_probe, "granularity", "word") == "line"
+                and bool(getattr(crnn_probe, "case_aware", False))
+            )
+            if use_detect_only:
+                lines, detector = (
+                    detect_lines(prep, detect_only=True)
+                    if opts.detector == "auto"
+                    else detect_lines(prep, detector=opts.detector, detect_only=True)
+                )
+            else:
+                lines, detector = (
+                    detect_lines(prep)
+                    if opts.detector == "auto"
+                    else detect_lines(prep, detector=opts.detector)
+                )
             det_call_ms = (time.perf_counter() - t_det_call) * 1000
             if active_cache is not None:
                 det_key = make_tier1_key(
@@ -388,11 +545,16 @@ def run_page(
     timings["detect"] = (time.perf_counter() - t) * 1000
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector, "cached": det_cached})
 
+    eff_weights = (
+        dict(opts.weights)
+        if opts.weights is not None
+        else resolve_default_weights(engines.get("crnn"))
+    )
     wanted = []
     for e in dict.fromkeys(opts.engines):
         if not engines.get(e):
             continue
-        if opts.weights.get(e, 1.0) <= 0.0 and not opts.run_zero_weight:
+        if eff_weights.get(e, 1.0) <= 0.0 and not opts.run_zero_weight:
             progress(f"read:{e}", "skip", {"page": index, "reason": "weight is 0"})
             continue
         wanted.append(e)
@@ -548,26 +710,140 @@ def run_page(
         progress(f"read:{name}", "done", {"page": index, "ms": round(ms)})
         return name, normalized, ms
 
-    configured_workers = opts.max_workers if opts.max_workers is not None else settings.max_ocr_workers
-    effective_workers = max(1, min(len(wanted), configured_workers)) if wanted else 1
-    if effective_workers <= 1:
-        for name in wanted:
-            _check()
-            name, out, ms = read(name, use_stage_profiler=True)
-            _check()
-            if out is not None:
-                hyps[name] = out
-                timings[f"read:{name}"] = ms
-    else:
-        # tracemalloc is process-global, so record worker timings without starting/stopping it concurrently.
-        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-            for name, out, ms in pool.map(read, wanted):
+    # Resolve active Tier-4 profile (explicit > ephemeral per-page/session fallback).
+    active_writer: WriterProfile | None = writer_profile
+    if active_writer is None and isinstance(session_lexicon, WriterProfile):
+        active_writer = session_lexicon
+    writer_lex_now = active_writer.lexicon() if active_writer is not None else frozenset()
+    writer_bigrams_now = active_writer.bigrams() if active_writer is not None else frozenset()
+    writer_confusions_now = active_writer.confusions() if active_writer is not None else {}
+
+    def _cascade_accept(
+        line: Line,
+        hyp: Hypothesis,
+        lex: frozenset[str],
+        writer_lex: frozenset[str],
+    ) -> bool:
+        if line.flags or not hyp.text.strip():
+            return False
+        tight = active_writer.cascade_tightened() if active_writer is not None else False
+        eff_conf = max(0.0, opts.cascade_conf_thresh - (0.04 if tight else 0.0))
+        eff_word = max(0.0, opts.cascade_word_conf_thresh - (0.04 if tight else 0.0))
+        eff_margin = max(0.0, opts.cascade_margin_thresh - (0.03 if tight else 0.0))
+        if hyp.conf is None or hyp.conf < eff_conf:
+            return False
+        if hyp.tokens and any(tok.conf is None or tok.conf < eff_word for tok in hyp.tokens):
+            return False
+        if hyp.beam_margin_scale == "acoustic" and hyp.beam_margin is not None:
+            if hyp.beam_margin < eff_margin:
+                return False
+        elif hyp.beam_margin_scale == "acoustic" and hyp.beam_margin is None and len(hyp.alternatives) >= 2:
+            # Distinct alternatives absent -> okay; present with None margin -> be conservative
+            return False
+        for tok in hyp.tokens:
+            core = tok.text.strip(".,;:!?\"'()[]{}")
+            if not core:
+                continue
+            if any(c.isdigit() for c in core):
+                return False
+            if len(core) >= 3 and core.isalpha():
+                low = core.casefold()
+                if low not in lex and low not in writer_lex:
+                    return False
+                if low not in lex and low in writer_lex:
+                    page_stats.add(tier4_lexicon_boosts=1)
+        return True
+
+    crnn_eng = engines.get("crnn")
+    can_cascade = (
+        opts.routing_mode == "cascade"
+        and "crnn" in wanted
+        and "paddle" in wanted
+        and crnn_eng is not None
+        and getattr(crnn_eng, "granularity", "word") == "line"
+        and bool(getattr(crnn_eng, "case_aware", False))
+        and bool(lines)
+    )
+    if can_cascade:
+        _check()
+        _, crnn_out, crnn_ms = read("crnn", use_stage_profiler=True)
+        _check()
+        if crnn_out is not None:
+            hyps["crnn"] = crnn_out
+            timings["read:crnn"] = crnn_ms
+            lex_now = lexicon()
+            writer_lex_now = (
+                session_lexicon.lexicon()
+                if session_lexicon is not None and hasattr(session_lexicon, "lexicon")
+                else frozenset()
+            )
+            hard_idxs = [
+                i for i, (ln, ch) in enumerate(zip(lines, crnn_out))
+                if not _cascade_accept(ln, ch, lex_now, writer_lex_now)
+            ]
+            skipped = len(lines) - len(hard_idxs)
+            timings["routed_htr_only"] = skipped
+            timings["routed_ensemble"] = len(hard_idxs)
+            timings["cascade_skip_ratio"] = round(skipped / max(1, len(lines)), 4)
+            if hard_idxs:
+                paddle_eng = engines.get("paddle")
+                if paddle_eng is not None and paddle_eng.ensure_loaded():
+                    t_p = time.perf_counter()
+                    hard_lines = [lines[i] for i in hard_idxs]
+                    if hasattr(paddle_eng, "read_lines"):
+                        p_raw = paddle_eng.read_lines(prep, hard_lines)
+                    else:
+                        p_raw = paddle_eng.read(prep, hard_lines)
+                    p_ms = (time.perf_counter() - t_p) * 1000
+                    p_map = {
+                        hi: _nfc_hypothesis("paddle", p_raw[pos])
+                        for pos, hi in enumerate(hard_idxs)
+                        if pos < len(p_raw)
+                    }
+                    # NOTE (SC-012-05): Do NOT cache partial/skipped Paddle hypotheses under full-page Tier 1 key!
+                    hyps["paddle"] = [
+                        p_map[i] if i in p_map else Hypothesis("paddle", "", None, [])
+                        for i in range(len(lines))
+                    ]
+                    timings["read:paddle"] = p_ms
+            else:
+                # Every line accepted by HTR-only: skip Paddle rec entirely!
+                hyps["paddle"] = [Hypothesis("paddle", "", None, []) for _ in lines]
+                timings["read:paddle"] = 0.0
+            # Run any remaining engines (e.g. tesseract/easyocr if explicitly enabled)
+            for name in wanted:
+                if name in ("crnn", "paddle"):
+                    continue
+                _check()
+                name, out, ms = read(name, use_stage_profiler=True)
                 _check()
                 if out is not None:
                     hyps[name] = out
                     timings[f"read:{name}"] = ms
-                    if profiler is not None:
-                        profiler.record(f"read:{name}", ms)
+        else:
+            can_cascade = False
+
+    if not can_cascade:
+        configured_workers = opts.max_workers if opts.max_workers is not None else settings.max_ocr_workers
+        effective_workers = max(1, min(len(wanted), configured_workers)) if wanted else 1
+        if effective_workers <= 1:
+            for name in wanted:
+                _check()
+                name, out, ms = read(name, use_stage_profiler=True)
+                _check()
+                if out is not None:
+                    hyps[name] = out
+                    timings[f"read:{name}"] = ms
+        else:
+            # tracemalloc is process-global, so record worker timings without starting/stopping it concurrently.
+            with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                for name, out, ms in pool.map(read, wanted):
+                    _check()
+                    if out is not None:
+                        hyps[name] = out
+                        timings[f"read:{name}"] = ms
+                        if profiler is not None:
+                            profiler.record(f"read:{name}", ms)
 
     _check()
     t = time.perf_counter()
@@ -578,7 +854,14 @@ def run_page(
         for i, line in enumerate(lines):
             _check()
             per_line = {name: hs[i] for name, hs in hyps.items()}
-            words = rover.vote(per_line, opts.weights, case_aware, lexicon(), flag_below=opts.flag_below)
+            words = rover.vote(
+                per_line,
+                eff_weights,
+                case_aware,
+                lexicon(),
+                flag_below=opts.flag_below,
+                writer_lexicon=writer_lex_now,
+            )
             rover.sentence_case_fix(words, case_aware)
             conf = sum(w.conf for w in words) / len(words) if words else 0.0
             result_lines.append(ConsensusLine(id=line.id, box=line.box, quad=line.quad, hypotheses=per_line,
@@ -652,7 +935,14 @@ def run_page(
                     case_aware = {name: engines.get(name).case_aware for name in hyps}
                     for li in sorted(updated_idxs):
                         per_line = {name: hs[li] for name, hs in hyps.items()}
-                        words = rover.vote(per_line, opts.weights, case_aware, lexicon(), flag_below=opts.flag_below)
+                        words = rover.vote(
+                per_line,
+                eff_weights,
+                case_aware,
+                lexicon(),
+                flag_below=opts.flag_below,
+                writer_lexicon=writer_lex_now,
+            )
                         rover.sentence_case_fix(words, case_aware)
                         conf = sum(wd.conf for wd in words) / len(words) if words else 0.0
                         line = lines[li]
@@ -689,7 +979,9 @@ def run_page(
                     lock_threshold=opts.coherence_lock_threshold,
                     min_delta=opts.coherence_min_delta,
                     lexicon=lexicon(),
-                    session_lexicon=sess_lex,
+                    session_lexicon=sess_lex or (writer_lex_now if writer_lex_now else None),
+                    writer_bigrams=writer_bigrams_now or None,
+                    writer_confusions=writer_confusions_now or None,
                 )
                 coh_call_ms = (time.perf_counter() - t_coh_call) * 1000
                 coherence_edits = [asdict(e) for e in raw_edits]
@@ -705,6 +997,24 @@ def run_page(
 
     if session_lexicon is not None:
         session_lexicon.observe_lines(result_lines)
+    if active_writer is not None and active_writer is not session_lexicon:
+        active_writer.observe_lines(result_lines)
+    if active_writer is not None:
+        # Track line-level agreement where both crnn and paddle ran for adaptive cascade (SC-013-05).
+        paired_total = 0
+        paired_agreed = 0
+        for rl in result_lines:
+            hc = rl.hypotheses.get("crnn")
+            hp = rl.hypotheses.get("paddle")
+            if hc and hp and hc.text.strip() and hp.text.strip():
+                paired_total += 1
+                if hc.text.strip().casefold() == hp.text.strip().casefold():
+                    paired_agreed += 1
+        if paired_total:
+            active_writer.record_page_agreement(total_lines=paired_total, agreed_lines=paired_agreed)
+        if active_writer.cache is not None:
+            active_writer.save()
+        page_stats.add(writer_profile_words=len(active_writer.lexicon()))
 
     page_tables: list[dict] = []
     if opts.detect_tables:

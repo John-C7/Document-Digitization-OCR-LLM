@@ -31,7 +31,7 @@ class Engine:
         self.version = ""
         self.model = ""
         self.load_ms = 0.0
-        self._lock = threading.Lock()   # models aren't guaranteed thread-safe: one call at a time
+        self._lock = threading.RLock()  # reentrant: read() calls _read(), which may call read_lines()/_reread_in_chunks()
 
     def ensure_loaded(self) -> bool:
         with self._lock:

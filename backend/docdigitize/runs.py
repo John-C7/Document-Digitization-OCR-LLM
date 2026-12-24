@@ -13,8 +13,8 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, find, metrics, review, search_index
-from .config import settings
+from . import __version__, engines, find, metrics, review, search_index
+from .config import resolve_default_weights, settings
 from .engines import statuses as engine_statuses
 from .errors import InputError, NotFound
 from .imaging import encode
@@ -90,14 +90,20 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
         if p.cache_stats is not None:
             page_dict["cache_stats"] = p.cache_stats
         page_dicts.append(page_dict)
+    eff_weights = (
+        dict(opts.weights)
+        if opts.weights is not None
+        else resolve_default_weights(engines.get("crnn"))
+    )
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
-                  key=lambda e: -opts.weights.get(e, 1.0))
+                  key=lambda e: -eff_weights.get(e, 1.0))
     run = {"id": run_id, "version": __version__, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
            "source": {"name": name, "kind": kind, "sample_id": sample_id, "pages": len(pages)},
-           "options": {"preprocess": asdict(opts.preprocess), "engines": opts.engines, "weights": opts.weights,
+           "options": {"preprocess": asdict(opts.preprocess), "engines": opts.engines, "weights": eff_weights,
                        "run_zero_weight": opts.run_zero_weight,
                        "detector": opts.detector,
+                       "routing_mode": opts.routing_mode,
                        "crop_pad": opts.crop_pad,
                        "analyze_structure": opts.analyze_structure,
                        "detect_tables": opts.detect_tables,
@@ -109,7 +115,8 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
                        "coherence_lock_threshold": opts.coherence_lock_threshold,
                        "coherence_min_delta": opts.coherence_min_delta,
                        "multiview_retry_below": opts.multiview_retry_below,
-                       "bypass_cache": opts.bypass_cache},
+                       "bypass_cache": opts.bypass_cache,
+                       "writer_id": opts.writer_id},
            "engines_used": used,
            "engines": [{k: s[k] for k in ("name", "label", "version", "model", "case_aware")}
                        for s in engine_statuses() if s["name"] in used],

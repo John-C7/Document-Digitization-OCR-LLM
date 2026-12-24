@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from rapidfuzz.distance import Levenshtein
@@ -273,9 +274,43 @@ def build_network(hyps: dict[str, Hypothesis], weights: dict[str, float]) -> lis
     return slots
 
 
-def _strength(engine: str, tok: Token | None, weights: dict[str, float]) -> float:
-    conf = DEFAULT_CONF if tok is None or tok.conf is None else max(0.0, min(1.0, tok.conf))
+def _strength(
+    engine: str,
+    tok: Token | None,
+    weights: dict[str, float],
+    engine_calibrators: dict[str, Callable[[float], float]] | None = None,
+) -> float:
+    raw = DEFAULT_CONF if tok is None or tok.conf is None else max(0.0, min(1.0, tok.conf))
+    if engine_calibrators and engine in engine_calibrators:
+        try:
+            cal = float(engine_calibrators[engine](raw))
+            conf = max(0.0, min(1.0, cal)) if math.isfinite(cal) else raw
+        except Exception:
+            conf = raw
+    else:
+        conf = raw
     return weights.get(engine, 1.0) * (ALPHA + (1 - ALPHA) * conf)
+
+
+def _beam_corroborated_keys(
+    hyps: dict[str, Hypothesis],
+    *,
+    delta: float,
+    primary_engine: str = "crnn",
+) -> frozenset[str]:
+    """Collect normalized word keys appearing in alternative CTC beams within ``delta`` of top-1."""
+    primary = hyps.get(primary_engine)
+    if primary is None or not primary.alternatives or len(primary.alternatives) < 2:
+        return frozenset()
+    top_score = float(primary.alternatives[0][1])
+    keys: set[str] = set()
+    for alt_text, alt_score in primary.alternatives[1:]:
+        if top_score - float(alt_score) <= delta:
+            for tok in alt_text.split():
+                k = key(tok)
+                if k:
+                    keys.add(k)
+    return frozenset(keys)
 
 
 def _build_annotated_word(
@@ -301,9 +336,19 @@ def _build_annotated_word(
     return w
 
 
-def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dict[str, bool],
-         lexicon: frozenset[str] | set[str] = frozenset(), lexicon_bonus: float = LEXICON_BONUS,
-         flag_below: float = FLAG_BELOW) -> list[Word]:
+def vote(
+    hyps: dict[str, Hypothesis],
+    weights: dict[str, float],
+    case_aware: dict[str, bool],
+    lexicon: frozenset[str] | set[str] = frozenset(),
+    lexicon_bonus: float = LEXICON_BONUS,
+    flag_below: float = FLAG_BELOW,
+    *,
+    engine_calibrators: dict[str, Callable[[float], float]] | None = None,
+    beam_corrob_bonus: float = 1.0,
+    beam_corrob_delta: float = 0.5,
+    writer_lexicon: frozenset[str] | set[str] = frozenset(),
+) -> list[Word]:
     """Consensus words for one line.
 
     Lexicon assistance: when engines disagree on a word, a candidate that is a dictionary word
@@ -318,6 +363,11 @@ def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dic
     slots = build_network(live, weights)
     # Exclude engines that read nothing on this line from casting NULL_CONF votes everywhere.
     active = {e for s in slots for e, tok in s.tokens.items() if tok is not None and tok.text.strip()}
+    corrob_keys = (
+        _beam_corroborated_keys(live, delta=beam_corrob_delta)
+        if beam_corrob_bonus > 1.0
+        else frozenset()
+    )
     words: list[Word] = []
     for slot in slots:
         scores: dict[str, float] = defaultdict(float)
@@ -330,7 +380,7 @@ def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dic
                 null += weights.get(engine, 1.0) * NULL_CONF
                 continue
             k = _token_key(engine, tok, slot)
-            scores[k] += _strength(engine, tok, weights)
+            scores[k] += _strength(engine, tok, weights, engine_calibrators=engine_calibrators)
             backers[k].append((engine, tok))
         if not scores:
             continue
@@ -339,14 +389,30 @@ def vote(hyps: dict[str, Hypothesis], weights: dict[str, float], case_aware: dic
             continue  # most of the vote mass says there is no word here
         mid_sentence = bool(words) and not words[-1].text.rstrip("\"'”’)]").endswith((".", "!", "?"))
         has_digit = any(any(c.isdigit() for c in c_k) for c_k in scores)
+        has_writer_word = bool(writer_lexicon) and any(
+            not any(c.isdigit() for c in c_k) and c_k in writer_lexicon for c_k in scores
+        )
         has_proper = any(
             not all(in_lexicon(p, lexicon) for p in c_k.split())
             and _is_proper_noun_candidate(backers[c_k], case_aware, mid_sentence, slot)
             for c_k in scores
         ) if lexicon else False
-        use_lexicon = bool(lexicon) and len(scores) > 1 and lexicon_bonus != 1.0 and not has_digit and not has_proper
-        boosted = {k: v * (_lexicon_factor(k, lexicon, lexicon_bonus) if use_lexicon else 1.0)
-                   for k, v in scores.items()}
+        use_lexicon = (
+            bool(lexicon)
+            and len(scores) > 1
+            and lexicon_bonus != 1.0
+            and not has_digit
+            and not has_proper
+            and not has_writer_word
+        )
+        boosted = {}
+        for k, v in scores.items():
+            mult = _lexicon_factor(k, lexicon, lexicon_bonus) if use_lexicon else 1.0
+            if len(scores) > 1 and corrob_keys and k in corrob_keys:
+                # Only boost competing candidates corroborated by alternative beams (never unilateral insertions).
+                if "crnn" not in {e for e, _ in backers[k]}:
+                    mult *= beam_corrob_bonus
+            boosted[k] = v * mult
         best = max(boosted, key=lambda k: boosted[k])
         total = non_null + null
         conf = round(scores[best] / total if total else 0.0, 3)
