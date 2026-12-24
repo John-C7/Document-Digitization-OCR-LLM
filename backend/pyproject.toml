@@ -26,6 +26,14 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 
+[tool.uv]
+# Every OpenCV wheel installs the same `cv2` folder, so with two of them the install order picks the
+# version. Keep only opencv-contrib-python: drop the builds that easyocr and htr-pipeline ask for.
+override-dependencies = [
+    "opencv-python ; sys_platform == 'never'",
+    "opencv-python-headless ; sys_platform == 'never'",
+]
+
 [tool.uv.sources]
 htr-pipeline = { path = "../HTRPipeline", editable = true }
 

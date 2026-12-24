@@ -388,7 +388,7 @@ def main() -> int:
 
     sets = datasets()
     results: dict = {"version": __version__, "generated": time.strftime("%Y-%m-%d"), "machine":
-                     f"{platform.machine()} {platform.system()}, CPU only", "commit": git_commit(),
+                     f"{platform.machine()} {platform.system()}, CPU only", "commit": git_commit(), "opencv": cv2.__version__,
                      "command": "make eval", "llm_status": check_llm_status(), "datasets": {}}
     for e in ENGINES:
         eng = engines.get(e)
