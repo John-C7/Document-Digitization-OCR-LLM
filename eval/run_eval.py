@@ -93,6 +93,16 @@ def hyps_of(line: dict) -> dict[str, Hypothesis]:
     return {e: Hypothesis(e, h["text"], h["conf"], [Token(t, c) for t, c in h["tokens"]]) for e, h in line.items()}
 
 
+def case_aware_map() -> dict[str, bool]:
+    crnn = engines.get("crnn")
+    return {
+        "paddle": True,
+        "crnn": bool(getattr(crnn, "case_aware", False)),
+        "tesseract": True,
+        "easyocr": True,
+    }
+
+
 CASE_AWARE = {"paddle": True, "crnn": False, "tesseract": True, "easyocr": True}
 
 
@@ -111,8 +121,9 @@ def system_text(cached: dict, system: str, weights: dict | None = None,
             lines.append(line.get(system, {}).get("text", ""))
             continue
         hs = hyps_of(line)
-        words = rover.vote(hs, eff_weights, CASE_AWARE, lexicon(), bonus)
-        rover.sentence_case_fix(words, CASE_AWARE)
+        ca = case_aware_map()
+        words = rover.vote(hs, eff_weights, ca, lexicon(), bonus)
+        rover.sentence_case_fix(words, ca)
         lines.append(" ".join(w.text for w in words))
         words_all += words
     return "\n".join(x for x in lines if x), words_all
@@ -328,9 +339,10 @@ def paired_bootstrap_ci(
 def search_weights(items: list[dict], cache: dict) -> tuple[dict, float]:
     """Grid search on the dev half over engine weights and the lexicon bonus. PP-OCRv6 is fixed at
     1.0 (only ratios matter). Ties go to the first found, i.e. the smaller weights and bonus."""
-    grid = [0.0, 0.3, 0.5, 0.7, 0.9]
+    crnn_grid = [0.0, 0.3, 0.5, 0.7, 0.9, 1.0, 1.2, 1.5, 2.0]
+    tess_grid = [0.0, 0.3, 0.5, 0.7, 0.9]
     best, best_w = None, None
-    for c, t, e, b in itertools.product(grid, grid, [0.0, 0.3], [1.0, 1.25, 1.5, 2.0]):
+    for c, t, e, b in itertools.product(crnn_grid, tess_grid, [0.0, 0.3], [1.0, 1.25, 1.5, 2.0]):
         w = {"paddle": 1.0, "crnn": c, "tesseract": t, "easyocr": e}
         m = score_system(items, cache, "rover", w, b)
         k = (m["cer"], m["wer"])
@@ -434,10 +446,11 @@ def coherence_eval(items: list[dict], cache: dict, weights: dict, *, backend: st
     for it in items:
         c = cache[it["id"]]
         lines: list[ConsensusLine] = []
+        ca = case_aware_map()
         for i, line in enumerate(c["lines"]):
             hs = hyps_of(line)
-            words = rover.vote(hs, weights, CASE_AWARE, lex)
-            rover.sentence_case_fix(words, CASE_AWARE)
+            words = rover.vote(hs, weights, ca, lex)
+            rover.sentence_case_fix(words, ca)
             conf = sum(w.conf for w in words) / len(words) if words else 0.0
             lines.append(ConsensusLine(i, (0, 0, 0, 0), [], hs, words, " ".join(w.text for w in words), conf))
         rescored, edits = coherence.rescore_lines(lines, backend=backend, lexicon=lex)
@@ -492,8 +505,9 @@ def llm_eval(items: list[dict], cache: dict) -> dict:
             lines = []
             for i, line in enumerate(c["lines"]):
                 hs = hyps_of(line)
-                words = rover.vote(hs, DEFAULT_WEIGHTS, CASE_AWARE, lexicon())
-                rover.sentence_case_fix(words, CASE_AWARE)
+                ca = case_aware_map()
+                words = rover.vote(hs, DEFAULT_WEIGHTS, ca, lexicon())
+                rover.sentence_case_fix(words, ca)
                 lines.append(ConsensusLine(i, (0, 0, 0, 0), [], hs, words, " ".join(w.text for w in words), 0))
             try:
                 res = correct(lines, CorrectionRequest(mode=mode))

@@ -430,6 +430,7 @@ def test_crnn_compare_decoders():
     assert unloaded == {
         "best_path": {"text": None, "conf": None},
         "word_beam_search": {"text": None, "conf": None},
+        "prefix_beam_search": {"text": None, "conf": None},
     }
 
     chars = ["A", "B", "Z"]

@@ -26,3 +26,17 @@
     PP-OCRv6 rec. Keep it out of git, like IAM.
 12. **Calibrated flagging.** Choose `FLAG_BELOW` so the review queue catches a target share of errors (e.g. 90%)
     with the fewest words, using the dev half only.
+
+## Queued Backlog (Post-T4 & Post-A100 HTR v3)
+
+> Start these items after the live T4 HTR v2 baseline finishes and the A100 HTR v3 training + benchmarking run completes.
+
+13. **Post-A100 HTR v3 + TrOCR local integration & validation-only ROVER recalibration.** Install the winning
+    `reader.onnx` / `reader.json` locally, record measured v1 vs. v2 (T4) vs. v3 (A100) results in `docs/findings.md`,
+    and retune `DEFAULT_WEIGHTS` and `LEXICON_BONUS` strictly on the validation split.
+14. **Optional local line/sentence coherence rescorer & CTC LM shallow fusion.** Toggleable stage between ROVER and
+    optional LLM correction with top-K CTC beams, optional `pyctcdecode`/KenLM fusion, constrained bidirectional
+    rescoring, and hard proper-noun/number locks. See [implementation-specs.md](implementation-specs.md#spec-1-local-line-coherence-rescorer) (Spec 1, Phase A).
+15. **3-tier persistent local cache for large handwritten document scans.** SQLite WAL cache with exact per-engine
+    page/crop caching (Tier 1), strictly verified static-template/boilerplate region caching (Tier 2), and
+    document-scoped decision & session vocabulary caching (Tier 3). See [implementation-specs.md](implementation-specs.md#spec-2-three-tier-local-scan-cache) (Spec 2, Phase B).

@@ -57,9 +57,16 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
 
   useEffect(() => {
     const ctrl = new AbortController();
-    void refreshCacheStats(ctrl.signal);
+    api.getCacheStats(ctrl.signal).then(
+      (next) => {
+        if (!ctrl.signal.aborted) setCacheStats(next);
+      },
+      () => {
+        if (!ctrl.signal.aborted) setCacheStats(null);
+      },
+    );
     return () => ctrl.abort();
-  }, [refreshCacheStats]);
+  }, []);
 
   const handleClearCache = useCallback(async () => {
     setCacheClearing(true);
