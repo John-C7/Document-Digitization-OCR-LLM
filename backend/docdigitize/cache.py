@@ -732,6 +732,8 @@ class LocalScanCache:
         self._local = threading.local()
         self._connections: list[sqlite3.Connection] = []
         self._initialized = False
+        self._clears = 0
+        self._writer_deletions: dict[str, int] = {}
 
     def _ensure_initialized(self) -> None:
         if not self.enabled or self._initialized:
@@ -1364,11 +1366,18 @@ class LocalScanCache:
             })
         return out
 
+    def writer_deletions(self, writer_id: str) -> tuple[int, int]:
+        """Changes whenever the writer is deleted or the cache cleared. Kept in memory, so that no
+        trace of a deleted writer is stored; eviction and expiry do not change it."""
+        with self._lock:
+            return self._clears, self._writer_deletions.get(writer_id, 0)
+
     def delete_writer(self, writer_id: str) -> bool:
         wid = validate_writer_id(writer_id)
         if not wid or not self.enabled:
             return False
         with self._lock:
+            self._writer_deletions[wid] = self._writer_deletions.get(wid, 0) + 1
             conn = self._conn()
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1387,6 +1396,7 @@ class LocalScanCache:
         if not self.enabled:
             return {"cleared": True, "removed_entries": 0, "size_bytes": 0}
         with self._lock:
+            self._clears += 1
             conn = self._conn()
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1640,7 +1650,7 @@ class WriterProfile:
         self._synced = _ProfileCounts()
         self._new_pages: list[tuple[int, int]] = []
         self._changed_protos: set[tuple[str, str]] = set()
-        self._row_created_at: float | None = None   # None: no stored row seen yet
+        self._deletions = self.cache.writer_deletions(self.writer_id) if self.cache is not None else None
 
     def _invalidate_mat_cache(self) -> None:
         self._mat_cache.clear()
@@ -1938,7 +1948,7 @@ class WriterProfile:
         kept = sorted(merged.values(), key=lambda p: p.keep_priority, reverse=True)
         return kept[: self.max_prototypes]
 
-    def _adopt(self, counts: _ProfileCounts, protos: list[_WordPrototype], created_at: float | None) -> None:
+    def _adopt(self, counts: _ProfileCounts, protos: list[_WordPrototype]) -> None:
         """Take on the stored state and remember it as the point the next save() counts from."""
         self._lex_counts = Counter(counts.lex)
         self._bigram_counts = Counter(counts.bigrams)
@@ -1953,31 +1963,33 @@ class WriterProfile:
         self._synced = counts
         self._new_pages = []
         self._changed_protos = set()
-        self._row_created_at = created_at
         self._invalidate_mat_cache()
 
     def save(self) -> None:
         """Merge what was learned since the last sync into SQLite when persistent mode is enabled.
 
-        A profile deleted (or deleted and started again) since then stays deleted: this object
-        detaches from the cache and keeps working in memory only.
+        A profile the user deleted since this object was created stays deleted: the object detaches
+        from the cache and keeps working in memory only. One that was evicted is written again in full.
         """
         cache = self.cache
         if cache is None or not cache.enabled or self.writer_id is None:
             return
         now = time.time()
         with cache._lock, self._lock:
+            if cache.writer_deletions(self.writer_id) != self._deletions:
+                self.cache = None
+                log.info("writer profile %s was deleted while in use; not saving it again", self.writer_id)
+                return
             conn = cache._conn()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row, stored_protos = _read_profile_locked(conn, self.writer_id)
-                created_at = float(row["created_at"]) if row is not None else None
-                if self._row_created_at is not None and created_at != self._row_created_at:
-                    conn.execute("ROLLBACK")
-                    self.cache = None
-                    log.info("writer profile %s was deleted while in use; not saving it again", self.writer_id)
-                    return
+                if row is None:  # new, evicted or expired: nothing stored to add to, so write everything
+                    self._synced = _ProfileCounts()
+                    self._new_pages = list(self._rolling_lines)
+                    self._changed_protos = {p.key for p in self._prototypes}
                 counts = self._merged_with(_ProfileCounts.from_row(row) if row is not None else _ProfileCounts())
+                counts.pages_seen = max(counts.pages_seen, self._pages_seen)
                 protos = self._merged_prototypes(stored_protos)
                 lex_json = _canonical_json(dict(counts.lex))
                 bi_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in counts.bigrams.items()})
@@ -1993,7 +2005,6 @@ class WriterProfile:
                 if _contains_secret({"lex": lex_json, "conf": conf_json}):
                     conn.execute("ROLLBACK")
                     return
-                created_at = now if created_at is None else created_at
                 conn.execute(
                     """
                     INSERT INTO tier4_writer_profiles
@@ -2008,7 +2019,7 @@ class WriterProfile:
                         last_accessed_at = excluded.last_accessed_at
                     """,
                     (self.writer_id, lex_json, bi_json, conf_json, roll_json,
-                     len(lex_json) + len(bi_json) + len(conf_json) + len(roll_json), created_at, now),
+                     len(lex_json) + len(bi_json) + len(conf_json) + len(roll_json), now, now),
                 )
                 conn.execute("DELETE FROM tier4_word_prototypes WHERE writer_id = ?", (self.writer_id,))
                 for p in protos:
@@ -2045,7 +2056,7 @@ class WriterProfile:
                 except sqlite3.Error:
                     pass
                 raise
-            self._adopt(counts, protos, created_at)
+            self._adopt(counts, protos)
 
     @classmethod
     def load(cls, writer_id: str, cache: LocalScanCache | None) -> WriterProfile:
@@ -2053,6 +2064,17 @@ class WriterProfile:
         prof = cls(writer_id=wid, cache=cache)
         if wid is None or cache is None or not cache.enabled:
             return prof
+        try:
+            row, protos = cls._load_row(wid, cache)
+        except sqlite3.Error:  # e.g. locked by another process: run without the stored profile
+            log.exception("writer profile %s could not be loaded", wid)
+            return prof
+        if row is not None:
+            prof._adopt(_ProfileCounts.from_row(row), protos)
+        return prof
+
+    @staticmethod
+    def _load_row(wid: str, cache: LocalScanCache) -> tuple[sqlite3.Row | None, list[_WordPrototype]]:
         now = time.time()
         with cache._lock:
             conn = cache._conn()
@@ -2062,17 +2084,15 @@ class WriterProfile:
                 conn.execute(
                     "UPDATE tier4_writer_profiles SET last_accessed_at = ? WHERE writer_id = ?", (now, wid)
                 )
-                row, protos = _read_profile_locked(conn, wid)
+                found = _read_profile_locked(conn, wid)
                 conn.execute("COMMIT")
+                return found
             except BaseException:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
-        if row is not None:
-            prof._adopt(_ProfileCounts.from_row(row), protos, float(row["created_at"]))
-        return prof
 
 
 def _read_profile_locked(conn: sqlite3.Connection, writer_id: str) -> tuple[sqlite3.Row | None, list[_WordPrototype]]:

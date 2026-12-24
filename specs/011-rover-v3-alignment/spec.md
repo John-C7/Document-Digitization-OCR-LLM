@@ -30,8 +30,8 @@ Root causes: IAM spaced-punctuation mismatch vs detokenized GT/Paddle, legacy v1
 - Keep `DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.59, "tesseract": 0.0, "easyocr": 0.0}` unchanged for v1 uppercase models (`case_aware=False`) and fresh clones.
 - Change `RunOptions.weights` to `dict[str, float] | None = None` and update `api.py:_options()` so omitted `"weights"` in `POST /api/runs` passes `None` instead of stamping `dict(DEFAULT_WEIGHTS)`.
 - Add `V3_DEFAULT_WEIGHTS` and `resolve_default_weights(crnn_engine)` selecting `V3_DEFAULT_WEIGHTS` when `opts.weights is None` and `crnn` is loaded with `case_aware=True` and `granularity="line"` (explicit caller-supplied `opts.weights` always win; engines missing from a partial map take their default).
-- `run_page()` loads a requested CRNN before resolving weights and detector, so a run started before warm-up finishes behaves like a warm one.
-- The studio sends `weights` only after the reader moves a weight (`weights_custom`). Weights stored before that flag existed are dropped.
+- `run_page()` loads a requested CRNN before resolving weights and detector, so a run started before warm-up finishes behaves like a warm one. A run that does not use the CRNN (not requested, or weight 0) does not load it and is not affected by whether it is loaded.
+- The studio sends only the weights the reader moved (`custom_weights`). Weights stored before that field existed are dropped.
 - Values in `V3_DEFAULT_WEIGHTS` are determined strictly by grid search on the 50-line IAM dev half (never held-out 50).
 
 ### SC-011-04 Per-engine confidence calibration & beam-corroborated voting (`rover.py`, `eval/run_eval.py`)

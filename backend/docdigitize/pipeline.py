@@ -86,6 +86,11 @@ class RunOptions:
     bypass_cache: bool = False
     writer_id: str | None = None
 
+    @property
+    def crnn_votes(self) -> bool:
+        """Whether this run reads with the CRNN. If not, it is not loaded and must not affect the run."""
+        return "crnn" in self.engines and ((self.weights or {}).get("crnn", 1.0) > 0.0 or self.run_zero_weight)
+
 
 @dataclass
 class PageResult:
@@ -167,10 +172,13 @@ def detect_lines(
     *,
     detector: str = "auto",
     detect_only: bool = False,
+    line_mode_fast: bool = True,
 ) -> tuple[list[Line], str]:
+    # The fast paths below are for runs that read with a line-mode CRNN; others keep Paddle's detection.
+    fast = detector == "auto" and line_mode_fast and _is_line_mode(engines.get("crnn"))
     # SC-012-01: Single-line strip short-circuit before any 2D neural detector. Only when the choice
     # is ours, and never for the v1 word-mode CRNN, which reads the word boxes Paddle finds.
-    if detector == "auto" and _is_line_mode(engines.get("crnn")) and is_single_line_strip(prep):
+    if fast and is_single_line_strip(prep):
         return [_single_line_strip_line(prep)], "single_line_fastpath"
 
     eff_detector = detector
@@ -224,7 +232,7 @@ def detect_lines(
     #   single_line_fastpath -> optional onnx_db -> projection -> htr_det -> paddle fallback.
     if eff_detector == "auto":
         crnn_auto = engines.get("crnn")
-        if _is_line_mode(crnn_auto):
+        if fast and crnn_auto is not None:
             cand_onnx, _err = _try_onnx_db_detect(prep)
             if cand_onnx is not None:
                 reason = validate_lines_fallback_reason(cand_onnx, w, h, prep.gray)
@@ -488,12 +496,8 @@ def run_page(
     # The CRNN's mode (whole lines or words) decides the default weights and the detector, and is
     # only known once it has loaded.
     _check()
-    crnn_eng = engines.get("crnn")
-    if (
-        crnn_eng is not None
-        and "crnn" in opts.engines
-        and ((opts.weights or {}).get("crnn", 1.0) > 0.0 or opts.run_zero_weight)
-    ):
+    crnn_eng = engines.get("crnn") if opts.crnn_votes else None
+    if crnn_eng is not None:
         crnn_eng.ensure_loaded()
     use_detect_only = opts.routing_mode == "cascade" and _is_line_mode(crnn_eng)
 
@@ -503,7 +507,7 @@ def run_page(
             {"detector": opts.detector, "preprocess": asdict(opts.preprocess)},
             engine_name=f"detect:{opts.detector}",
             model_artifact_sha256=_detector_model_sig(opts.detector),
-            decode_opts={"detect_only": use_detect_only, "read_version": READ_VERSION},
+            decode_opts={"detect_only": use_detect_only, "crnn_votes": opts.crnn_votes, "read_version": READ_VERSION},
         )
 
     _check()
@@ -526,11 +530,10 @@ def run_page(
                     else detect_lines(prep, detector=opts.detector, detect_only=True)
                 )
             else:
-                lines, detector = (
-                    detect_lines(prep)
-                    if opts.detector == "auto"
-                    else detect_lines(prep, detector=opts.detector)
-                )
+                det_kw: dict[str, Any] = {} if opts.detector == "auto" else {"detector": opts.detector}
+                if not opts.crnn_votes and _is_line_mode(engines.get("crnn")):  # loaded by another run
+                    det_kw["line_mode_fast"] = False
+                lines, detector = detect_lines(prep, **det_kw)
             det_call_ms = (time.perf_counter() - t_det_call) * 1000
             if active_cache is not None:
                 active_cache.put_tier1(_detect_key(), serialize_lines(lines, detector), compute_ms=det_call_ms)

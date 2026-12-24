@@ -487,3 +487,20 @@ def test_SC_012_01_single_line_shortcut_only_for_auto_and_line_mode(monkeypatch)
     assert detector_used(True, "auto") == "single_line_fastpath"
     assert detector_used(True, "paddle") == "Paddle det"
     assert detector_used(False, "auto") == "Paddle det"   # v1 reads Paddle's word boxes
+
+
+def test_SC_011_03_auto_detector_is_the_same_cold_and_warm_without_the_crnn_voting(monkeypatch):
+    strip = np.full((80, 800), 255, dtype=np.uint8)
+    for x in range(20, 780, 40):
+        strip[26:54, x:x + 28] = 0
+    crnn = _Crnn()
+    _use(monkeypatch, crnn, _Paddle())
+    for opts in (
+        pipeline.RunOptions(engines=["paddle"], bypass_cache=True),
+        pipeline.RunOptions(engines=["paddle", "crnn"], weights={"crnn": 0.0}, bypass_cache=True),
+    ):
+        crnn.__init__()
+        cold = pipeline.run_page(0, strip, opts).detector
+        assert crnn.state == "idle"   # an engine that does not vote is not loaded
+        crnn.ensure_loaded()
+        assert pipeline.run_page(0, strip, opts).detector == cold == "Paddle det"

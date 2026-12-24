@@ -90,7 +90,7 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
         if p.cache_stats is not None:
             page_dict["cache_stats"] = p.cache_stats
         page_dicts.append(page_dict)
-    eff_weights = effective_weights(opts.weights, engines.get("crnn"))
+    eff_weights = effective_weights(opts.weights, engines.get("crnn") if opts.crnn_votes else None)
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
                   key=lambda e: -eff_weights.get(e, 1.0))

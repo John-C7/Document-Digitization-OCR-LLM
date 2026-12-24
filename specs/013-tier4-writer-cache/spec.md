@@ -11,7 +11,7 @@ Existing Tier 1 (exact SHA-256) and Tier 2 (static boilerplate pHash/SSIM) cache
 - Ephemeral per-batch mode (default): in-memory `WriterProfile` scoped to `batch_id`, zero SQLite writes, zero cross-job leakage.
 - Named persistent mode (opt-in): activated only when caller supplies `writer_id` matching `^[A-Za-z0-9_-]{1,64}$`. Stored in SQLite WAL tables `tier4_writer_profiles` and `tier4_word_prototypes` inside `ocr_cache.db`.
 - Saving merges what was learned since the last load or save into the stored profile inside one transaction, so a run and a review of the same writer keep each other's changes.
-- A profile deleted while a run holds it stays deleted: the run goes on in memory only.
+- A profile deleted while a run holds it stays deleted: the run goes on in memory only. An evicted one is written again in full. If the profile cannot be loaded, the run goes on without it.
 - Profiles expire `OCR_CACHE_TTL_DAYS` after their last use (load or save), and their prototypes expire with them.
 - Respects `OCR_CACHE_ENABLED=false` and `_contains_secret()`.
 - Update all four hardcoded `("tier1_entries", "tier2_regions", "tier3_entries")` spots in `cache.py` (`_prune_expired_locked`, `_total_size_locked`, LRU eviction query, `clear()`) plus `size_bytes` accounting.

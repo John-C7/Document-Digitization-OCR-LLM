@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 
 import numpy as np
@@ -284,6 +285,13 @@ def test_SC_013_01_deleted_writer_stays_deleted(tmp_path):
     assert c.list_writers() == []
     assert "bravo" in fresh.lexicon()             # the run itself keeps working
 
+    # Deleted between load and the first save.
+    early = WriterProfile.load("early", c)
+    c.delete_writer("early")
+    early.record_human_edit("e", "echo")
+    early.save()
+    assert c.list_writers() == []
+
     # Deleted and started again: the old holder must not pour its words into the new profile.
     old = WriterProfile(writer_id="again", cache=c)
     old.record_human_edit("c", "charlie")
@@ -342,3 +350,29 @@ def test_SC_013_02_review_is_saved_even_if_the_profile_is_not(client, monkeypatc
     r = client.post(f"/api/runs/{run['id']}/review", json=body)
     assert r.status_code == 200, r.text
     assert client.get(f"/api/runs/{run['id']}").json()["review"] is not None
+
+
+def test_SC_013_01_evicted_profile_is_written_again_in_full(tmp_path):
+    c = LocalScanCache(tmp_path / "db", enabled=True)
+    wp = WriterProfile(writer_id="w", cache=c)
+    wp.record_human_edit("a", "alpha")
+    wp.add_prototype("alpha", classical_word_descriptor(_word_crop(1)), aspect_ratio=2.5, conf=1.0, human_verified=True)
+    wp.record_page_agreement(total_lines=5, agreed_lines=5)
+    wp.save()
+    c._conn().execute("DELETE FROM tier4_writer_profiles")   # what LRU eviction does
+    c._conn().execute("DELETE FROM tier4_word_prototypes")
+    wp.record_human_edit("b", "bravo")
+    wp.save()
+    stored = WriterProfile.load("w", c)
+    assert stored.lexicon() == {"alpha", "bravo"}
+    assert stored.prototype_count() == 1 and stored._pages_seen == 1
+
+
+def test_SC_013_01_unreadable_profile_does_not_stop_the_run(tmp_path, monkeypatch):
+    c = LocalScanCache(tmp_path / "db", enabled=True)
+
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(c, "_conn", locked)
+    assert WriterProfile.load("w", c).lexicon() == frozenset()

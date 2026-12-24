@@ -8,8 +8,8 @@ export interface StudioSettings {
   preprocess: RunOptions['preprocess'];
   enabled: Record<EngineName, boolean>;
   weights: Record<EngineName, number>;
-  /** True once the reader moved a weight. Until then the backend picks weights for the CRNN it loaded. */
-  weights_custom: boolean;
+  /** The weights the reader moved. The backend picks the others for the CRNN it loaded. */
+  custom_weights: Partial<Record<EngineName, number>>;
   run_zero_weight?: boolean;
   coherence_rescore: boolean;
   coherence_backend: 'ngram' | 'mlm_onnx';
@@ -28,7 +28,7 @@ export function defaults(weights: Partial<Record<EngineName, number>> = FALLBACK
     preprocess: { deskew: true, normalize_illumination: true, binarization: 'sauvola' },
     enabled: { paddle: true, crnn: true, tesseract: true, easyocr: true },
     weights: { ...FALLBACK_WEIGHTS, ...weights },
-    weights_custom: false,
+    custom_weights: {},
     run_zero_weight: false,
     coherence_rescore: false,
     coherence_backend: 'ngram',
@@ -50,9 +50,9 @@ export function load(): StudioSettings | null {
     return {
       preprocess: { ...d.preprocess, ...s.preprocess },
       enabled: { ...d.enabled, ...s.enabled },
-      // Settings saved before `weights_custom` existed stored the defaults of that day: drop them.
-      weights: s.weights_custom === true ? { ...d.weights, ...s.weights } : d.weights,
-      weights_custom: s.weights_custom === true,
+      // Settings saved before `custom_weights` existed stored the defaults of that day: drop them.
+      weights: { ...d.weights, ...s.custom_weights },
+      custom_weights: { ...s.custom_weights },
       run_zero_weight: s.run_zero_weight ?? d.run_zero_weight,
       coherence_rescore: typeof s.coherence_rescore === 'boolean' ? s.coherence_rescore : d.coherence_rescore,
       coherence_backend: backend,
@@ -71,8 +71,7 @@ export function load(): StudioSettings | null {
 }
 
 export function adoptWeights(s: StudioSettings, weights: Partial<Record<EngineName, number>>): StudioSettings {
-  if (s.weights_custom) return s;
-  const next = { ...FALLBACK_WEIGHTS, ...weights };
+  const next = { ...FALLBACK_WEIGHTS, ...weights, ...s.custom_weights };
   return ENGINES.every((e) => s.weights[e] === next[e]) ? s : { ...s, weights: next };
 }
 
@@ -95,7 +94,7 @@ export function useStudioSettings() {
     setSettings(fn);
   }, []);
 
-  /** Show the backend's default weights unless the reader chose their own. */
+  /** Show the backend's default weights for the engines whose weight the reader has not moved. */
   const adoptDefaults = useCallback(
     (weights: Partial<Record<EngineName, number>>) => {
       setSettings((s) => adoptWeights(s, weights));
@@ -113,7 +112,8 @@ export function toOptions(s: StudioSettings): RunRequestOptions {
     engines,
     run_zero_weight: Boolean(s.run_zero_weight),
   };
-  if (s.weights_custom) opts.weights = Object.fromEntries(engines.map((e) => [e, s.weights[e]]));
+  const moved = engines.filter((e) => s.custom_weights[e] !== undefined);
+  if (moved.length) opts.weights = Object.fromEntries(moved.map((e) => [e, s.custom_weights[e]]));
   if (s.coherence_rescore) {
     opts.coherence_rescore = true;
     opts.coherence_backend = s.coherence_backend;

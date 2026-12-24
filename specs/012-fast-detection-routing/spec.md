@@ -14,7 +14,7 @@ Measured CPU latency on `origin/main` is dominated by unconditional full-resolut
 - When matched, emit a single full-strip `Line` (`box=(0, 0, w, h)`, detector tag `"single_line_fastpath"`, empty `seg["text"]`), skipping 2D DBNet completely.
 - `PaddleEngine._read()` detects empty `seg["text"]` and invokes `self._rec.predict` (with `split_at_gaps()` fallback if `collapsed()`) plus detokenization instead of returning empty text.
 
-- Applies only with `detector="auto"` and a line-mode, case-aware CRNN. An explicitly chosen detector is always used, and the v1 word-mode CRNN keeps Paddle's detection because it reads Paddle's word boxes.
+- Applies only with `detector="auto"` and a line-mode, case-aware CRNN that takes part in the run. An explicitly chosen detector is always used, and the v1 word-mode CRNN keeps Paddle's detection because it reads Paddle's word boxes.
 
 ### SC-012-02 Decoupled `PaddleEngine.detect_only()` vs `PaddleEngine.read_lines()` (`paddle.py`, `pipeline.py`)
 - Split Paddle's coupled `ocr.predict()` into `detect_only(prep) -> list[Line]` (detection without recognition) and `read_lines(prep, lines) -> list[Hypothesis]` (batched recognition only on routed lines, with `split_at_gaps()` retry and `textnorm` gluing/contractions).

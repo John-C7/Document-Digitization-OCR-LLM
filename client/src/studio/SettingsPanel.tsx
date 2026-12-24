@@ -179,7 +179,7 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
                     onChange={(ev) => update((s) => ({
                         ...s,
                         weights: { ...s.weights, [e]: Number(ev.target.value) },
-                        weights_custom: true,
+                        custom_weights: { ...s.custom_weights, [e]: Number(ev.target.value) },
                       }))}
                   />
                   <output htmlFor={`w-${e}`} className="weight-value num">
