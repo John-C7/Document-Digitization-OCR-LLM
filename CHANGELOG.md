@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 2, part 1: foundations (Spec 014) - 2026-12-25
+
+### Fixed
+- **Resuming training could overwrite the best checkpoint.** `last_*.pt` was saved before its best score was updated. The best score, patience and fitted temperature are now saved, and `--export-only` uses the temperature.
+- **The leakage check no longer passes data it cannot check.** Records without a real writer ID give `writer_check: "unverifiable"` and `ok: None`.
+- **Settings are no longer tuned on IAM test lines.** The ROVER weight search uses IAM validation half B (`make iam-val`) and refuses test rows. The committed `eval/RESULTS.md` predates this.
+
+### Changed
+- **One detokenizer** (`backend/docdigitize/detok.py`) replaces the two separate implementations in the engines and the evaluation. It is also available for training labels (`htr_datasets.join_label`).
+
+### Added
+- `eval/splits.py`, `eval/score_reader.py`: fixed validation halves, and reader scores in IAM's spaced text and in joined punctuation.
+
 ## [Unreleased] - Phase 1 review fixes - 2026-12-24
 
 ### Fixed

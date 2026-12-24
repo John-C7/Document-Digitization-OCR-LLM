@@ -30,8 +30,8 @@ The evaluation scores:
 - everything with preprocessing off.
 
 ### SC-005-05 No tuning on the test lines
-Weights and the lexicon bonus are searched on the first 50 IAM lines and reported on the other 50,
-next to PP-OCRv6 alone.
+Weights and the lexicon bonus are searched on IAM validation half B (`make iam-val`, SC-014-04) and
+reported on the test subset, next to PP-OCRv6 alone. Without validation lines the search is skipped.
 
 ### SC-005-06 Calibration
 The evaluation reports:

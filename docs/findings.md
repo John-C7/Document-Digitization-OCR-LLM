@@ -404,3 +404,10 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 - **Neutral — Power-scaling confidence calibrator (`paddle^p, crnn^q`):** Dev-50 best (`p=1.0, q=0.5`) gave `3.85% / 18.95%` (identical to uncalibrated). Kept disabled by default.
 - **Mixed — Beam-corroborated voting (`bonus=1.8, delta=0.15`):** Improved IAM dev-50 (`3.85%/18.95% → 3.81%/18.45%`) and held-out-50 (`6.91%/28.35% → 6.77%/27.59%`), slightly hurt 3-page samples (`7.12% → 7.29%` on earlier run; `1.53% → 1.69%` on fixed-box run). Kept opt-in default `beam_corrob_bonus=1.0` for Opus review in Gate #1.
 - **Note on `routing_mode`:** Kept `"all"` default pending Opus Gate #1 review of the cascade Pareto trade-off.
+
+## Phase 2, part 1: foundations (Spec 014, 2026-12-25)
+
+- **Earlier weight searches used test lines.** "IAM dev-50" above is the first half of the 100-line IAM *test* subset. The other half was held out, so the held-out scores stand, but those settings should be confirmed on validation half B.
+- **Leakage claims were too strong.** The Hugging Face mirrors carry no writer IDs, so the check compared made-up ones. Image overlap was really checked; writer overlap was not. The Bentham split is best described as a random line split.
+- **Neutral: reading CRNN lines at the same time.** 40 IAM lines, v3 FP32, 8-core Windows laptop, two rounds: one at a time 97 ms per line; two lines with 2 threads each 87-92 ms; two lines with 4 threads or three with 2 threads 80-82 ms. A gain of up to about 17% on a machine doing nothing else does not justify more concurrency while other engines run. No change made.
+- **Not done yet:** v3's published 4.84% / 16.37% has not been reproduced with `eval/score_reader.py`, because the full IAM test split has not been downloaded here.

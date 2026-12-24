@@ -193,7 +193,7 @@ function WeightSearch({ d, n }: { d: DatasetResults; n: number }) {
           </caption>
           <thead>
             <tr>
-              <th scope="col">System (held-out half)</th>
+              <th scope="col">System (held-out lines)</th>
               {COLS.map((c) => (
                 <th key={c.key} scope="col" className="n">
                   {c.label}

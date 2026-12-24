@@ -434,6 +434,15 @@ def _torch_load_checkpoint(path: Path, map_location: Any) -> Any:
     return torch.load(path, map_location=map_location)
 
 
+def _save_checkpoint(state: dict[str, Any], path: Path) -> None:
+    """Write to a temporary file first, so an interrupted save never leaves half a checkpoint."""
+    import torch
+
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+
+
 def build_model_classes():
     """Define PyTorch nn.Module classes lazily so pure-Python helpers work without torch."""
     torch, nn = _require_torch()
@@ -2031,10 +2040,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_cer = float(ckpt.get("best_cer", float("inf")))
         best_wer = float(ckpt.get("best_wer", float("inf")))
+        bad_epochs = int(ckpt.get("bad_epochs", 0))
+        if ckpt_path.is_file():  # older `last` files were saved before their best score was updated
+            on_disk = _torch_load_checkpoint(ckpt_path, map_location="cpu")
+            if float(on_disk.get("best_cer", float("inf"))) < best_cer:
+                best_cer, best_wer = float(on_disk["best_cer"]), float(on_disk.get("best_wer", float("inf")))
         history = list(ckpt.get("history", []))
         print(f"Resumed from {args.resume} at epoch {start_epoch} (best_cer={best_cer:.4f})")
 
-    for epoch in range(start_epoch, args.epochs):
+    # A run resumed after it had already stopped early goes straight to calibration and export.
+    epochs = range(start_epoch, args.epochs) if bad_epochs < args.patience else range(0)
+    for epoch in epochs:
         t0 = time.perf_counter()
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
@@ -2104,6 +2120,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         history.append(row)
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
+        improved = val_cer < best_cer
+        if improved:
+            best_cer, best_wer, bad_epochs = val_cer, val_wer, 0
+        else:
+            bad_epochs += 1
         state = {
             "epoch": epoch,
             "arch": arch_name,
@@ -2117,23 +2138,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             "scheduler_state_dict": scheduler.state_dict(),
             "best_cer": best_cer,
             "best_wer": best_wer,
+            "bad_epochs": bad_epochs,
             "history": history,
         }
-        torch.save(state, last_ckpt_path)
+        # Best first: if the run dies between the two, `last` still holds the previous epoch and the
+        # epoch is repeated. The other way round, `last` would claim a best score no file has.
+        if improved:
+            _save_checkpoint(state, ckpt_path)
+        _save_checkpoint(state, last_ckpt_path)
+        if bad_epochs >= args.patience:
+            print(f"Early stopping after {args.patience} epochs without val_cer improvement.")
+            break
 
-        if val_cer < best_cer:
-            best_cer = val_cer
-            best_wer = val_wer
-            bad_epochs = 0
-            state["best_cer"] = best_cer
-            state["best_wer"] = best_wer
-            torch.save(state, ckpt_path)
-        else:
-            bad_epochs += 1
-            if bad_epochs >= args.patience:
-                print(f"Early stopping after {args.patience} epochs without val_cer improvement.")
-                break
-
+    best_ckpt: dict[str, Any] | None = None
     if ckpt_path.is_file():
         best_ckpt = _torch_load_checkpoint(ckpt_path, map_location=device)
         ema.shadow.load_state_dict(best_ckpt["ema_state_dict"])
@@ -2144,6 +2161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema.shadow, val_loader, device, use_amp=use_amp, amp_dtype=amp_dtype
         )
         print(f"Calibrated softmax temperature on val set: T={calibrated_temp:.4f}")
+        if best_ckpt is not None:  # so that --export-only bakes in the same temperature
+            best_ckpt["temperature"] = calibrated_temp
+            _save_checkpoint(best_ckpt, ckpt_path)
 
     test_loss, test_cer, test_wer = _evaluate(
         ema.shadow, test_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype

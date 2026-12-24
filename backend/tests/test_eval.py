@@ -163,7 +163,7 @@ def test_llm_eval_applies_sentence_case_fix(monkeypatch):
 
 
 def test_SC_005_05_weight_search_returns_weights_and_a_bonus():
-    items = [{"id": "x", "gt": "the next station"}]
+    items = [{"id": "x", "gt": "the next station", "split": "iam_val_b"}]
     cache = {"x": cache_item("the nest station", "THE NEXT STATION")}
     w, b = run_eval.search_weights(items, cache)
     assert w["paddle"] == 1.0 and b in (1.0, 1.25, 1.5, 2.0)

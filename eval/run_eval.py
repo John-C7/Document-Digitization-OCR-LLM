@@ -7,7 +7,8 @@ What it does
 1. Runs the pipeline once per item with every engine and caches each line's hypotheses
    (eval/cache/, gitignored). Scoring then needs no OCR, so weight searches take seconds.
 2. Scores every engine alone, ROVER with the default weights, ROVER without each engine
-   (ablation), and ROVER with weights searched on a dev half of IAM and scored on the other half.
+   (ablation), and, if IAM validation lines were fetched (`make iam-val`), ROVER with weights
+   searched on validation half B. Test lines never choose a setting (SC-014-04).
 3. Checks whether ROVER's word confidence means something: accuracy per confidence bin, the
    expected calibration error, and how many of the real errors the "flagged" words catch.
 4. Optionally (--llm) runs constrained and free LLM correction and scores both.
@@ -30,9 +31,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "HTRPipeline")]
+sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "HTRPipeline"), str(ROOT / "eval")]
 
 import cv2  # noqa: E402
+from splits import load_validation_split, require_tuning_items  # noqa: E402
 
 from docdigitize import __version__, engines, metrics, rover  # noqa: E402
 from docdigitize.config import DEFAULT_WEIGHTS, resolve_default_weights, settings  # noqa: E402
@@ -60,14 +62,26 @@ def git_commit() -> str | None:
 
 
 def datasets() -> dict[str, list[dict]]:
-    out = {"samples": [{"id": p.stem, "image": ROOT / "data" / f"{p.stem}.png", "gt": p.read_text(encoding="utf-8").strip()}
+    out = {"samples": [{"id": p.stem, "image": ROOT / "data" / f"{p.stem}.png", "gt": p.read_text(encoding="utf-8").strip(),
+                        "split": "samples"}
                        for p in sorted((EVAL / "ground_truth").glob("*.txt"))]}
     iam = EVAL / "data" / "iam_lines"
     if (iam / "manifest.json").exists():
         ids = [x["id"] for x in json.loads((iam / "manifest.json").read_text(encoding="utf-8"))["lines"]]
-        out["iam"] = [{"id": i, "image": iam / f"{i}.jpg", "gt": (iam / f"{i}.txt").read_text(encoding="utf-8").strip()}
+        out["iam"] = [{"id": i, "image": iam / f"{i}.jpg", "gt": (iam / f"{i}.txt").read_text(encoding="utf-8").strip(),
+                       "split": "iam_test"}
                       for i in ids if (iam / f"{i}.jpg").exists()]
     return out
+
+
+def tuning_items() -> list[dict]:
+    """IAM validation half B: the only lines settings may be chosen on. Empty if not fetched."""
+    folder = EVAL / "data" / "iam_validation"
+    names = [f"iam_validation_{i:04d}" for i in load_validation_split()["b"]]
+    if not all((folder / f"{n}.jpg").exists() and (folder / f"{n}.txt").exists() for n in names):
+        return []
+    return [{"id": n, "image": folder / f"{n}.jpg", "gt": (folder / f"{n}.txt").read_text(encoding="utf-8").strip(),
+             "split": "iam_val_b"} for n in names]
 
 
 def ocr(dataset: str, item: dict, fresh: bool, tag: str = "", popts: PreprocessOptions | None = None) -> dict:
@@ -362,8 +376,9 @@ def paired_bootstrap_ci(
 
 
 def search_weights(items: list[dict], cache: dict) -> tuple[dict, float]:
-    """Grid search on the dev half over engine weights and the lexicon bonus. PP-OCRv6 is fixed at
+    """Grid search on validation lines over engine weights and the lexicon bonus. PP-OCRv6 is fixed at
     1.0 (only ratios matter). Ties go to the first found, i.e. the smaller weights and bonus."""
+    require_tuning_items(items)
     crnn_grid = [0.0, 0.3, 0.5, 0.7, 0.9, 1.0, 1.2, 1.5, 2.0]
     tess_grid = [0.0, 0.3, 0.5, 0.7, 0.9]
     best, best_w = None, None
@@ -397,6 +412,13 @@ def main() -> int:
     results["engines"] = [engines.get(e).status() for e in ENGINES if engines.get(e)]
 
     eff_default = resolve_default_weights(engines.get("crnn"))
+    tuned: tuple[dict, float, int] | None = None
+    dev = tuning_items() if "iam" in sets else []
+    if dev:
+        print(f"[iam validation B] OCR on {len(dev)} items", file=sys.stderr)
+        tuned = (*search_weights(dev, {it["id"]: ocr("iam_val", it, args.fresh) for it in dev}), len(dev))
+    elif "iam" in sets:
+        print("weight search skipped: no IAM validation lines (make iam-val)", file=sys.stderr)
     for name, items in sets.items():
         print(f"[{name}] OCR on {len(items)} items", file=sys.stderr)
         cache = {it["id"]: ocr(name, it, args.fresh) for it in items}
@@ -418,13 +440,12 @@ def main() -> int:
                  "bootstrap": {"rover_vs_paddle": paired_bootstrap_ci(base_pairs, cand_pairs),
                                "rover_adaptive_vs_rover": paired_bootstrap_ci(cand_pairs, adap_pairs)},
                  "seconds_per_item": round(sum(secs) / len(secs), 2)}
-        if name == "iam" and len(items) >= 20:
-            half = len(items) // 2
-            dev, test = items[:half], items[half:]
-            w, b = search_weights(dev, cache)
+        if name == "iam" and tuned is not None:
+            test = items
+            w, b, dev_items = tuned
             ws_default_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", eff_default)[0]) for it in test]
             ws_tuned_pairs = [(it["gt"], system_text(cache[it["id"]], "rover", w, b)[0]) for it in test]
-            entry["weight_search"] = {"dev_items": len(dev), "test_items": len(test), "weights": w, "lexicon_bonus": b,
+            entry["weight_search"] = {"dev_items": dev_items, "test_items": len(test), "weights": w, "lexicon_bonus": b,
                                       "test_tuned": score_system(test, cache, "rover", w, b),
                                       "test_default": score_system(test, cache, "rover", eff_default),
                                       "test_adaptive": score_system(test, cache, "rover_adaptive", eff_default),
@@ -606,7 +627,7 @@ def render(r: dict) -> str:
             if "bootstrap_tuned_vs_default" in ws:
                 ci = ws["bootstrap_tuned_vs_default"]["cer"]
                 ci_note = f"; tuned−default CER {ci['delta'] * 100:+.2f} pp [{ci['ci_low'] * 100:+.2f}, {ci['ci_high'] * 100:+.2f}]"
-            out += [f"Weights searched on {ws['dev_items']} dev lines, scored on {ws['test_items']} held-out lines: "
+            out += [f"Weights searched on {ws['dev_items']} IAM validation lines, scored on {ws['test_items']} test lines: "
                     f"`{ws['weights']}`, lexicon bonus {ws['lexicon_bonus']} → CER {pct(ws['test_tuned']['cer'])} (default weights {pct(ws['test_default']['cer'])}, "
                     f"PP-OCRv6 alone {pct(ws['test_paddle']['cer'])}{ci_note}).", ""]
         if "profiling" in d:

@@ -24,6 +24,7 @@ import math
 import random
 import re
 import string
+import sys
 import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
@@ -490,20 +491,22 @@ def _normalize_hf_split(
         record_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"{dataset_name}_{split_name}_{idx:06d}"
 
         writer_raw = _first_present(row, _WRITER_KEYS)
+        made_up = f"{dataset_name}_{split_name}_{idx:06d}"
         if writer_raw is not None and str(writer_raw).strip():
             writer_id = str(writer_raw).strip()
         elif use_iam_regex and raw_id is not None:
             name = Path(str(raw_id).strip()).stem
             match = _IAM_FORM_RE.match(name)
-            writer_id = match.group(1) if match else f"{dataset_name}_{split_name}_{idx:06d}"
+            writer_id = match.group(1) if match else made_up
         elif raw_id is not None and str(raw_id).strip():
-            writer_id = _extract_writer_id({"id": str(raw_id).strip()}, fallback=f"{dataset_name}_{split_name}_{idx:06d}")
+            writer_id = _extract_writer_id({"id": str(raw_id).strip()}, fallback=made_up)
         else:
-            writer_id = f"{dataset_name}_{split_name}_{idx:06d}"
+            writer_id = made_up
 
         records.append({
             "id": record_id,
             "writer_id": writer_id,
+            "writer_id_known": writer_id != made_up,
             "text": text,
             "dataset": dataset_name,
             "is_word_crop": False,
@@ -1090,6 +1093,16 @@ def generate_hard_ascii_benchmark(
 # ---------------------------------------------------------------------------
 
 
+def join_label(text: str) -> str:
+    """Spaced dataset text as it is written on the page, by the app's own rules (SC-014-03)."""
+    backend = str(Path(__file__).resolve().parents[1] / "backend")
+    if backend not in sys.path:
+        sys.path.append(backend)
+    from docdigitize.detok import detokenize
+
+    return detokenize(text)
+
+
 def audit_typography(
     texts: Sequence[str],
     chars: Sequence[str] | None = None,
@@ -1184,6 +1197,12 @@ def _record_image_sha256(record: dict[str, Any]) -> str | None:
     return None
 
 
+def _writer_known(rec: dict[str, Any]) -> bool:
+    """False when the record has no writer ID or one made up from its row number."""
+    wid = str(rec.get("writer_id") or "").strip()
+    return bool(rec.get("writer_id_known", True)) and bool(wid) and wid.lower() not in _INVALID_WRITER_IDS
+
+
 def _collect_valid_writers(records: Sequence[dict[str, Any]]) -> set[str]:
     writers: set[str] = set()
     for rec in records:
@@ -1216,7 +1235,14 @@ def verify_zero_leakage(
     """Verify zero writer-ID and (optionally) zero image SHA-256 leakage across splits.
 
     Raises ``ValueError`` if any real writer ID or image hash appears in more than one split.
+    ``writer_check`` is "passed" only if every record names its writer. Otherwise it is "unverifiable"
+    and ``ok`` is None: no overlap was found, but none could have been seen either (SC-014-02).
     """
+    unknown = {
+        name: sum(1 for r in recs if not _writer_known(r))
+        for name, recs in (("train", train_records), ("val", val_records), ("test", test_records))
+    }
+    writers_known = not any(unknown.values())
     train_w = _collect_valid_writers(train_records)
     val_w = _collect_valid_writers(val_records)
     test_w = _collect_valid_writers(test_records)
@@ -1270,8 +1296,12 @@ def verify_zero_leakage(
                 parts.append(f"val/test ({len(h_val_test)}): {h_val_test[:3]}")
             raise ValueError("Image SHA-256 leakage detected across splits: " + "; ".join(parts))
 
+    if not writers_known:
+        print(f"[htr_datasets] Warning: writer overlap cannot be checked, records without a writer ID: {unknown}")
     return {
-        "ok": True,
+        "ok": True if writers_known else None,
+        "writer_check": "passed" if writers_known else "unverifiable",
+        "unknown_writers": unknown,
         "counts": {
             "train": len(train_records),
             "val": len(val_records),
@@ -1303,6 +1333,7 @@ __all__ = [
     "compute_dataset_sampling_weights",
     "generate_hard_ascii_benchmark",
     "is_ctc_feasible",
+    "join_label",
     "load_bentham_hf",
     "load_gnhk_hf",
     "load_iam_hf",
