@@ -169,7 +169,8 @@ def _options(raw: str | None) -> RunOptions:
     elif not isinstance(raw_weights, dict):
         raise InputError("weights must be a JSON object")
     else:
-        weights = dict(resolve_default_weights(engines.get("crnn")))
+        # Only what the caller sent: the rest is filled in once the CRNN has loaded (SC-011-03).
+        weights = {}
         for k, v in raw_weights.items():
             if k in DEFAULT_WEIGHTS:
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 5:
@@ -662,56 +663,66 @@ class ReviewBody(BaseModel):
     ops: list[ReviewOp] = Field(..., min_length=1, max_length=5000)
 
 
+def _learn_from_review(run_id: str, run: dict, ops: list[ReviewOp]) -> None:
+    """SC-013-02: update the named persistent WriterProfile from human-verified edits."""
+    options = run.get("options") or {}
+    wid = validate_writer_id(options.get("writer_id"))
+    edits = [op for op in ops if op.action == "edit" and op.text]
+    if not wid or options.get("bypass_cache") or not edits:
+        return
+    cache_obj = get_cache()
+    if not cache_obj.enabled:
+        return
+    wp = WriterProfile.load(wid, cache_obj)
+    words = {
+        (int(p["index"]), int(ln["id"]), wi): w
+        for p in run.get("pages") or []
+        for ln in p.get("lines") or []
+        for wi, w in enumerate(ln.get("words") or [])
+    }
+    for op in edits:
+        word = words.get((op.page, op.line, op.word))
+        if word is None:
+            continue
+        wp.record_human_edit(str(word.get("text") or ""), op.text)
+        box = word.get("box")
+        if not box or len(box) != 4:
+            continue
+        # Visual prototype update only when saved page image and clean word box exist.
+        try:
+            import cv2
+
+            img_path = runs.page_image(run_id, op.page, "enhanced")
+            page_img = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+            if page_img is None:
+                continue
+            x0, y0, x1, y1 = (int(v) for v in box)
+            crop = page_img[max(0, y0):min(page_img.shape[0], y1), max(0, x0):min(page_img.shape[1], x1)]
+            if crop.size > 0 and crop.shape[1] >= 20 and crop.shape[0] >= 8:
+                wp.add_prototype(
+                    op.text,
+                    classical_word_descriptor(crop),
+                    aspect_ratio=crop.shape[1] / max(1.0, float(crop.shape[0])),
+                    conf=1.0,
+                    human_verified=True,
+                )
+        except Exception as ex:
+            log.warning("run %s: no word prototype from page %d line %d word %d: %s",
+                        run_id, op.page, op.line, op.word, ex)
+    wp.save()
+
+
 @app.post("/api/runs/{run_id}/review")
 def review_run(run_id: str, body: ReviewBody) -> dict:
     run = runs.load(run_id)
     review.apply(run, [op.model_dump() for op in body.ops])   # checks every op before changing anything
     runs.rescore(run)
     runs.save(run)
-    # SC-013-02: update named persistent WriterProfile on human-verified edits.
-    wid = validate_writer_id((run.get("options") or {}).get("writer_id"))
-    if wid and not (run.get("options") or {}).get("bypass_cache"):
-        cache_obj = get_cache()
-        if cache_obj.enabled:
-            wp = WriterProfile.load(wid, cache_obj)
-            pages_by_idx = {int(p["index"]): p for p in run.get("pages") or []}
-            for op in body.ops:
-                if op.action == "edit" and op.text:
-                    p = pages_by_idx.get(int(op.page))
-                    if p is None:
-                        continue
-                    orig = ""
-                    box = None
-                    for ln in p.get("lines") or []:
-                        if int(ln["id"]) == int(op.line_id):
-                            ws = ln.get("words") or []
-                            if op.word_idx is not None and 0 <= int(op.word_idx) < len(ws):
-                                orig = str(ws[int(op.word_idx)].get("text") or "")
-                                box = ws[int(op.word_idx)].get("box")
-                            break
-                    wp.record_human_edit(orig, op.text)
-                    # Visual prototype update only when saved page image and clean word box exist.
-                    if box and len(box) == 4:
-                        try:
-                            import cv2
-
-                            img_path = runs.page_image(run_id, int(op.page), "enhanced")
-                            page_img = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
-                            if page_img is not None:
-                                x0, y0, x1, y1 = (int(v) for v in box)
-                                crop = page_img[max(0, y0):min(page_img.shape[0], y1), max(0, x0):min(page_img.shape[1], x1)]
-                                if crop.size > 0 and crop.shape[1] >= 20 and crop.shape[0] >= 8:
-                                    desc = classical_word_descriptor(crop)
-                                    wp.add_prototype(
-                                        op.text,
-                                        desc,
-                                        aspect_ratio=crop.shape[1] / max(1.0, float(crop.shape[0])),
-                                        conf=1.0,
-                                        human_verified=True,
-                                    )
-                        except Exception:
-                            pass
-            wp.save()
+    # Learning from the edit is optional: the review is already saved, so a failure here is only logged.
+    try:
+        _learn_from_review(run_id, run, body.ops)
+    except Exception:
+        log.exception("run %s: the writer profile was not updated from the review", run_id)
     return run
 
 

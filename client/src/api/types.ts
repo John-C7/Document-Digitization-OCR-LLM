@@ -21,6 +21,9 @@ export interface Health {
             require_cloud_consent?: boolean; max_ocr_workers?: number };
 }
 
+/** What a run request sends. Without `weights` the backend uses the defaults for the CRNN it loaded. */
+export type RunRequestOptions = Omit<RunOptions, 'weights'> & Partial<Pick<RunOptions, 'weights'>>;
+
 export interface Sample { id: string; title: string; description: string; image_url: string; ground_truth: string | null }
 
 export interface RunOptions {

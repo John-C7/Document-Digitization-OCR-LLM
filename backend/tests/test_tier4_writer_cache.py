@@ -1,6 +1,7 @@
 """Tests for Spec 013 (Milestone 1.4): Tier-4 writer-adaptive bulk cache."""
 from __future__ import annotations
 
+import json
 import time
 
 import numpy as np
@@ -11,6 +12,7 @@ from docdigitize.cache import (
     LocalScanCache,
     WriterProfile,
     classical_word_descriptor,
+    get_cache,
     validate_writer_id,
 )
 from docdigitize.model import ConsensusLine, Word
@@ -237,3 +239,106 @@ def test_SC_013_06_tier4_observability_counters():
     assert d["tier4_cascade_skips"] == 5
     assert d["tier4_saved_ms"] == 420.5
     assert d["writer_profile_words"] == 18
+
+
+def test_SC_013_01_profile_saves_merge_instead_of_overwriting(tmp_path):
+    c = LocalScanCache(tmp_path / "db", enabled=True)
+    WriterProfile(writer_id="w", cache=c).save()
+    run = WriterProfile.load("w", c)
+    review = WriterProfile.load("w", c)
+    review.record_human_edit("teh", "Quillworth")
+    review.save()
+    line = [("house", 0.99, {"crnn": "house", "paddle": "house"})]
+    run.observe_lines([_make_line(0, line), _make_line(1, line)])
+    run.record_page_agreement(total_lines=5, agreed_lines=5)
+    run.save()
+
+    stored = WriterProfile.load("w", c)
+    assert {"quillworth", "house"} <= stored.lexicon()
+    assert stored.confusions()["teh"] == "quillworth"
+    assert "quillworth" in run.lexicon()          # the run also picks up the edit
+    run.save()                                    # nothing new: counts must not grow
+    assert WriterProfile.load("w", c)._lex_counts == stored._lex_counts
+    assert WriterProfile.load("w", c)._pages_seen == 1
+
+
+def test_SC_013_01_prototypes_from_two_holders_are_both_kept(tmp_path):
+    c = LocalScanCache(tmp_path / "db", enabled=True)
+    WriterProfile(writer_id="w", cache=c).save()
+    a, b = WriterProfile.load("w", c), WriterProfile.load("w", c)
+    for prof, word, seed in ((a, "Quillworth", 1), (b, "Haversham", 2)):
+        desc = classical_word_descriptor(_word_crop(seed))
+        assert prof.add_prototype(word, desc, aspect_ratio=2.5, conf=1.0, human_verified=True)
+        prof.save()
+    assert {p.word_text for p in WriterProfile.load("w", c)._prototypes} == {"Quillworth", "Haversham"}
+
+
+def test_SC_013_01_deleted_writer_stays_deleted(tmp_path):
+    c = LocalScanCache(tmp_path / "db", enabled=True)
+    fresh = WriterProfile.load("new", c)          # first page of a new writer creates the profile
+    fresh.record_human_edit("a", "alpha")
+    fresh.save()
+    assert c.delete_writer("new") is True
+    fresh.record_human_edit("b", "bravo")
+    fresh.save()                                  # next page of the same run
+    assert c.list_writers() == []
+    assert "bravo" in fresh.lexicon()             # the run itself keeps working
+
+    # Deleted and started again: the old holder must not pour its words into the new profile.
+    old = WriterProfile(writer_id="again", cache=c)
+    old.record_human_edit("c", "charlie")
+    old.save()
+    c.delete_writer("again")
+    WriterProfile(writer_id="again", cache=c).save()
+    old.save()
+    assert WriterProfile.load("again", c).lexicon() == frozenset()
+
+
+def test_SC_013_01_profiles_expire_by_last_use(tmp_path):
+    c = LocalScanCache(tmp_path / "db", enabled=True, ttl_days=30)
+    desc = classical_word_descriptor(_word_crop(1))
+    for wid in ("active", "idle"):
+        wp = WriterProfile(writer_id=wid, cache=c)
+        wp.record_human_edit("x", "Quillworth")
+        wp.add_prototype("Quillworth", desc, aspect_ratio=2.5, conf=1.0, human_verified=True)
+        wp.save()
+    old = time.time() - 31 * 86400
+    conn = c._conn()
+    conn.execute("UPDATE tier4_writer_profiles SET created_at = ?", (old,))
+    conn.execute("UPDATE tier4_word_prototypes SET created_at = ?, last_accessed_at = ?", (old, old))
+    conn.execute("UPDATE tier4_writer_profiles SET last_accessed_at = ? WHERE writer_id = 'idle'", (old,))
+    c.prune_expired()
+    assert [w["writer_id"] for w in c.list_writers()] == ["active"]
+    assert WriterProfile.load("active", c).prototype_count() == 1
+    assert WriterProfile.load("idle", c).lexicon() == frozenset()
+
+    # Loading counts as use.
+    conn.execute("UPDATE tier4_writer_profiles SET last_accessed_at = ?", (time.time() - 29 * 86400,))
+    WriterProfile.load("active", c)
+    assert c.list_writers()[0]["last_accessed_at"] > time.time() - 60
+
+
+def _run_with_writer(client):
+    opts = json.dumps({"writer_id": "anna", "weights": {"tesseract": 0, "crnn": 0}})
+    run = client.post("/api/runs", data={"sample_id": "sample_2_line", "options": opts}).json()
+    line = run["pages"][0]["lines"][0]
+    return run, {"ops": [{"page": 0, "line": line["id"], "word": 0, "action": "edit", "text": "Quillworth"}]}
+
+
+def test_SC_013_02_review_edit_teaches_the_writer_profile(client):
+    run, body = _run_with_writer(client)
+    r = client.post(f"/api/runs/{run['id']}/review", json=body)
+    assert r.status_code == 200, r.text
+    assert "quillworth" in WriterProfile.load("anna", get_cache()).lexicon()
+
+
+def test_SC_013_02_review_is_saved_even_if_the_profile_is_not(client, monkeypatch):
+    run, body = _run_with_writer(client)
+
+    def broken(self):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(WriterProfile, "save", broken)
+    r = client.post(f"/api/runs/{run['id']}/review", json=body)
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/runs/{run['id']}").json()["review"] is not None

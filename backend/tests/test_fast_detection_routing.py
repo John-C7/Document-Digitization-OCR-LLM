@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import math
+import sys
 import types
 
 import numpy as np
+import pytest
 
 from docdigitize import config, pipeline
-from docdigitize.cache import LocalScanCache
+from docdigitize.cache import LocalScanCache, SessionLexiconCollector, WriterProfile
 from docdigitize.engines import crnn as crnn_mod
 from docdigitize.engines import paddle as paddle_mod
+from docdigitize.engines.base import Engine
 from docdigitize.imaging import Prepared
+from docdigitize.jobs import Cancelled
 from docdigitize.layout import is_single_line_strip, validate_lines_fallback_reason
 from docdigitize.model import Hypothesis, Line, Token
 
@@ -273,3 +277,213 @@ def test_SC_012_05_cascade_skips_easy_lines_and_never_caches_partial_paddle(monk
     stats = cache.stats()
     # Only detection + crnn full-page entries should exist (2 entries, NOT 3 with partial paddle!)
     assert stats["entries"] <= 2
+
+
+def test_SC_012_04_batching_matches_single_lines_on_the_real_architecture():
+    """Attention, GroupNorm and squeeze-excite see the whole width, so padding would change a line."""
+    torch = pytest.importorskip("torch")
+    sys.path.insert(0, str(config.REPO / "models"))
+    try:
+        import train_htr
+    finally:
+        sys.path.pop(0)
+    torch.manual_seed(0)
+    core_cls, _ = train_htr._get_v3_model_classes()
+    chars = list("abcdefghij ")
+    model = core_cls(num_classes=len(chars) + 1).eval()
+    batches: list[tuple[int, ...]] = []
+
+    class TorchSession:
+        def run(self, _outs, feed):
+            batches.append(feed["input"].shape)
+            with torch.no_grad():
+                return [model(torch.from_numpy(feed["input"])).softmax(-1).numpy()]
+
+    def make_eng():
+        eng = crnn_mod.CRNNEngine(decoder="best_path", top_k_beams=1)
+        eng.granularity, eng.case_aware, eng.spaced_punctuation = "line", True, False
+        eng._chars, eng._session = chars, TorchSession()
+        eng._transform = lambda img, target_height=64: np.resize(
+            img.astype(np.float32) / 255.0 - 0.5, (64, max(16, img.shape[1] // 4 * 4)))
+        eng._read_word = eng._default_read = object()
+        return eng
+
+    seen: list[np.ndarray] = []
+    decode = crnn_mod.CRNNEngine._decode_line_probs
+
+    def probs_by_line(batch_size):
+        seen.clear()
+        eng = make_eng()
+        eng._decode_line_probs = lambda probs, box: (seen.append((box, probs.copy())), decode(eng, probs, box))[1]
+        hyps = eng._read_lines_batched(prep, lines, batch_size=batch_size)
+        return hyps, dict(seen)
+
+    prep = _prep(np.random.default_rng(7).integers(0, 255, size=(300, 600), dtype=np.uint8))
+    lines = [Line(i, (10, y, 10 + w, y + 36), [[10, y], [10 + w, y], [10 + w, y + 36], [10, y + 36]])
+             for i, (y, w) in enumerate([(10, 200), (60, 440), (110, 200), (160, 320)])]
+    h1, p1 = probs_by_line(1)
+    batches.clear()
+    h8, p8 = probs_by_line(8)
+    assert sorted(shape[0] for shape in batches) == [1, 1, 2]   # the two equal widths share a batch
+    for line, a, b in zip(lines, h1, h8):
+        assert a.text == b.text
+        assert p1[line.box].shape == p8[line.box].shape
+        assert float(np.abs(p1[line.box] - p8[line.box]).max()) < 1e-4
+
+
+class _Crnn(Engine):
+    """Line-mode, cased (v3) once loaded; looks like v1 before, as the real engine does."""
+
+    name, label = "crnn", "CRNN"
+    supports_cancel = True
+
+    def __init__(self, line_mode=True, conf=0.5, text="alpha"):
+        super().__init__()
+        self.case_aware, self.granularity = False, "word"
+        self._line_mode, self._conf, self._text = line_mode, conf, text
+        self.cancel_checks: list = []
+
+    def _load(self):
+        self.version, self.model = "3.0", "fake"
+        if self._line_mode:
+            self.case_aware, self.granularity = True, "line"
+
+    def read(self, prep, lines, cancel_check=None):
+        self.cancel_checks.append(cancel_check)
+        return [Hypothesis("crnn", self._text, self._conf, [Token(self._text, self._conf)]) for _ in lines]
+
+    def detect_words(self, _img):
+        return []
+
+
+class _Paddle(Engine):
+    name, label = "paddle", "Paddle"
+
+    def __init__(self, error=None):
+        super().__init__()
+        self._error, self.reads = error, 0
+
+    def _load(self):
+        self.version, self.model = "test", "fake"
+
+    def _lines(self, text):
+        out = []
+        for i, y in enumerate((20, 100)):
+            quad = [[10, y], [390, y], [390, y + 35], [10, y + 35]]
+            seg = {"box": (10, y, 390, y + 35), "quad": quad, "text": text, "score": 0.9 if text else None, "words": []}
+            out.append(Line(i, (10, y, 390, y + 35), quad, segments=[seg]))
+        return out
+
+    def detect(self, _prep):
+        return self._lines("full page reading")
+
+    def detect_only(self, _prep):
+        return self._lines("")
+
+    def read_lines(self, _prep, lines):
+        if self._error:
+            raise self._error
+        return [Hypothesis("paddle", "routed", 0.9, [Token("routed", 0.9)]) for _ in lines]
+
+    def _read(self, prep, lines):
+        self.reads += 1
+        texts = [ln.segments[0]["text"] or "routed" for ln in lines]
+        return [Hypothesis("paddle", t, 0.9, [Token(w, 0.9) for w in t.split()]) for t in texts]
+
+
+def _use(monkeypatch, *fakes):
+    by_name = {e.name: e for e in fakes}
+    monkeypatch.setattr(pipeline.engines, "get", by_name.get)
+    monkeypatch.setattr(pipeline, "lexicon", frozenset)
+
+
+def _page() -> np.ndarray:
+    img = np.full((180, 400), 255, dtype=np.uint8)
+    img[20:55, 10:390] = 0
+    img[100:135, 10:390] = 0
+    return img
+
+
+def test_SC_011_03_cold_and_warm_runs_use_the_same_weights_and_detector(monkeypatch):
+    seen = []
+    real_vote = pipeline.rover.vote
+    monkeypatch.setattr(pipeline.rover, "vote", lambda h, w, *a, **k: (seen.append(dict(w)), real_vote(h, w, *a, **k))[1])
+    crnn = _Crnn()
+    _use(monkeypatch, crnn, _Paddle())
+    opts = pipeline.RunOptions(engines=["paddle", "crnn"], bypass_cache=True)
+    assert crnn.state == "idle"
+    cold = pipeline.run_page(0, _page(), opts)
+    warm = pipeline.run_page(0, _page(), opts)
+    assert seen and all(w == config.V3_DEFAULT_WEIGHTS for w in seen)
+    assert cold.detector == warm.detector
+
+
+def test_SC_012_03_detection_cache_keeps_routing_modes_apart(monkeypatch, tmp_path):
+    def text(mode, cache):
+        opts = pipeline.RunOptions(engines=["paddle", "crnn"], detector="paddle", routing_mode=mode,
+                                   bypass_cache=cache is None)
+        return [ln.hypotheses["paddle"].text for ln in pipeline.run_page(0, _page(), opts, cache=cache).lines]
+
+    _use(monkeypatch, _Crnn(), _Paddle())
+    plain = {mode: text(mode, None) for mode in ("all", "cascade")}
+    assert plain["all"] != plain["cascade"]
+    for order in (("cascade", "all"), ("all", "cascade")):
+        cache = LocalScanCache(tmp_path / "-".join(order), enabled=True)
+        for mode in order:
+            assert text(mode, cache) == plain[mode], order
+
+
+def test_SC_012_05_paddle_failure_keeps_the_crnn_reading(monkeypatch):
+    crnn = _Crnn()
+    _use(monkeypatch, crnn, _Paddle(error=RuntimeError("predictor died")))
+    events = []
+    opts = pipeline.RunOptions(engines=["paddle", "crnn"], detector="paddle", routing_mode="cascade", bypass_cache=True)
+    res = pipeline.run_page(0, _page(), opts, lambda *e: events.append(e), cancel_check=lambda: None)
+    assert [ln.text for ln in res.lines] == ["alpha", "alpha"]
+    assert any(stage == "read:paddle" and status == "skip" for stage, status, _ in events)
+    assert callable(crnn.cancel_checks[0])   # SC-012-04: a cancel is seen between batches
+
+    _use(monkeypatch, _Crnn(), _Paddle(error=Cancelled()))
+    with pytest.raises(Cancelled):
+        pipeline.run_page(0, _page(), opts)
+
+
+def test_SC_012_04_cancel_stops_between_batches():
+    eng = crnn_mod.CRNNEngine()
+    eng.state, eng.granularity = "ready", "line"
+
+    def cancel():
+        raise Cancelled
+
+    ln = Line(0, (10, 20, 390, 55), [[10, 20], [390, 20], [390, 55], [10, 55]])
+    with pytest.raises(Cancelled):
+        eng.read(_prep(_page()), [ln], cancel_check=cancel)
+
+
+def test_SC_013_02_cascade_votes_with_the_writer_lexicon(monkeypatch):
+    seen = []
+    real_vote = pipeline.rover.vote
+    monkeypatch.setattr(pipeline.rover, "vote", lambda *a, **k: (seen.append(k["writer_lexicon"]), real_vote(*a, **k))[1])
+    _use(monkeypatch, _Crnn(), _Paddle())
+    for mode in ("all", "cascade"):
+        writer = WriterProfile()
+        writer.record_human_edit("x", "Quillworth")
+        opts = pipeline.RunOptions(engines=["paddle", "crnn"], detector="paddle", routing_mode=mode, bypass_cache=True)
+        pipeline.run_page(0, _page(), opts, session_lexicon=SessionLexiconCollector(), writer_profile=writer)
+    assert seen and all(lex == {"quillworth"} for lex in seen)
+
+
+def test_SC_012_01_single_line_shortcut_only_for_auto_and_line_mode(monkeypatch):
+    strip = np.full((80, 800), 255, dtype=np.uint8)
+    for x in range(20, 780, 40):
+        strip[26:54, x:x + 28] = 0
+
+    def detector_used(line_mode, detector):
+        crnn = _Crnn(line_mode)
+        crnn.ensure_loaded()
+        _use(monkeypatch, crnn, _Paddle())
+        return pipeline.detect_lines(_prep(strip), detector=detector)[1]
+
+    assert detector_used(True, "auto") == "single_line_fastpath"
+    assert detector_used(True, "paddle") == "Paddle det"
+    assert detector_used(False, "auto") == "Paddle det"   # v1 reads Paddle's word boxes

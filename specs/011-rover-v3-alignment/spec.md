@@ -15,6 +15,7 @@ Root causes: IAM spaced-punctuation mismatch vs detokenized GT/Paddle, legacy v1
 ### SC-011-01 Metadata-gated idempotent punctuation & contraction detokenizer (`CRNNEngine`)
 - Extract a shared, pure, idempotent token-level detokenizer (`backend/docdigitize/engines/textnorm.py`, reusing and hardening `paddle.py:glue_punctuation()` / `join_contractions()`) applied in `CRNNEngine._infer_line_with_alts()` when `self.granularity == "line"` and model metadata enables `spaced_punctuation` (default `True` when parsed semver major `< 4`, default `False` for major `>= 4` unless explicitly set in `reader.json`; never compare versions lexicographically).
 - Joins space-before closing punctuation (`.,;:!?)]}\u201d\u2019`), space-after opening punctuation (`([{\u201c\u2018`), spaced contractions (`"don ' t" → "don't"`, `"we ' ve" → "we've"`, `"can' t" → "can't"`), and balanced straight quotes (`"`/`'`), aligned with `eval/fetch_iam_lines.py:detokenize()`.
+- Glues only closing punctuation, quotes, `%` and `…` to the previous word. Other symbols (`&`, `+`, `=`, `/`, `*`, `<`, `>`, `|`, `$`, `#`) stay words of their own: `"Smith & Sons"`, `"a + b = c"`.
 - Preserves decimals (`3.14`), currency (`$1,000.50`), ratios/times (`12:30`), URLs/emails, ellipses (`...`), hyphens (`mid-way`), standalone dashes (`"yes --- no"` and `"a - b"` stay 3 tokens), possessive apostrophes (`Peasants'`), and Unicode NFC normalization.
 - Box merging invariant: union bbox across merged tokens; arithmetic mean of finite confidences across merged tokens (`None` if all `None`).
 - Idempotency invariant: `detokenize_tokens(detokenize_tokens(toks)) == detokenize_tokens(toks)`.
@@ -28,7 +29,9 @@ Root causes: IAM spaced-punctuation mismatch vs detokenized GT/Paddle, legacy v1
 ### SC-011-03 Model-capability-aware default weights (`config.py`, `api.py`, `pipeline.py`, `eval/run_eval.py`)
 - Keep `DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.59, "tesseract": 0.0, "easyocr": 0.0}` unchanged for v1 uppercase models (`case_aware=False`) and fresh clones.
 - Change `RunOptions.weights` to `dict[str, float] | None = None` and update `api.py:_options()` so omitted `"weights"` in `POST /api/runs` passes `None` instead of stamping `dict(DEFAULT_WEIGHTS)`.
-- Add `V3_DEFAULT_WEIGHTS` and `resolve_default_weights(crnn_engine)` selecting `V3_DEFAULT_WEIGHTS` when `opts.weights is None` and `crnn` is loaded with `case_aware=True` and `granularity="line"` (explicit caller-supplied `opts.weights` always win).
+- Add `V3_DEFAULT_WEIGHTS` and `resolve_default_weights(crnn_engine)` selecting `V3_DEFAULT_WEIGHTS` when `opts.weights is None` and `crnn` is loaded with `case_aware=True` and `granularity="line"` (explicit caller-supplied `opts.weights` always win; engines missing from a partial map take their default).
+- `run_page()` loads a requested CRNN before resolving weights and detector, so a run started before warm-up finishes behaves like a warm one.
+- The studio sends `weights` only after the reader moves a weight (`weights_custom`). Weights stored before that flag existed are dropped.
 - Values in `V3_DEFAULT_WEIGHTS` are determined strictly by grid search on the 50-line IAM dev half (never held-out 50).
 
 ### SC-011-04 Per-engine confidence calibration & beam-corroborated voting (`rover.py`, `eval/run_eval.py`)

@@ -79,13 +79,25 @@ def in_lexicon(k: str, lexicon: frozenset[str] | set[str]) -> bool:
     return bool(m) and (m.group(1) in lexicon or m.group(1) in ("don", "won", "can", "isn", "didn", "wasn"))
 
 
-def _lexicon_factor(k: str, lexicon: frozenset[str] | set[str], lexicon_bonus: float) -> float:
-    """Scaled lexicon multiplier: full bonus for 4+ char words, gentler for 2-3 char strings."""
-    if not lexicon or lexicon_bonus == 1.0:
+def _known_word(k: str, lexicon: frozenset[str] | set[str], writer_lexicon: frozenset[str] | set[str]) -> bool:
+    return k in writer_lexicon or in_lexicon(k, lexicon)
+
+
+def _lexicon_factor(
+    k: str,
+    lexicon: frozenset[str] | set[str],
+    lexicon_bonus: float,
+    writer_lexicon: frozenset[str] | set[str] = frozenset(),
+) -> float:
+    """Scaled lexicon multiplier: full bonus for 4+ char words, gentler for 2-3 char strings.
+
+    A word this writer is known to use counts the same as a dictionary word.
+    """
+    if not (lexicon or writer_lexicon) or lexicon_bonus == 1.0:
         return 1.0
     if " " in k:
-        return min(_lexicon_factor(p, lexicon, lexicon_bonus) for p in k.split())
-    if not in_lexicon(k, lexicon):
+        return min(_lexicon_factor(p, lexicon, lexicon_bonus, writer_lexicon) for p in k.split())
+    if not _known_word(k, lexicon, writer_lexicon):
         return 1.0
     n = len(k)
     if n >= 4:
@@ -355,7 +367,8 @@ def vote(
     (or a contraction of one) has its score multiplied by `lexicon_bonus` (scaled down for 2-3
     char strings, and skipped when digits or capitalized proper-noun candidates are competing).
     The bonus never applies against "no word here": it picks between spellings, it doesn't let
-    an engine insert a word.
+    an engine insert a word. Words in `writer_lexicon` get the same bonus, so a writer's own
+    vocabulary is not overridden by the dictionary and never costs a dictionary word its bonus.
     """
     live = {e: h for e, h in hyps.items() if weights.get(e, 1.0) > 0}
     if not live:
@@ -368,6 +381,7 @@ def vote(
         if beam_corrob_bonus > 1.0
         else frozenset()
     )
+    known_words = bool(lexicon) or bool(writer_lexicon)
     words: list[Word] = []
     for slot in slots:
         scores: dict[str, float] = defaultdict(float)
@@ -389,25 +403,21 @@ def vote(
             continue  # most of the vote mass says there is no word here
         mid_sentence = bool(words) and not words[-1].text.rstrip("\"'”’)]").endswith((".", "!", "?"))
         has_digit = any(any(c.isdigit() for c in c_k) for c_k in scores)
-        has_writer_word = bool(writer_lexicon) and any(
-            not any(c.isdigit() for c in c_k) and c_k in writer_lexicon for c_k in scores
-        )
         has_proper = any(
-            not all(in_lexicon(p, lexicon) for p in c_k.split())
+            not all(_known_word(p, lexicon, writer_lexicon) for p in c_k.split())
             and _is_proper_noun_candidate(backers[c_k], case_aware, mid_sentence, slot)
             for c_k in scores
-        ) if lexicon else False
+        ) if known_words else False
         use_lexicon = (
-            bool(lexicon)
+            known_words
             and len(scores) > 1
             and lexicon_bonus != 1.0
             and not has_digit
             and not has_proper
-            and not has_writer_word
         )
         boosted = {}
         for k, v in scores.items():
-            mult = _lexicon_factor(k, lexicon, lexicon_bonus) if use_lexicon else 1.0
+            mult = _lexicon_factor(k, lexicon, lexicon_bonus, writer_lexicon) if use_lexicon else 1.0
             if len(scores) > 1 and corrob_keys and k in corrob_keys:
                 # Only boost competing candidates corroborated by alternative beams (never unilateral insertions).
                 if "crnn" not in {e for e, _ in backers[k]}:

@@ -24,6 +24,7 @@ class Engine:
     label: ClassVar[str]
     case_aware: ClassVar[bool] = True   # False for the CRNN, which only knows capitals
     description: ClassVar[str] = ""
+    supports_cancel: ClassVar[bool] = False   # True when read() accepts a cancel_check callable
 
     def __init__(self) -> None:
         self.state = "idle"             # idle | loading | ready | unavailable

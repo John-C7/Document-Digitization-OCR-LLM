@@ -34,9 +34,10 @@ from .cache import (
     serialize_hypotheses,
     serialize_lines,
 )
-from .config import DEFAULT_WEIGHTS, resolve_default_weights, settings
+from .config import DEFAULT_WEIGHTS, effective_weights, settings
 from .errors import InputError
 from .imaging import ImageQualityReport, Prepared, PreprocessOptions, preprocess
+from .jobs import Cancelled
 from .layout import (
     DetectionReport,
     ProjectionFallbackDetector,
@@ -51,6 +52,10 @@ from .model import ConsensusLine, Hypothesis, Line, Token
 from .profiling import StageProfiler
 
 log = logging.getLogger("docdigitize.pipeline")
+
+# Part of every Tier 1 key. Raise it when detection or text handling (textnorm.py) changes what an
+# engine's stored result would look like, so results cached by older code are not reused.
+READ_VERSION = "2"
 
 Progress = Callable[[str, str, dict], None]   # (stage, status "start"|"done"|"skip", details)
 
@@ -148,14 +153,24 @@ def _try_onnx_db_detect(prep: Prepared) -> tuple[list[Line] | None, str | None]:
         return None, f"onnx_db_error:{type(ex).__name__}"
 
 
+def _is_line_mode(crnn: object | None) -> bool:
+    """True for a CRNN that reads whole, cased lines and so needs no word boxes from Paddle."""
+    return (
+        crnn is not None
+        and getattr(crnn, "granularity", "word") == "line"
+        and bool(getattr(crnn, "case_aware", False))
+    )
+
+
 def detect_lines(
     prep: Prepared,
     *,
     detector: str = "auto",
     detect_only: bool = False,
 ) -> tuple[list[Line], str]:
-    # SC-012-01: Single-line strip short-circuit before any 2D neural detector.
-    if detector in ("auto", "paddle", "htr", "htr_det", "onnx_db") and is_single_line_strip(prep):
+    # SC-012-01: Single-line strip short-circuit before any 2D neural detector. Only when the choice
+    # is ours, and never for the v1 word-mode CRNN, which reads the word boxes Paddle finds.
+    if detector == "auto" and _is_line_mode(engines.get("crnn")) and is_single_line_strip(prep):
         return [_single_line_strip_line(prep)], "single_line_fastpath"
 
     eff_detector = detector
@@ -209,12 +224,7 @@ def detect_lines(
     #   single_line_fastpath -> optional onnx_db -> projection -> htr_det -> paddle fallback.
     if eff_detector == "auto":
         crnn_auto = engines.get("crnn")
-        crnn_is_line_mode = (
-            crnn_auto is not None
-            and getattr(crnn_auto, "granularity", "word") == "line"
-            and bool(getattr(crnn_auto, "case_aware", False))
-        )
-        if crnn_is_line_mode:
+        if _is_line_mode(crnn_auto):
             cand_onnx, _err = _try_onnx_db_detect(prep)
             if cand_onnx is not None:
                 reason = validate_lines_fallback_reason(cand_onnx, w, h, prep.gray)
@@ -306,6 +316,7 @@ def _engine_fingerprint(eng: object, name: str) -> tuple[str, str, dict[str, Any
     engine_key = f"{name}:{version}"
     model_hash = str(getattr(eng, "model_hash", None) or getattr(eng, "model", "") or "")
     decode_opts: dict[str, Any] = {
+        "read_version": READ_VERSION,
         "case_aware": bool(getattr(eng, "case_aware", True)),
         "decoder": getattr(eng, "decoder", None),
         "beam_width": getattr(eng, "beam_width", None),
@@ -474,34 +485,40 @@ def run_page(
     timings["preprocess"] = (time.perf_counter() - t) * 1000
     progress("preprocess", "done", {"page": index, "ms": round(timings["preprocess"]), "skew_deg": prep.skew_deg})
 
+    # The CRNN's mode (whole lines or words) decides the default weights and the detector, and is
+    # only known once it has loaded.
+    _check()
+    crnn_eng = engines.get("crnn")
+    if (
+        crnn_eng is not None
+        and "crnn" in opts.engines
+        and ((opts.weights or {}).get("crnn", 1.0) > 0.0 or opts.run_zero_weight)
+    ):
+        crnn_eng.ensure_loaded()
+    use_detect_only = opts.routing_mode == "cascade" and _is_line_mode(crnn_eng)
+
+    def _detect_key() -> str:
+        return make_tier1_key(
+            _array_digest(prep.color),
+            {"detector": opts.detector, "preprocess": asdict(opts.preprocess)},
+            engine_name=f"detect:{opts.detector}",
+            model_artifact_sha256=_detector_model_sig(opts.detector),
+            decode_opts={"detect_only": use_detect_only, "read_version": READ_VERSION},
+        )
+
     _check()
     t = time.perf_counter()
     progress("detect", "start", {"page": index})
     det_cached = False
     with _profile_stage(profiler, "detect"):
-        det_key: str | None = None
         if active_cache is not None:
             _prepare_detector_for_sig(opts.detector)
-            det_key = make_tier1_key(
-                _array_digest(prep.color),
-                {"detector": opts.detector, "preprocess": asdict(opts.preprocess)},
-                engine_name=f"detect:{opts.detector}",
-                model_artifact_sha256=_detector_model_sig(opts.detector),
-                decode_opts={},
-            )
-            det_hit = active_cache.get_tier1(det_key, stats=page_stats)
+            det_hit = active_cache.get_tier1(_detect_key(), stats=page_stats)
             if det_hit is not None:
                 lines, detector = deserialize_lines(det_hit[0])
                 det_cached = True
         if not det_cached:
             t_det_call = time.perf_counter()
-            crnn_probe = engines.get("crnn")
-            use_detect_only = (
-                opts.routing_mode == "cascade"
-                and crnn_probe is not None
-                and getattr(crnn_probe, "granularity", "word") == "line"
-                and bool(getattr(crnn_probe, "case_aware", False))
-            )
             if use_detect_only:
                 lines, detector = (
                     detect_lines(prep, detect_only=True)
@@ -516,14 +533,7 @@ def run_page(
                 )
             det_call_ms = (time.perf_counter() - t_det_call) * 1000
             if active_cache is not None:
-                det_key = make_tier1_key(
-                    _array_digest(prep.color),
-                    {"detector": opts.detector, "preprocess": asdict(opts.preprocess)},
-                    engine_name=f"detect:{opts.detector}",
-                    model_artifact_sha256=_detector_model_sig(opts.detector),
-                    decode_opts={},
-                )
-                active_cache.put_tier1(det_key, serialize_lines(lines, detector), compute_ms=det_call_ms)
+                active_cache.put_tier1(_detect_key(), serialize_lines(lines, detector), compute_ms=det_call_ms)
         h, w = prep.gray.shape[:2]
         all_boxes = [line.box for line in lines]
         detection_report = validate_lines(lines, w, h, prep.gray)
@@ -545,11 +555,7 @@ def run_page(
     timings["detect"] = (time.perf_counter() - t) * 1000
     progress("detect", "done", {"page": index, "ms": round(timings["detect"]), "lines": len(lines), "detector": detector, "cached": det_cached})
 
-    eff_weights = (
-        dict(opts.weights)
-        if opts.weights is not None
-        else resolve_default_weights(engines.get("crnn"))
-    )
+    eff_weights = effective_weights(opts.weights, crnn_eng)
     wanted = []
     for e in dict.fromkeys(opts.engines):
         if not engines.get(e):
@@ -646,11 +652,12 @@ def run_page(
         missed_idxs = [i for i in range(len(lines)) if i not in tier2_hits]
         missed_lines = [lines[i] for i in missed_idxs] if tier2_hits else lines
         t_call = time.perf_counter()
+        read_kw = {"cancel_check": _check} if getattr(eng, "supports_cancel", False) else {}
         if use_stage_profiler and profiler is not None:
             with profiler.stage(f"read:{name}"):
-                raw_out = eng.read(prep, missed_lines)
+                raw_out = eng.read(prep, missed_lines, **read_kw)
         else:
-            raw_out = eng.read(prep, missed_lines)
+            raw_out = eng.read(prep, missed_lines, **read_kw)
         call_ms = (time.perf_counter() - t_call) * 1000
         ms = (time.perf_counter() - t0) * 1000
         _check()
@@ -754,14 +761,11 @@ def run_page(
                     page_stats.add(tier4_lexicon_boosts=1)
         return True
 
-    crnn_eng = engines.get("crnn")
     can_cascade = (
         opts.routing_mode == "cascade"
         and "crnn" in wanted
         and "paddle" in wanted
-        and crnn_eng is not None
-        and getattr(crnn_eng, "granularity", "word") == "line"
-        and bool(getattr(crnn_eng, "case_aware", False))
+        and _is_line_mode(crnn_eng)
         and bool(lines)
     )
     if can_cascade:
@@ -772,14 +776,11 @@ def run_page(
             hyps["crnn"] = crnn_out
             timings["read:crnn"] = crnn_ms
             lex_now = lexicon()
-            writer_lex_now = (
-                session_lexicon.lexicon()
-                if session_lexicon is not None and hasattr(session_lexicon, "lexicon")
-                else frozenset()
-            )
+            session_words = session_lexicon.lexicon() if session_lexicon is not None else frozenset()
+            accept_lex = writer_lex_now | session_words
             hard_idxs = [
                 i for i, (ln, ch) in enumerate(zip(lines, crnn_out))
-                if not _cascade_accept(ln, ch, lex_now, writer_lex_now)
+                if not _cascade_accept(ln, ch, lex_now, accept_lex)
             ]
             skipped = len(lines) - len(hard_idxs)
             timings["routed_htr_only"] = skipped
@@ -790,22 +791,31 @@ def run_page(
                 if paddle_eng is not None and paddle_eng.ensure_loaded():
                     t_p = time.perf_counter()
                     hard_lines = [lines[i] for i in hard_idxs]
-                    if hasattr(paddle_eng, "read_lines"):
-                        p_raw = paddle_eng.read_lines(prep, hard_lines)
-                    else:
-                        p_raw = paddle_eng.read(prep, hard_lines)
-                    p_ms = (time.perf_counter() - t_p) * 1000
-                    p_map = {
-                        hi: _nfc_hypothesis("paddle", p_raw[pos])
-                        for pos, hi in enumerate(hard_idxs)
-                        if pos < len(p_raw)
-                    }
-                    # NOTE (SC-012-05): Do NOT cache partial/skipped Paddle hypotheses under full-page Tier 1 key!
-                    hyps["paddle"] = [
-                        p_map[i] if i in p_map else Hypothesis("paddle", "", None, [])
-                        for i in range(len(lines))
-                    ]
-                    timings["read:paddle"] = p_ms
+                    p_raw: list[Hypothesis] | None = None
+                    try:
+                        if hasattr(paddle_eng, "read_lines"):
+                            p_raw = paddle_eng.read_lines(prep, hard_lines)
+                        else:
+                            p_raw = paddle_eng.read(prep, hard_lines)
+                    except Cancelled:
+                        raise
+                    except Exception as ex:
+                        # The CRNN has already read every line: keep the run, without Paddle's vote.
+                        log.exception("paddle failed on %d cascade lines; keeping the CRNN reading", len(hard_lines))
+                        progress("read:paddle", "skip", {"page": index, "reason": f"{type(ex).__name__}: {ex}"})
+                    _check()
+                    if p_raw is not None:
+                        p_map = {
+                            hi: _nfc_hypothesis("paddle", p_raw[pos])
+                            for pos, hi in enumerate(hard_idxs)
+                            if pos < len(p_raw)
+                        }
+                        # NOTE (SC-012-05): Do NOT cache partial/skipped Paddle hypotheses under full-page Tier 1 key!
+                        hyps["paddle"] = [
+                            p_map[i] if i in p_map else Hypothesis("paddle", "", None, [])
+                            for i in range(len(lines))
+                        ]
+                        timings["read:paddle"] = (time.perf_counter() - t_p) * 1000
             else:
                 # Every line accepted by HTR-only: skip Paddle rec entirely!
                 hyps["paddle"] = [Hypothesis("paddle", "", None, []) for _ in lines]
@@ -1013,7 +1023,10 @@ def run_page(
         if paired_total:
             active_writer.record_page_agreement(total_lines=paired_total, agreed_lines=paired_agreed)
         if active_writer.cache is not None:
-            active_writer.save()
+            try:
+                active_writer.save()
+            except Exception:  # learning is optional: it must not cost the user the page
+                log.exception("writer profile %s was not saved", active_writer.writer_id)
         page_stats.add(writer_profile_words=len(active_writer.lexicon()))
 
     page_tables: list[dict] = []

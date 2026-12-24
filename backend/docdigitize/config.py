@@ -65,6 +65,11 @@ def resolve_default_weights(crnn_engine=None) -> dict[str, float]:
     return dict(DEFAULT_WEIGHTS)
 
 
+def effective_weights(weights: dict[str, float] | None, crnn_engine=None) -> dict[str, float]:
+    """The caller's weights over the defaults for the loaded CRNN. Load the CRNN before calling."""
+    return {**resolve_default_weights(crnn_engine), **(weights or {})}
+
+
 @dataclass(frozen=True)
 class Settings:
     runs_dir: Path = field(default_factory=lambda: Path(_env("RUNS_DIR") or REPO / "backend" / ".runs"))

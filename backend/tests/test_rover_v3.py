@@ -159,3 +159,32 @@ def test_SC_011_05_coherence_reasons_or_risk_preserves_sc_002_04():
     )
     _, edits_oov = coherence.rescore_lines([line_oov], lexicon=lex, trigger_mode="reasons_or_risk")
     assert edits_oov == []
+
+
+def test_SC_013_02_writer_words_never_cost_a_dictionary_word_its_bonus():
+    lex = frozenset({"house"})
+    aware = {"paddle": True, "crnn": True}
+
+    def winner(paddle, crnn, writer):
+        hyps = {
+            "paddle": Hypothesis("paddle", paddle[0], paddle[1], [Token(*paddle)]),
+            "crnn": Hypothesis("crnn", crnn[0], crnn[1], [Token(*crnn)]),
+        }
+        words = rover.vote(hyps, config.V3_DEFAULT_WEIGHTS, aware, lex, 2.5, writer_lexicon=writer)
+        return " ".join(w.text for w in words)
+
+    # The dictionary bonus rescues "house"; learning "house" from this writer must not undo that.
+    assert winner(("house", 0.90), ("hovse", 0.95), frozenset()) == "house"
+    assert winner(("house", 0.90), ("hovse", 0.95), frozenset({"house"})) == "house"
+    # A name only this writer uses gets the same bonus against a misreading...
+    assert winner(("quill", 0.90), ("qvill", 0.95), frozenset()) == "qvill"
+    assert winner(("quill", 0.90), ("qvill", 0.95), frozenset({"quill"})) == "quill"
+    # ...and competes with a dictionary word on the engines' confidence alone.
+    assert winner(("house", 0.90), ("hoase", 0.95), frozenset({"hoase"})) == "hoase"
+
+
+def test_SC_011_03_partial_weights_fill_in_from_the_loaded_model():
+    v3 = types.SimpleNamespace(case_aware=True, granularity="line")
+    assert config.effective_weights({"tesseract": 0.3}, v3) == {**config.V3_DEFAULT_WEIGHTS, "tesseract": 0.3}
+    assert config.effective_weights(None, None) == config.DEFAULT_WEIGHTS
+    assert _options('{"weights": {"tesseract": 0.3}}').weights == {"tesseract": 0.3}

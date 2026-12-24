@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__, engines, find, metrics, review, search_index
-from .config import resolve_default_weights, settings
+from .config import effective_weights, settings
 from .engines import statuses as engine_statuses
 from .errors import InputError, NotFound
 from .imaging import encode
@@ -90,11 +90,7 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
         if p.cache_stats is not None:
             page_dict["cache_stats"] = p.cache_stats
         page_dicts.append(page_dict)
-    eff_weights = (
-        dict(opts.weights)
-        if opts.weights is not None
-        else resolve_default_weights(engines.get("crnn"))
-    )
+    eff_weights = effective_weights(opts.weights, engines.get("crnn"))
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
                   key=lambda e: -eff_weights.get(e, 1.0))

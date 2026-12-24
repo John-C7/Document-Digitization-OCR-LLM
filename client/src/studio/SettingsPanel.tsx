@@ -176,7 +176,11 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
                         : w.toFixed(2)
                     }
                     aria-label={`${label} weight`}
-                    onChange={(ev) => update((s) => ({ ...s, weights: { ...s.weights, [e]: Number(ev.target.value) } }))}
+                    onChange={(ev) => update((s) => ({
+                        ...s,
+                        weights: { ...s.weights, [e]: Number(ev.target.value) },
+                        weights_custom: true,
+                      }))}
                   />
                   <output htmlFor={`w-${e}`} className="weight-value num">
                     {w.toFixed(2)}

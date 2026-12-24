@@ -10,6 +10,9 @@ Existing Tier 1 (exact SHA-256) and Tier 2 (static boilerplate pHash/SSIM) cache
 ### SC-013-01 Strict writer/book scoping & privacy defaults (`cache.py`, `config.py`, `api.py`)
 - Ephemeral per-batch mode (default): in-memory `WriterProfile` scoped to `batch_id`, zero SQLite writes, zero cross-job leakage.
 - Named persistent mode (opt-in): activated only when caller supplies `writer_id` matching `^[A-Za-z0-9_-]{1,64}$`. Stored in SQLite WAL tables `tier4_writer_profiles` and `tier4_word_prototypes` inside `ocr_cache.db`.
+- Saving merges what was learned since the last load or save into the stored profile inside one transaction, so a run and a review of the same writer keep each other's changes.
+- A profile deleted while a run holds it stays deleted: the run goes on in memory only.
+- Profiles expire `OCR_CACHE_TTL_DAYS` after their last use (load or save), and their prototypes expire with them.
 - Respects `OCR_CACHE_ENABLED=false` and `_contains_secret()`.
 - Update all four hardcoded `("tier1_entries", "tier2_regions", "tier3_entries")` spots in `cache.py` (`_prune_expired_locked`, `_total_size_locked`, LRU eviction query, `clear()`) plus `size_bytes` accounting.
 - Management endpoints: `GET /api/cache/writers`, `DELETE /api/cache/writers/{writer_id}`, and `DELETE /api/cache` clears all tiers including Tier 4.
@@ -19,8 +22,8 @@ Existing Tier 1 (exact SHA-256) and Tier 2 (static boilerplate pHash/SSIM) cache
 ### SC-013-02 Dynamic `WriterLexicon`, bigrams & confusion memory (`cache.py`, `ctc.py`, `rover.py`, `coherence.py`)
 - Verified non-numeric words (`conf >= 0.92`, zero disagreement, `count >= 2`, OR human ReviewTab edit immediately), verified bigrams (`count >= 2`), and confusion pairs (`count >= 2`).
 - Exclude `_DATE_RE` / `_REF_CODE_RE` / `is_protected_numeric_token()` tokens from CTC beam bonuses and prototype rescue.
-- Wired into CTC prefix beam search (bounded soft bonus `writer_bonus`), ROVER voting (protects writer words from generic dictionary override), and `coherence.rescore_lines()`.
-- `api.py:review_run()` reads `writer_id` from `run["options"]`; updates text stats immediately and updates visual prototypes only when saved page image and clean word box exist.
+- Wired into CTC prefix beam search (bounded soft bonus `writer_bonus`), ROVER voting (a writer word gets the same bonus as a dictionary word, in `all` and `cascade` mode alike), and `coherence.rescore_lines()`.
+- `api.py:review_run()` reads `writer_id` from `run["options"]`; updates text stats immediately and updates visual prototypes only when saved page image and clean word box exist. A failure here is logged and never fails the saved review.
 
 ### SC-013-03 Bounded frequent-word prototype cache (`cache.py`)
 - Max `1,000` prototypes per `writer_id` (LRU + frequency retention, human-verified pinned longest).

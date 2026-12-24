@@ -44,6 +44,7 @@ def _is_punct_only_box(text: str, box: tuple[int, int, int, int]) -> bool:
 
 class CRNNEngine(Engine):
     name = "crnn"
+    supports_cancel = True   # read() takes a cancel_check and calls it between lines and batches
     label = "Custom CRNN-CTC"
     case_aware = False
     description = "Project CRNN-CTC word reader trained on IAM (best-path decoding)"
@@ -695,7 +696,11 @@ class CRNNEngine(Engine):
         batch_size: int | None = None,
         cancel_check=None,
     ) -> list[Hypothesis]:
-        """Width-bucketed batched line inference preserving exact per-line numerical parity."""
+        """Batched line inference over lines whose model input has exactly the same shape.
+
+        The network's attention, GroupNorm and squeeze-excite layers see the whole width and the
+        ONNX graph has no padding mask, so padding a line would change its reading (SC-012-04).
+        """
         if not lines:
             return []
         eff_batch = max(1, int(batch_size if batch_size is not None else getattr(settings, "crnn_batch_size", 8)))
@@ -721,67 +726,50 @@ class CRNNEngine(Engine):
                 )
             return [r for r in results if r is not None]
 
-        # Prepare transformed tensors and sort by width for minimal padding per bucket.
-        prepared_items: list[tuple[int, Line, np.ndarray, int]] = []
+        by_shape: dict[tuple[int, ...], list[tuple[int, Line, np.ndarray]]] = {}
         for idx, line in enumerate(lines):
             if cancel_check is not None:
                 cancel_check()
             crop = self._line_crop(page, line, all_boxes)
             if crop is None or crop.size == 0 or crop.ndim < 2 or crop.shape[0] <= _MIN_WORD_DIM or crop.shape[1] <= _MIN_WORD_DIM:
-                results[idx] = Hypothesis(self.name, "", None, [])
                 continue
             arr = self._call_transform(crop).astype(np.float32)
-            prepared_items.append((idx, line, arr, int(arr.shape[1])))
+            by_shape.setdefault(arr.shape, []).append((idx, line, arr))
 
-        prepared_items.sort(key=lambda item: item[3])
-        for start in range(0, len(prepared_items), eff_batch):
-            if cancel_check is not None:
-                cancel_check()
-            bucket = prepared_items[start : start + eff_batch]
-            if len(bucket) == 1:
-                idx, line, arr, _w = bucket[0]
-                probs = self._session.run(None, {"input": arr[None, None]})[0]
-                text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(probs, line.box)
-                results[idx] = Hypothesis(
-                    self.name, text, hyp_conf, tokens,
-                    alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
-                )
-                continue
-            max_h = max(int(item[2].shape[0]) for item in bucket)
-            max_w = max(item[3] for item in bucket)
-            # Align padded width up to multiple of 4 (CNN width stride)
-            pad_w = max_w + ((4 - max_w % 4) % 4)
-            # Pad with transformed background value (0.5 / white border matching transform()).
-            batch = np.zeros((len(bucket), 1, max_h, pad_w), dtype=np.float32)
-            for bi, (_idx, _line, arr, w) in enumerate(bucket):
-                h = int(arr.shape[0])
-                fill_val = float(arr[:, -1].mean()) if w > 0 else 0.0
-                if pad_w > w:
-                    batch[bi, 0, :h, w:] = fill_val
-                batch[bi, 0, :h, :w] = arr
-            probs_batch = self._session.run(None, {"input": batch})[0]
-            total_t_batch = max(1, int(probs_batch.shape[0]))
-            for bi, (idx, line, _arr, w) in enumerate(bucket):
-                # Slice valid timesteps proportional to unpadded width.
-                valid_t = max(1, min(total_t_batch, int(round(total_t_batch * (w / float(pad_w))))))
-                item_probs = probs_batch[:valid_t, bi : bi + 1, :]
-                text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(item_probs, line.box)
-                results[idx] = Hypothesis(
-                    self.name, text, hyp_conf, tokens,
-                    alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
-                )
+        for shape in sorted(by_shape):
+            same_shape = by_shape[shape]
+            for start in range(0, len(same_shape), eff_batch):
+                if cancel_check is not None:
+                    cancel_check()
+                chunk = same_shape[start : start + eff_batch]
+                batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
+                probs_batch = self._session.run(None, {"input": batch})[0]
+                for bi, (idx, line, _arr) in enumerate(chunk):
+                    text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(
+                        probs_batch[:, bi : bi + 1, :], line.box
+                    )
+                    results[idx] = Hypothesis(
+                        self.name, text, hyp_conf, tokens,
+                        alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
+                    )
 
         return [
             r if r is not None else Hypothesis(self.name, "", None, [])
             for r in results
         ]
 
-    def _read(self, prep: Prepared, lines: list[Line]) -> list[Hypothesis]:
+    def read(self, prep: Prepared, lines: list[Line], cancel_check=None) -> list[Hypothesis]:
+        with self._lock:
+            return self._read(prep, lines, cancel_check=cancel_check)
+
+    def _read(self, prep: Prepared, lines: list[Line], cancel_check=None) -> list[Hypothesis]:
         if self.granularity == "line":
-            return self._read_lines_batched(prep, lines)
+            return self._read_lines_batched(prep, lines, cancel_check=cancel_check)
         out = []
         page = prep.enhanced
         for line in lines:
+            if cancel_check is not None:
+                cancel_check()
             words_with_boxes = [(w, box) for seg in line.segments for w, box in seg["words"]]
             tokens = []
             word_alts: list[list[tuple[str, float]]] = []

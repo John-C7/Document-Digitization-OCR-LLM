@@ -788,8 +788,17 @@ class LocalScanCache:
         cutoff = now - (self.ttl_days * _SECONDS_PER_DAY)
         removed = 0
         for table, _pk in _ALL_TABLES:
+            if table.startswith("tier4_"):
+                continue
             cur = conn.execute(f"DELETE FROM {table} WHERE created_at < ?", (cutoff,))
             removed += max(0, cur.rowcount)
+        # A writer profile lives as long as it is used, and its word prototypes live as long as it does.
+        cur = conn.execute("DELETE FROM tier4_writer_profiles WHERE last_accessed_at < ?", (cutoff,))
+        removed += max(0, cur.rowcount)
+        cur = conn.execute(
+            "DELETE FROM tier4_word_prototypes WHERE writer_id NOT IN (SELECT writer_id FROM tier4_writer_profiles)"
+        )
+        removed += max(0, cur.rowcount)
         return removed
 
     def _total_size_locked(self, conn: sqlite3.Connection) -> tuple[int, int]:
@@ -1549,6 +1558,49 @@ class _WordPrototype:
     human_verified: bool
     last_accessed_at: float
 
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.word_text, self.embedding_space_id
+
+    @property
+    def keep_priority(self) -> tuple[int, int, float]:
+        """Lowest is evicted first: unverified, then rarely seen, then longest unused."""
+        return (1 if self.human_verified else 0, self.sample_count, self.last_accessed_at)
+
+
+@dataclass
+class _ProfileCounts:
+    """The parts of a writer profile that are merged, not overwritten, when it is saved."""
+
+    lex: Counter[str] = field(default_factory=Counter)
+    bigrams: Counter[tuple[str, str]] = field(default_factory=Counter)
+    confusions: Counter[tuple[str, str]] = field(default_factory=Counter)
+    human_words: set[str] = field(default_factory=set)
+    human_confusions: dict[str, str] = field(default_factory=dict)
+    pages_seen: int = 0
+    rolling_lines: list[tuple[int, int]] = field(default_factory=list)
+    tightened: bool = False
+    cooldown_pages: int = 0
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> _ProfileCounts:
+        def pairs(raw: str | None) -> Counter[tuple[str, str]]:
+            data = json.loads(raw or "{}")
+            return Counter({tuple(k.split("\t", 1)): int(v) for k, v in data.items() if "\t" in k})
+
+        roll = json.loads(row["rolling_stats_json"] or "{}")
+        return cls(
+            lex=Counter(json.loads(row["lexicon_json"] or "{}")),
+            bigrams=pairs(row["bigrams_json"]),
+            confusions=pairs(row["confusions_json"]),
+            human_words=set(roll.get("human_words") or []),
+            human_confusions=dict(roll.get("human_confusions") or {}),
+            pages_seen=int(roll.get("pages_seen", 0)),
+            rolling_lines=[(int(a), int(b)) for a, b in (roll.get("rolling_lines") or [])],
+            tightened=bool(roll.get("tightened", False)),
+            cooldown_pages=int(roll.get("cooldown_pages", 0)),
+        )
+
 
 class WriterProfile:
     """Tier-4 writer-adaptive lexicon, bigram, confusion, prototype & cascade profile.
@@ -1583,6 +1635,12 @@ class WriterProfile:
         self._rolling_lines: list[tuple[int, int]] = []  # (total_lines, agreed_lines)
         self._tightened: bool = False
         self._cooldown_pages: int = 0
+        # What the database held when this object last read or wrote it. save() adds only what is new
+        # since then, so two holders of one profile (a run and a review) keep each other's changes.
+        self._synced = _ProfileCounts()
+        self._new_pages: list[tuple[int, int]] = []
+        self._changed_protos: set[tuple[str, str]] = set()
+        self._row_created_at: float | None = None   # None: no stored row seen yet
 
     def _invalidate_mat_cache(self) -> None:
         self._mat_cache.clear()
@@ -1714,19 +1772,11 @@ class WriterProfile:
                     p.sample_count = n
                     p.human_verified = p.human_verified or bool(human_verified)
                     p.last_accessed_at = now
+                    self._changed_protos.add(p.key)
                     self._invalidate_mat_cache()
                     return True
             if len(self._prototypes) >= self.max_prototypes:
-                # Evict lowest-priority prototype: unverified first, then lowest (sample_count, last_accessed_at).
-                evict_idx = min(
-                    range(len(self._prototypes)),
-                    key=lambda idx: (
-                        1 if self._prototypes[idx].human_verified else 0,
-                        self._prototypes[idx].sample_count,
-                        self._prototypes[idx].last_accessed_at,
-                    ),
-                )
-                self._prototypes.pop(evict_idx)
+                self._prototypes.remove(min(self._prototypes, key=lambda p: p.keep_priority))
             proto_id = hashlib.sha256(f"{embedding_space_id}:{core}:{now:.6f}".encode()).hexdigest()[:16]
             self._prototypes.append(
                 _WordPrototype(
@@ -1741,6 +1791,7 @@ class WriterProfile:
                     last_accessed_at=now,
                 )
             )
+            self._changed_protos.add((core, embedding_space_id))
             self._invalidate_mat_cache()
             return True
 
@@ -1830,6 +1881,7 @@ class WriterProfile:
         page_rate = float(agreed_lines) / float(total_lines)
         with self._lock:
             self._pages_seen += 1
+            self._new_pages.append((int(total_lines), int(agreed_lines)))
             self._rolling_lines.append((int(total_lines), int(agreed_lines)))
             if len(self._rolling_lines) > 10:
                 self._rolling_lines = self._rolling_lines[-10:]
@@ -1859,31 +1911,89 @@ class WriterProfile:
         with self._lock:
             return self._tightened
 
+    def _merged_with(self, stored: _ProfileCounts) -> _ProfileCounts:
+        """``stored`` plus everything this object learned since it last synced."""
+        base = self._synced
+        out = _ProfileCounts(
+            lex=stored.lex + (self._lex_counts - base.lex),
+            bigrams=stored.bigrams + (self._bigram_counts - base.bigrams),
+            confusions=stored.confusions + (self._confusion_counts - base.confusions),
+            human_words=stored.human_words | (self._human_words - base.human_words),
+            human_confusions={
+                **stored.human_confusions,
+                **{k: v for k, v in self._human_confusions.items() if base.human_confusions.get(k) != v},
+            },
+            pages_seen=stored.pages_seen + len(self._new_pages),
+            rolling_lines=(stored.rolling_lines + self._new_pages)[-10:],
+            tightened=stored.tightened,
+            cooldown_pages=stored.cooldown_pages,
+        )
+        if self._new_pages:
+            out.tightened, out.cooldown_pages = self._tightened, self._cooldown_pages
+        return out
+
+    def _merged_prototypes(self, stored: list[_WordPrototype]) -> list[_WordPrototype]:
+        merged = {p.key: p for p in stored}
+        merged.update({p.key: p for p in self._prototypes if p.key in self._changed_protos})
+        kept = sorted(merged.values(), key=lambda p: p.keep_priority, reverse=True)
+        return kept[: self.max_prototypes]
+
+    def _adopt(self, counts: _ProfileCounts, protos: list[_WordPrototype], created_at: float | None) -> None:
+        """Take on the stored state and remember it as the point the next save() counts from."""
+        self._lex_counts = Counter(counts.lex)
+        self._bigram_counts = Counter(counts.bigrams)
+        self._confusion_counts = Counter(counts.confusions)
+        self._human_words = set(counts.human_words)
+        self._human_confusions = dict(counts.human_confusions)
+        self._pages_seen = counts.pages_seen
+        self._rolling_lines = list(counts.rolling_lines)
+        self._tightened = counts.tightened
+        self._cooldown_pages = counts.cooldown_pages
+        self._prototypes = list(protos)
+        self._synced = counts
+        self._new_pages = []
+        self._changed_protos = set()
+        self._row_created_at = created_at
+        self._invalidate_mat_cache()
+
     def save(self) -> None:
-        """Persist profile and prototypes to SQLite when persistent mode is enabled."""
-        if self.cache is None or not self.cache.enabled or self.writer_id is None:
+        """Merge what was learned since the last sync into SQLite when persistent mode is enabled.
+
+        A profile deleted (or deleted and started again) since then stays deleted: this object
+        detaches from the cache and keeps working in memory only.
+        """
+        cache = self.cache
+        if cache is None or not cache.enabled or self.writer_id is None:
             return
         now = time.time()
-        with self._lock:
-            lex_json = _canonical_json(dict(self._lex_counts))
-            bi_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in self._bigram_counts.items()})
-            conf_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in self._confusion_counts.items()})
-            roll_json = _canonical_json({
-                "pages_seen": self._pages_seen,
-                "rolling_lines": self._rolling_lines,
-                "tightened": self._tightened,
-                "cooldown_pages": self._cooldown_pages,
-                "human_words": sorted(self._human_words),
-                "human_confusions": self._human_confusions,
-            })
-            prof_size = len(lex_json) + len(bi_json) + len(conf_json) + len(roll_json)
-            protos = list(self._prototypes)
-        if _contains_secret({"lex": lex_json, "conf": conf_json}):
-            return
-        with self.cache._lock:
-            conn = self.cache._conn()
+        with cache._lock, self._lock:
+            conn = cache._conn()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                row, stored_protos = _read_profile_locked(conn, self.writer_id)
+                created_at = float(row["created_at"]) if row is not None else None
+                if self._row_created_at is not None and created_at != self._row_created_at:
+                    conn.execute("ROLLBACK")
+                    self.cache = None
+                    log.info("writer profile %s was deleted while in use; not saving it again", self.writer_id)
+                    return
+                counts = self._merged_with(_ProfileCounts.from_row(row) if row is not None else _ProfileCounts())
+                protos = self._merged_prototypes(stored_protos)
+                lex_json = _canonical_json(dict(counts.lex))
+                bi_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in counts.bigrams.items()})
+                conf_json = _canonical_json({f"{a}\t{b}": cnt for (a, b), cnt in counts.confusions.items()})
+                roll_json = _canonical_json({
+                    "pages_seen": counts.pages_seen,
+                    "rolling_lines": counts.rolling_lines,
+                    "tightened": counts.tightened,
+                    "cooldown_pages": counts.cooldown_pages,
+                    "human_words": sorted(counts.human_words),
+                    "human_confusions": counts.human_confusions,
+                })
+                if _contains_secret({"lex": lex_json, "conf": conf_json}):
+                    conn.execute("ROLLBACK")
+                    return
+                created_at = now if created_at is None else created_at
                 conn.execute(
                     """
                     INSERT INTO tier4_writer_profiles
@@ -1897,7 +2007,8 @@ class WriterProfile:
                         size_bytes = excluded.size_bytes,
                         last_accessed_at = excluded.last_accessed_at
                     """,
-                    (self.writer_id, lex_json, bi_json, conf_json, roll_json, prof_size, now, now),
+                    (self.writer_id, lex_json, bi_json, conf_json, roll_json,
+                     len(lex_json) + len(bi_json) + len(conf_json) + len(roll_json), created_at, now),
                 )
                 conn.execute("DELETE FROM tier4_word_prototypes WHERE writer_id = ?", (self.writer_id,))
                 for p in protos:
@@ -1926,7 +2037,7 @@ class WriterProfile:
                             float(p.last_accessed_at),
                         ),
                     )
-                self.cache._enforce_budget_locked(conn, now)
+                cache._enforce_budget_locked(conn, now)
                 conn.execute("COMMIT")
             except BaseException:
                 try:
@@ -1934,6 +2045,7 @@ class WriterProfile:
                 except sqlite3.Error:
                     pass
                 raise
+            self._adopt(counts, protos, created_at)
 
     @classmethod
     def load(cls, writer_id: str, cache: LocalScanCache | None) -> WriterProfile:
@@ -1941,44 +2053,42 @@ class WriterProfile:
         prof = cls(writer_id=wid, cache=cache)
         if wid is None or cache is None or not cache.enabled:
             return prof
+        now = time.time()
         with cache._lock:
             conn = cache._conn()
-            row = conn.execute(
-                "SELECT * FROM tier4_writer_profiles WHERE writer_id = ?", (wid,)
-            ).fetchone()
-            proto_rows = conn.execute(
-                "SELECT * FROM tier4_word_prototypes WHERE writer_id = ?", (wid,)
-            ).fetchall()
-        if row is not None:
-            prof._lex_counts = Counter(json.loads(row["lexicon_json"] or "{}"))
-            bi_raw = json.loads(row["bigrams_json"] or "{}")
-            prof._bigram_counts = Counter({
-                tuple(k.split("\t", 1)): int(v) for k, v in bi_raw.items() if "\t" in k
-            })
-            cf_raw = json.loads(row["confusions_json"] or "{}")
-            prof._confusion_counts = Counter({
-                tuple(k.split("\t", 1)): int(v) for k, v in cf_raw.items() if "\t" in k
-            })
-            roll = json.loads(row["rolling_stats_json"] or "{}")
-            prof._pages_seen = int(roll.get("pages_seen", 0))
-            prof._rolling_lines = [(int(a), int(b)) for a, b in (roll.get("rolling_lines") or [])]
-            prof._tightened = bool(roll.get("tightened", False))
-            prof._cooldown_pages = int(roll.get("cooldown_pages", 0))
-            prof._human_words = set(roll.get("human_words") or [])
-            prof._human_confusions = dict(roll.get("human_confusions") or {})
-        for pr in proto_rows:
-            arr = np.frombuffer(pr["centroid"], dtype=np.float32).copy()
-            prof._prototypes.append(
-                _WordPrototype(
-                    proto_id=str(pr["proto_id"]),
-                    word_text=str(pr["word_text"]),
-                    embedding_space_id=str(pr["embedding_space_id"]),
-                    centroid=arr,
-                    running_var=float(pr["running_var"]),
-                    aspect_ratio=float(pr["aspect_ratio"]),
-                    sample_count=int(pr["sample_count"]),
-                    human_verified=bool(pr["human_verified"]),
-                    last_accessed_at=float(pr["last_accessed_at"]),
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cache._prune_expired_locked(conn, now)
+                conn.execute(
+                    "UPDATE tier4_writer_profiles SET last_accessed_at = ? WHERE writer_id = ?", (now, wid)
                 )
-            )
+                row, protos = _read_profile_locked(conn, wid)
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        if row is not None:
+            prof._adopt(_ProfileCounts.from_row(row), protos, float(row["created_at"]))
         return prof
+
+
+def _read_profile_locked(conn: sqlite3.Connection, writer_id: str) -> tuple[sqlite3.Row | None, list[_WordPrototype]]:
+    row = conn.execute("SELECT * FROM tier4_writer_profiles WHERE writer_id = ?", (writer_id,)).fetchone()
+    protos = [
+        _WordPrototype(
+            proto_id=str(pr["proto_id"]),
+            word_text=str(pr["word_text"]),
+            embedding_space_id=str(pr["embedding_space_id"]),
+            centroid=np.frombuffer(pr["centroid"], dtype=np.float32).copy(),
+            running_var=float(pr["running_var"]),
+            aspect_ratio=float(pr["aspect_ratio"]),
+            sample_count=int(pr["sample_count"]),
+            human_verified=bool(pr["human_verified"]),
+            last_accessed_at=float(pr["last_accessed_at"]),
+        )
+        for pr in conn.execute("SELECT * FROM tier4_word_prototypes WHERE writer_id = ?", (writer_id,))
+    ]
+    return row, protos
