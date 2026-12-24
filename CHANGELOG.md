@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 1 review fixes - 2026-12-24
+
+### Fixed
+- **Review edits with a `writer_id` no longer return HTTP 500**, and the writer profile now learns from them.
+- **One OpenCV build:** `backend/pyproject.toml` drops the extra OpenCV wheels that easyocr and htr-pipeline pull in. In an existing environment run `uv sync --extra dev --reinstall-package opencv-contrib-python` once, because removing the old wheel deletes shared `cv2` files.
+- **Writer words no longer switch off the dictionary bonus** in ROVER; they get the same bonus.
+- **CRNN batches hold only lines of equal input shape**, so batching no longer changes a reading.
+- **Cascade mode:** votes with the writer's words, survives a Paddle failure and no longer shares cached detections with `all` mode.
+- **Cold start:** the CRNN loads before weights and detector are chosen. The studio sends weights only when they were changed; weights stored by older versions are dropped.
+- **Writer profiles:** concurrent saves merge, deleted profiles stay deleted, and expiry counts from the last use.
+- **Single-line shortcut** applies only to `detector="auto"` with a line-mode CRNN.
+- **Detokenizer** keeps `&`, `+`, `=`, `/` and similar symbols as separate words.
+
 ## [Unreleased] - HTR v3 (Conformer-CTC, Multi-Dataset Anti-Overfitting Pipeline, Prefix Beam Search & A100 Colab) - 2026-12-23
 
 ### Added

@@ -532,6 +532,28 @@ def _build_candidates_for_slot(
     return ordered[:max(1, max_candidates)]
 
 
+def _is_eligible_for_rescore(
+    w: Word,
+    *,
+    lock_threshold: float,
+    trigger_mode: str,
+    min_risk: float,
+) -> bool:
+    """Lock 1 eligibility check while keeping ``Word.conf`` and ``FLAG_BELOW = 0.6`` untouched."""
+    if w.conf >= lock_threshold:
+        return False
+    if w.flagged:
+        return True
+    if trigger_mode == "conf_only":
+        return False
+    reasons = set(w.flag_reasons or ())
+    if "engine_disagreement" in reasons or "suspicious_chars" in reasons:
+        return True
+    if "oov" in reasons and float(w.risk_score) >= min_risk:
+        return True
+    return False
+
+
 def rescore_lines(
     lines: list[ConsensusLine],
     *,
@@ -543,13 +565,19 @@ def rescore_lines(
     lexicon: frozenset[str] | None = None,
     session_lexicon: frozenset[str] | None = None,
     locked_words: set[tuple[int, int]] | None = None,
+    trigger_mode: str = "reasons_or_risk",
+    min_risk: float = 0.25,
+    writer_bigrams: frozenset[tuple[str, str]] | None = None,
+    writer_confusions: dict[str, str] | None = None,
 ) -> tuple[list[ConsensusLine], list[CoherenceEdit]]:
-    """Rescore flagged words on each line under strict locks and return copied lines + edits."""
+    """Rescore flagged/eligible words on each line under strict locks and return copied lines + edits."""
     if not lines:
         return [], []
     lex = lexicon if lexicon is not None else frozenset()
     sess_lex = session_lexicon if session_lexicon is not None else frozenset()
     locked = locked_words or set()
+    bigrams = writer_bigrams or frozenset()
+    confusions = writer_confusions or {}
     active_backend, kenlm_model, mlm_session = _resolve_backend(backend)
     ln10 = math.log(10.0)
 
@@ -570,8 +598,13 @@ def rescore_lines(
         line_tokens = [w.text for w in new_words]
 
         for wi, w in enumerate(new_words):
-            # Lock 1: unflagged or high-confidence lock.
-            if not w.flagged or w.conf >= lock_threshold:
+            # Lock 1: unflagged / ineligible or high-confidence lock.
+            if not _is_eligible_for_rescore(
+                w,
+                lock_threshold=lock_threshold,
+                trigger_mode=trigger_mode,
+                min_risk=min_risk,
+            ):
                 continue
             # Lock 5: human-review lock.
             if (line.id, wi) in locked:
@@ -589,6 +622,18 @@ def rescore_lines(
                 is_numeric_protected=numeric_protected,
                 is_proper_noun=proper_noun,
             )
+            # Inject writer-verified confusion target when numeric/proper-noun guards allow.
+            if not numeric_protected and confusions:
+                w_key = _norm_key(w.text)
+                corr = confusions.get(w_key)
+                if corr and corr != w_key and all(_norm_key(c.text) != corr for c in candidates):
+                    lead, _, trail = _split_edges(w.text)
+                    candidates.append(_Candidate(
+                        text=f"{lead}{_match_case(corr, w.text)}{trail}",
+                        reason="writer_confusion",
+                        source="engine_vote",
+                        ocr_score=candidates[0].ocr_score - 0.08,
+                    ))
 
             # Lock 2 & 3 enforcement: if no alternate survived protection filtering, skip.
             if len(candidates) <= 1:
@@ -624,6 +669,15 @@ def rescore_lines(
                         )
                         for cand in candidates
                     ]
+            if bigrams:
+                prev_k = _norm_key(prev_word) if prev_word else ""
+                next_k = _norm_key(next_word) if next_word else ""
+                for ci, cand in enumerate(candidates):
+                    ck = _norm_key(cand.text)
+                    if prev_k and (prev_k, ck) in bigrams:
+                        lm_scores[ci] += 0.45
+                    if next_k and (ck, next_k) in bigrams:
+                        lm_scores[ci] += 0.30
 
             totals = [cand.ocr_score + lam * lm_s for cand, lm_s in zip(candidates, lm_scores)]
             current_total = totals[0]

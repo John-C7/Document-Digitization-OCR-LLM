@@ -604,8 +604,17 @@ def _paper_median(img: np.ndarray, roi: np.ndarray | None = None) -> float | tup
     return tuple(float(v) for v in np.median(sample, axis=0))
 
 
-def crop_quad(img: np.ndarray, quad: np.ndarray, pad: int = 6) -> np.ndarray:
+def crop_quad(
+    img: np.ndarray,
+    quad: np.ndarray,
+    pad: int = 6,
+    *,
+    pad_x: int | None = None,
+    pad_y: int | None = None,
+) -> np.ndarray:
     """Crop a (possibly slanted) text region to an upright strip using its minimum-area rectangle."""
+    px = max(0, int(pad if pad_x is None else pad_x))
+    py = max(0, int(pad if pad_y is None else pad_y))
     quad_f = quad.astype(np.float32)
     rect = cv2.minAreaRect(quad_f)
     (cx, cy), (w, h), angle = rect
@@ -618,16 +627,16 @@ def crop_quad(img: np.ndarray, quad: np.ndarray, pad: int = 6) -> np.ndarray:
         angle += 90
         w, h = h, w
     if abs(angle) < 0.5:  # axis-aligned: a plain slice is sharper than a warp
-        x0, y0 = int(max(0, cx - w / 2 - pad)), int(max(0, cy - h / 2 - pad))
-        x1, y1 = int(min(img.shape[1], cx + w / 2 + pad)), int(min(img.shape[0], cy + h / 2 + pad))
+        x0, y0 = int(max(0, cx - w / 2 - px)), int(max(0, cy - h / 2 - py))
+        x1, y1 = int(min(img.shape[1], cx + w / 2 + px)), int(min(img.shape[0], cy + h / 2 + py))
         return img[y0:y1, x0:x1].copy()
-    bx0 = int(max(0, np.floor(quad_f[:, 0].min()) - pad))
-    by0 = int(max(0, np.floor(quad_f[:, 1].min()) - pad))
-    bx1 = int(min(img.shape[1], np.ceil(quad_f[:, 0].max()) + pad))
-    by1 = int(min(img.shape[0], np.ceil(quad_f[:, 1].max()) + pad))
+    bx0 = int(max(0, np.floor(quad_f[:, 0].min()) - px))
+    by0 = int(max(0, np.floor(quad_f[:, 1].min()) - py))
+    bx1 = int(min(img.shape[1], np.ceil(quad_f[:, 0].max()) + px))
+    by1 = int(min(img.shape[0], np.ceil(quad_f[:, 1].max()) + py))
     fill = _paper_median(img, img[by0:by1, bx0:bx1])
-    out_w = max(1, int(round(w + 2 * pad)))
-    out_h = max(1, int(round(h + 2 * pad)))
+    out_w = max(1, int(round(w + 2 * px)))
+    out_h = max(1, int(round(h + 2 * py)))
     m = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
     m[0, 2] += out_w / 2 - cx
     m[1, 2] += out_h / 2 - cy

@@ -24,6 +24,7 @@ class Engine:
     label: ClassVar[str]
     case_aware: ClassVar[bool] = True   # False for the CRNN, which only knows capitals
     description: ClassVar[str] = ""
+    supports_cancel: ClassVar[bool] = False   # True when read() accepts a cancel_check callable
 
     def __init__(self) -> None:
         self.state = "idle"             # idle | loading | ready | unavailable
@@ -31,7 +32,7 @@ class Engine:
         self.version = ""
         self.model = ""
         self.load_ms = 0.0
-        self._lock = threading.Lock()   # models aren't guaranteed thread-safe: one call at a time
+        self._lock = threading.RLock()  # reentrant: read() calls _read(), which may call read_lines()/_reread_in_chunks()
 
     def ensure_loaded(self) -> bool:
         with self._lock:

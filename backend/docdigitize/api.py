@@ -14,6 +14,7 @@ The built studio (client/dist) is served at / when present, so `make serve` is o
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import queue
@@ -42,8 +43,8 @@ from . import (
     security,
     vlm,
 )
-from .cache import SessionLexiconCollector, get_cache
-from .config import DEFAULT_WEIGHTS, settings
+from .cache import SessionLexiconCollector, WriterProfile, classical_word_descriptor, get_cache, validate_writer_id
+from .config import DEFAULT_WEIGHTS, resolve_default_weights, settings
 from .correct import PRESETS, CorrectionRequest, correct
 from .errors import InputError, NotFound
 from .imaging import PreprocessOptions, decode
@@ -116,7 +117,7 @@ async def _not_found(_: Request, ex: NotFound):
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok", "version": __version__, "engines": engines.statuses(),
-            "default_weights": DEFAULT_WEIGHTS, "presets": list(PRESETS),
+            "default_weights": resolve_default_weights(engines.get("crnn")), "presets": list(PRESETS),
             "llm": {"provider": settings.llm_provider, "gemini_key_configured": bool(settings.gemini_api_key),
                     "gemini_model": settings.gemini_model, "openai_base_url": settings.openai_base_url,
                     "openai_model": settings.openai_model or None},
@@ -164,15 +165,17 @@ def _options(raw: str | None) -> RunOptions:
         raise InputError("binarization must be sauvola or otsu")
     raw_weights = o.get("weights")
     if raw_weights is None:
-        raw_weights = {}
+        weights: dict[str, float] | None = None
     elif not isinstance(raw_weights, dict):
         raise InputError("weights must be a JSON object")
-    weights = dict(DEFAULT_WEIGHTS)
-    for k, v in raw_weights.items():
-        if k in weights:
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 5:
-                raise InputError(f"weight for {k} must be a number from 0 to 5")
-            weights[k] = float(v)
+    else:
+        # Only what the caller sent: the rest is filled in once the CRNN has loaded (SC-011-03).
+        weights = {}
+        for k, v in raw_weights.items():
+            if k in DEFAULT_WEIGHTS:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 5:
+                    raise InputError(f"weight for {k} must be a number from 0 to 5")
+                weights[k] = float(v)
     raw_engines = o.get("engines")
     if raw_engines is None:
         engine_list = list(DEFAULT_WEIGHTS)
@@ -184,8 +187,11 @@ def _options(raw: str | None) -> RunOptions:
     if not chosen:
         raise InputError("Pick at least one engine.")
     detector = o.get("detector", "auto")
-    if detector not in ("auto", "paddle", "htr", "projection"):
-        raise InputError("detector must be auto, paddle, htr, or projection")
+    if detector not in ("auto", "paddle", "htr", "projection", "onnx_db", "htr_det"):
+        raise InputError("detector must be auto, paddle, htr, htr_det, onnx_db, or projection")
+    routing_mode = o.get("routing_mode", "all")
+    if routing_mode not in ("all", "cascade"):
+        raise InputError("routing_mode must be all or cascade")
     crop_pad = o.get("crop_pad", 4)
     if isinstance(crop_pad, bool) or not isinstance(crop_pad, int) or not 0 <= crop_pad <= 64:
         raise InputError("crop_pad must be an integer from 0 to 64")
@@ -211,12 +217,20 @@ def _options(raw: str | None) -> RunOptions:
         or not 0 <= multiview_retry_below <= 1
     ):
         raise InputError("multiview_retry_below must be a number from 0 to 1")
+    bypass_cache = bool(o.get("bypass_cache", False))
+    raw_writer_id = o.get("writer_id")
+    writer_id: str | None = None
+    if raw_writer_id is not None and str(raw_writer_id).strip() != "":
+        writer_id = validate_writer_id(str(raw_writer_id))
+        if writer_id is None:
+            raise InputError("writer_id must be 1-64 chars of letters, digits, '_' or '-'")
     return RunOptions(preprocess=PreprocessOptions(deskew=bool(pre.get("deskew", True)),
                                                    normalize_illumination=bool(pre.get("normalize_illumination", True)),
                                                    binarization=pre.get("binarization", "sauvola")),
                       engines=chosen, weights=weights,
                       run_zero_weight=bool(o.get("run_zero_weight", False)),
                       detector=detector,
+                      routing_mode=routing_mode,
                       crop_pad=crop_pad,
                       analyze_structure=bool(o.get("analyze_structure", True)),
                       detect_tables=bool(o.get("detect_tables", False)),
@@ -228,7 +242,8 @@ def _options(raw: str | None) -> RunOptions:
                       coherence_lock_threshold=float(coherence_lock_threshold),
                       coherence_min_delta=float(coherence_min_delta),
                       multiview_retry_below=float(multiview_retry_below) if multiview_retry_below is not None else None,
-                      bypass_cache=bool(o.get("bypass_cache", False)))
+                      bypass_cache=bypass_cache,
+                      writer_id=writer_id)
 
 
 @app.post("/api/runs")
@@ -286,8 +301,13 @@ async def create_run(request: Request, stream: bool = False, file: UploadFile | 
             t = time.perf_counter()
             emit("queued", "done", {"pages": len(pages_bgr)})
             sess_lex = SessionLexiconCollector()
+            wp = (
+                WriterProfile.load(opts.writer_id, get_cache())
+                if opts.writer_id and not opts.bypass_cache
+                else WriterProfile()
+            )
             pages = [
-                run_page(i, img, opts, emit, cancel_check=job.check, session_lexicon=sess_lex)
+                run_page(i, img, opts, emit, cancel_check=job.check, session_lexicon=sess_lex, writer_profile=wp)
                 for i, img in enumerate(pages_bgr)
             ]
             job.check()
@@ -643,12 +663,66 @@ class ReviewBody(BaseModel):
     ops: list[ReviewOp] = Field(..., min_length=1, max_length=5000)
 
 
+def _learn_from_review(run_id: str, run: dict, ops: list[ReviewOp]) -> None:
+    """SC-013-02: update the named persistent WriterProfile from human-verified edits."""
+    options = run.get("options") or {}
+    wid = validate_writer_id(options.get("writer_id"))
+    edits = [op for op in ops if op.action == "edit" and op.text]
+    if not wid or options.get("bypass_cache") or not edits:
+        return
+    cache_obj = get_cache()
+    if not cache_obj.enabled:
+        return
+    wp = WriterProfile.load(wid, cache_obj)
+    words = {
+        (int(p["index"]), int(ln["id"]), wi): w
+        for p in run.get("pages") or []
+        for ln in p.get("lines") or []
+        for wi, w in enumerate(ln.get("words") or [])
+    }
+    for op in edits:
+        word = words.get((op.page, op.line, op.word))
+        if word is None:
+            continue
+        wp.record_human_edit(str(word.get("text") or ""), op.text)
+        box = word.get("box")
+        if not box or len(box) != 4:
+            continue
+        # Visual prototype update only when saved page image and clean word box exist.
+        try:
+            import cv2
+
+            img_path = runs.page_image(run_id, op.page, "enhanced")
+            page_img = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+            if page_img is None:
+                continue
+            x0, y0, x1, y1 = (int(v) for v in box)
+            crop = page_img[max(0, y0):min(page_img.shape[0], y1), max(0, x0):min(page_img.shape[1], x1)]
+            if crop.size > 0 and crop.shape[1] >= 20 and crop.shape[0] >= 8:
+                wp.add_prototype(
+                    op.text,
+                    classical_word_descriptor(crop),
+                    aspect_ratio=crop.shape[1] / max(1.0, float(crop.shape[0])),
+                    conf=1.0,
+                    human_verified=True,
+                )
+        except Exception as ex:
+            log.warning("run %s: no word prototype from page %d line %d word %d: %s",
+                        run_id, op.page, op.line, op.word, ex)
+    wp.save()
+
+
 @app.post("/api/runs/{run_id}/review")
 def review_run(run_id: str, body: ReviewBody) -> dict:
     run = runs.load(run_id)
     review.apply(run, [op.model_dump() for op in body.ops])   # checks every op before changing anything
     runs.rescore(run)
     runs.save(run)
+    # Learning from the edit is optional: the review is already saved, so a failure here is only logged.
+    try:
+        _learn_from_review(run_id, run, body.ops)
+    except Exception:
+        log.exception("run %s: the writer profile was not updated from the review", run_id)
     return run
 
 
@@ -727,6 +801,11 @@ def run_scripts(run_id: str) -> dict:
     )
 
 
+_BATCH_WRITER_PROFILE: contextvars.ContextVar[WriterProfile | None] = contextvars.ContextVar(
+    "_BATCH_WRITER_PROFILE", default=None
+)
+
+
 def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check) -> str:
     opts = _options(json.dumps(raw_opts) if raw_opts else None)
     pages_bgr = decode(
@@ -751,6 +830,13 @@ def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check
             job.state = "running"
         t = time.perf_counter()
         sess_lex = SessionLexiconCollector()
+        wp = _BATCH_WRITER_PROFILE.get()
+        if wp is None:
+            wp = (
+                WriterProfile.load(opts.writer_id, get_cache())
+                if opts.writer_id and not opts.bypass_cache
+                else WriterProfile()
+            )
         pages = [
             run_page(
                 i,
@@ -759,6 +845,7 @@ def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check
                 job.progress,
                 cancel_check=lambda: (cancel_check(), job.check()),
                 session_lexicon=sess_lex,
+                writer_profile=wp,
             )
             for i, img in enumerate(pages_bgr)
         ]
@@ -817,11 +904,25 @@ async def create_batch(
         payloads.append((safe_name, data))
     store = _batch_store()
     bjob = store.create_batch(payloads, options=opts_dict, dedupe=dedupe)
+    parsed_opts = _options(json.dumps(opts_dict) if opts_dict else None)
+    shared_wp = (
+        WriterProfile.load(parsed_opts.writer_id, get_cache())
+        if parsed_opts.writer_id and not parsed_opts.bypass_cache
+        else WriterProfile()
+    )
+
+    def _batch_processor(fn: str, dt: bytes, ro: dict, cc) -> str:
+        tok = _BATCH_WRITER_PROFILE.set(shared_wp)
+        try:
+            return _process_batch_file(fn, dt, ro, cc)
+        finally:
+            _BATCH_WRITER_PROFILE.reset(tok)
+
     cancel_ev = store.reserve_run(bjob.batch_id)
     try:
         threading.Thread(
             target=store.run_batch,
-            args=(bjob.batch_id, _process_batch_file),
+            args=(bjob.batch_id, _batch_processor),
             kwargs={"reserved_event": cancel_ev},
             daemon=True,
         ).start()
@@ -913,6 +1014,20 @@ def export_run(run_id: str, fmt: str):
 @app.get("/api/cache/stats")
 def cache_stats() -> dict:
     return get_cache().stats()
+
+
+@app.get("/api/cache/writers")
+def list_cache_writers() -> list[dict]:
+    return get_cache().list_writers()
+
+
+@app.delete("/api/cache/writers/{writer_id}")
+def delete_cache_writer(writer_id: str) -> dict:
+    wid = validate_writer_id(writer_id)
+    if wid is None:
+        raise InputError("Invalid writer_id.")
+    removed = get_cache().delete_writer(wid)
+    return {"deleted": removed, "writer_id": wid}
 
 
 @app.delete("/api/cache")

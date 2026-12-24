@@ -10,7 +10,7 @@ import type {
   ReviewOp,
   Run,
   RunEvent,
-  RunOptions,
+  RunRequestOptions,
   RunSummary,
   Sample,
   ScriptAnalysis,
@@ -131,7 +131,7 @@ export type ExportFormat = 'txt' | 'md' | 'json' | 'alto' | 'page' | 'pdf' | 'cs
 export interface RunInput {
   file?: File;
   sampleId?: string;
-  options: RunOptions;
+  options: RunRequestOptions;
   groundTruth?: string;
 }
 

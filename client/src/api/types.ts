@@ -21,6 +21,9 @@ export interface Health {
             require_cloud_consent?: boolean; max_ocr_workers?: number };
 }
 
+/** What a run request sends. Without `weights` the backend uses the defaults for the CRNN it loaded. */
+export type RunRequestOptions = Omit<RunOptions, 'weights'> & Partial<Pick<RunOptions, 'weights'>>;
+
 export interface Sample { id: string; title: string; description: string; image_url: string; ground_truth: string | null }
 
 export interface RunOptions {
@@ -28,7 +31,8 @@ export interface RunOptions {
   engines: EngineName[];
   weights: Partial<Record<EngineName, number>>; // 0..5; 0 = skipped unless run_zero_weight is true
   run_zero_weight?: boolean;
-  detector?: 'auto' | 'paddle' | 'htr' | 'projection';
+  detector?: 'auto' | 'paddle' | 'htr' | 'htr_det' | 'onnx_db' | 'projection';
+  routing_mode?: 'all' | 'cascade';
   crop_pad?: number;
   analyze_structure?: boolean;
   detect_tables?: boolean;
@@ -41,6 +45,7 @@ export interface RunOptions {
   coherence_min_delta?: number;
   multiview_retry_below?: number | null;
   bypass_cache?: boolean;
+  writer_id?: string | null;
 }
 
 export interface CacheStats {
@@ -50,6 +55,12 @@ export interface CacheStats {
   tier2_rejects: number;
   tier3_hits: number;
   tier3_misses: number;
+  tier4_lexicon_boosts?: number;
+  tier4_proto_hits?: number;
+  tier4_proto_rejects?: number;
+  tier4_cascade_skips?: number;
+  tier4_saved_ms?: number;
+  writer_profile_words?: number;
   saved_ms: number;
 }
 

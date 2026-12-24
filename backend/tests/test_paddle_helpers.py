@@ -169,3 +169,13 @@ def test_paddle_load_forwards_optional_cpu_and_det_limit_settings(monkeypatch):
     assert "cpu_threads" not in captured
 
 
+
+
+def test_SC_011_01_symbols_between_words_stay_words():
+    from docdigitize.engines.textnorm import detokenize_text
+
+    for text in ("Smith & Sons", "a + b = c", "the / a", "x * y", "a < b > c", "paid $ 5", "& Sons", "a | b"):
+        assert detokenize_text(text) == text
+        assert [w for w, _ in glue_punctuation([(w, None) for w in text.split()])] == text.split()
+    assert detokenize_text("50 % of ( Smith & Sons ) , he said .") == "50% of (Smith & Sons), he said."
+    assert detokenize_text('" wait \u2026 "') == '"wait\u2026"'

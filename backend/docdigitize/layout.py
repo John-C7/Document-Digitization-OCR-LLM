@@ -181,6 +181,33 @@ def group_lines(segments: list[dict], *, max_gap_heights: float = 4.0) -> list[L
             groups.append([seg])
         else:
             best.append(seg)
+    # Post-pass: merge line groups that ended up on the exact same baseline because an earlier
+    # word sat across a wide gap (e.g. "and [applies] the following").
+    if len(groups) >= 2:
+        def _gbox(g: list[dict]) -> Box:
+            return (
+                min(s["box"][0] for s in g),
+                min(s["box"][1] for s in g),
+                max(s["box"][2] for s in g),
+                max(s["box"][3] for s in g),
+            )
+        merged_any = True
+        while merged_any and len(groups) >= 2:
+            merged_any = False
+            for i in range(len(groups)):
+                bi = _gbox(groups[i])
+                hi = max(1, bi[3] - bi[1])
+                for j in range(i + 1, len(groups)):
+                    bj = _gbox(groups[j])
+                    hj = max(1, bj[3] - bj[1])
+                    gap = max(bj[0] - bi[2], bi[0] - bj[2])
+                    if gap < max_gap_heights * max(hi, hj) and _can_merge_vertical(bi, bj):
+                        groups[i].extend(groups[j])
+                        del groups[j]
+                        merged_any = True
+                        break
+                if merged_any:
+                    break
     lines = []
     for g in groups:
         g.sort(key=lambda s: s["box"][0])
@@ -384,6 +411,39 @@ class ProjectionFallbackDetector:
 
         if not boxes:
             return []
+        # Re-merge vertically adjacent thin slivers (e.g. split ascenders/descenders on short final lines)
+        # when their combined height stays within a single normal line height.
+        boxes.sort(key=lambda b: (b[1], b[0]))
+        if len(boxes) >= 3:
+            heights = sorted(max(1, b[3] - b[1]) for b in boxes)
+            med_h = float(heights[len(heights) // 2])
+            if med_h >= 24.0:
+                remerged: list[Box] = []
+                for b in boxes:
+                    bh = b[3] - b[1]
+                    if remerged:
+                        prev = remerged[-1]
+                        ph = prev[3] - prev[1]
+                        gap_y = b[1] - prev[3]
+                        comb_h = max(prev[3], b[3]) - min(prev[1], b[1])
+                        h_overlap = min(prev[2], b[2]) - max(prev[0], b[0]) > 0 or (
+                            min(abs(b[0] - prev[2]), abs(prev[0] - b[2])) <= med_h
+                        )
+                        if (
+                            (bh < 0.55 * med_h or ph < 0.55 * med_h)
+                            and gap_y <= 0.35 * med_h
+                            and comb_h <= 1.25 * med_h
+                            and h_overlap
+                        ):
+                            remerged[-1] = (
+                                min(prev[0], b[0]),
+                                min(prev[1], b[1]),
+                                max(prev[2], b[2]),
+                                max(prev[3], b[3]),
+                            )
+                            continue
+                    remerged.append(b)
+                boxes = remerged
         return group_lines(segments_from_boxes(boxes), max_gap_heights=self.column_gap_heights)
 
 
@@ -602,8 +662,139 @@ def validate_lines(
     )
 
 
-def safe_crop_box(box: Box, all_boxes: list[Box], page_w: int, page_h: int, pad: int = 4) -> Box:
-    """Expand `box` by `pad` px while clamping to page bounds and neighbor midpoints.
+def _count_horizontal_bands(ink_slice: np.ndarray, *, min_band_px: int = 4, min_gap_px: int = 6) -> int:
+    """Count distinct horizontal ink bands inside a binary ink slice."""
+    if ink_slice.size == 0:
+        return 0
+    h, w = ink_slice.shape[:2]
+    row_sum = ink_slice.sum(axis=1)
+    row_thresh = max(1, int(0.005 * w))
+    active = row_sum >= row_thresh
+    bands: list[tuple[int, int]] = []
+    start: int | None = None
+    for y, on in enumerate(active):
+        if on and start is None:
+            start = y
+        elif not on and start is not None:
+            if y - start >= min_band_px:
+                if bands and start - bands[-1][1] < min_gap_px:
+                    bands[-1] = (bands[-1][0], y)
+                else:
+                    bands.append((start, y))
+            start = None
+    if start is not None and h - start >= min_band_px:
+        if bands and start - bands[-1][1] < min_gap_px:
+            bands[-1] = (bands[-1][0], h)
+        else:
+            bands.append((start, h))
+    return len(bands)
+
+
+def is_single_line_strip(
+    prep: Prepared,
+    *,
+    min_aspect: float = 3.5,
+    max_height: int = 240,
+    min_ink_frac: float = 0.001,
+) -> bool:
+    """Return True only when the page is clearly a single cropped text line.
+
+    Checks aspect ratio, height bound, and **multi-slice** horizontal ink projection
+    (full width + left/mid/right thirds) so skewed 2-line banners whose global projection
+    smears into one band are rejected and sent to the 2D detector.
+    """
+    gray = prep.gray
+    if gray is None or gray.size == 0 or gray.ndim != 2:
+        return False
+    h, w = gray.shape[:2]
+    if h <= 4 or w <= 4 or h > max_height:
+        return False
+    if (w / float(h)) < min_aspect:
+        return False
+    if float(gray.std()) < 2.0:
+        return False
+    _, mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    ink = (mask > 0).astype(np.uint8)
+    if float(ink.mean()) < min_ink_frac:
+        return False
+    if _count_horizontal_bands(ink) != 1:
+        return False
+    t1 = w // 3
+    t2 = (2 * w) // 3
+    slices = (ink[:, :t1], ink[:, t1:t2], ink[:, t2:])
+    inked_slices = 0
+    for sl in slices:
+        if sl.size == 0 or float(sl.mean()) < min_ink_frac * 0.5:
+            continue
+        inked_slices += 1
+        if _count_horizontal_bands(sl) > 1:
+            return False
+    return inked_slices >= 1
+
+
+def validate_lines_fallback_reason(
+    lines: list[Line],
+    page_w: int,
+    page_h: int,
+    gray: np.ndarray | None = None,
+    *,
+    min_ink_coverage: float = 0.55,
+) -> str | None:
+    """Return a fallback reason if fast-detector lines look unreliable, else None."""
+    if not lines:
+        if gray is not None and gray.size > 0 and float(gray.std()) >= 2.0:
+            _, mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            if float(mask.mean()) >= 0.002:
+                return "empty_detection_with_ink"
+        return None
+    report = validate_lines(lines, page_w, page_h, gray)
+    if report.suspicious_merged_count > 0:
+        # Ignore false bimodal-projection warnings on a single short/normal-height line
+        # (e.g. a 2-word line with ascenders + descenders like "you see?" at ~1.0x median height).
+        tall_or_multi_merged = (
+            report.suspicious_merged_count >= 2
+            or len(lines) <= 2
+            or any(
+                iss.kind == "merged_line"
+                and iss.box is not None
+                and report.median_height > 0
+                and (iss.box[3] - iss.box[1]) > 1.35 * report.median_height
+                for iss in report.issues
+            )
+        )
+        if tall_or_multi_merged:
+            return f"merged_line:{report.suspicious_merged_count}"
+    if report.rotated_count > 0:
+        return f"rotated_line:{report.rotated_count}"
+    # extreme_height is severity="info" (e.g. short punctuation/titles); check ink coverage below instead.
+    if gray is not None and gray.size > 0 and gray.ndim == 2 and float(gray.std()) >= 2.0:
+        _, mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        total_ink = float(mask.sum())
+        if total_ink >= max(20.0, 0.001 * page_w * page_h):
+            covered = np.zeros_like(mask, dtype=np.uint8)
+            for ln in lines:
+                x0, y0, x1, y1 = ln.box
+                cx0, cy0 = max(0, x0), max(0, y0)
+                cx1, cy1 = min(page_w, x1), min(page_h, y1)
+                if cx1 > cx0 and cy1 > cy0:
+                    covered[cy0:cy1, cx0:cx1] = 1
+            cov_ink = float((mask & covered).sum())
+            if (cov_ink / total_ink) < min_ink_coverage:
+                return f"low_ink_coverage:{cov_ink / total_ink:.2f}"
+    return None
+
+
+def safe_crop_box(
+    box: Box,
+    all_boxes: list[Box],
+    page_w: int,
+    page_h: int,
+    pad: int = 4,
+    *,
+    pad_x: int | None = None,
+    pad_y: int | None = None,
+) -> Box:
+    """Expand `box` by `pad` (or `pad_x`/`pad_y`) px while clamping to page bounds and neighbor midpoints.
 
     Never shrinks the core `box` itself (except to fit within `[0, page_w]` / `[0, page_h]`).
     """
@@ -612,16 +803,17 @@ def safe_crop_box(box: Box, all_boxes: list[Box], page_w: int, page_h: int, pad:
         bx0, bx1 = bx1, bx0
     if by0 > by1:
         by0, by1 = by1, by0
-    pad = max(0, int(pad))
+    px = max(0, int(pad if pad_x is None else pad_x))
+    py = max(0, int(pad if pad_y is None else pad_y))
     cx0 = max(0, min(page_w, bx0))
     cy0 = max(0, min(page_h, by0))
     cx1 = max(0, min(page_w, bx1))
     cy1 = max(0, min(page_h, by1))
 
-    x0 = max(0, cx0 - pad)
-    y0 = max(0, cy0 - pad)
-    x1 = min(page_w, cx1 + pad)
-    y1 = min(page_h, cy1 + pad)
+    x0 = max(0, cx0 - px)
+    y0 = max(0, cy0 - py)
+    x1 = min(page_w, cx1 + px)
+    y1 = min(page_h, cy1 + py)
 
     for other in all_boxes:
         if other == box:

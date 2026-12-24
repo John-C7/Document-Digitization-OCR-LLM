@@ -419,3 +419,11 @@ def test_run_page_profile_records_peak_mem_kb(client, monkeypatch):
     assert not tracemalloc.is_tracing()
 
 
+
+
+def test_only_one_opencv_build_is_installed():
+    """Two OpenCV wheels write the same cv2 folder, so the install order would pick the version."""
+    from importlib.metadata import distributions
+
+    names = {(d.metadata["Name"] or "").lower() for d in distributions()}
+    assert {n for n in names if n.startswith("opencv")} == {"opencv-contrib-python"}

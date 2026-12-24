@@ -240,6 +240,8 @@ def ctc_prefix_beam_search_top_k(
     blank_skip_threshold: float = 0.995,
     top_k_chars: int = 10,
     top_k: int = 5,
+    writer_lexicon: Optional[Union[set, frozenset]] = None,
+    writer_bonus: float = 0.0,
 ) -> List[List[Tuple[str, float]]]:
     """Decode CTC predictions with prefix beam search, returning top-K length-normalized log-probs.
 
@@ -314,11 +316,21 @@ def ctc_prefix_beam_search_top_k(
             prev = curr
 
         scored: List[Tuple[str, float]] = []
+        wlex = writer_lexicon if (writer_lexicon and writer_bonus > 0.0) else None
         for text, (lp_b, lp_nb) in prev.items():
             total_lp = _log_add(lp_b, lp_nb)
             if math.isinf(total_lp) and total_lp < 0:
                 continue
             norm_lp = total_lp / max(1, len(text))
+            if wlex is not None and text.strip():
+                hits = sum(
+                    1 for tok in text.split()
+                    if (core := tok.strip(".,;:!?\"'()[]{}"))
+                    and not any(ch.isdigit() for ch in core)
+                    and core.casefold() in wlex
+                )
+                if hits:
+                    norm_lp += min(float(writer_bonus) * 2.0, float(writer_bonus) * (hits / max(1, len(text.split()))))
             scored.append((text, float(norm_lp)))
         scored.sort(key=lambda kv: kv[1], reverse=True)
         res.append(scored[:eff_top_k] if scored else [('', 0.0)])

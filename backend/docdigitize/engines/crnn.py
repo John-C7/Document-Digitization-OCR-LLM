@@ -23,6 +23,7 @@ from ..config import settings
 from ..imaging import Prepared, crop_quad
 from ..model import Hypothesis, Line, Token
 from .base import Engine
+from .textnorm import detokenize_text, detokenize_tokens, parse_semver_major
 
 log = logging.getLogger("docdigitize.engines.crnn")
 
@@ -43,28 +44,32 @@ def _is_punct_only_box(text: str, box: tuple[int, int, int, int]) -> bool:
 
 class CRNNEngine(Engine):
     name = "crnn"
+    supports_cancel = True   # read() takes a cancel_check and calls it between lines and batches
     label = "Custom CRNN-CTC"
     case_aware = False
     description = "Project CRNN-CTC word reader trained on IAM (best-path decoding)"
 
     def __init__(
         self,
-        decoder: str = "best_path",
+        decoder: str | None = None,
         *,
         lexicon_path: Path | None = None,
         use_gpu: bool | None = None,
         beam_width: int = 10,
-        top_k_beams: int = 1,
+        top_k_beams: int | None = None,
         kenlm_path: str | Path | None = None,
         kenlm_alpha: float | None = None,
         kenlm_beta: float | None = None,
     ) -> None:
         super().__init__()
-        self.decoder = decoder
+        self._decoder_explicit = decoder is not None
+        self._top_k_explicit = top_k_beams is not None
+        self.decoder = decoder if decoder is not None else "best_path"
         self.lexicon_path = Path(lexicon_path) if lexicon_path is not None else None
         self.use_gpu = use_gpu
         self.beam_width: int = int(beam_width)
-        self.top_k_beams = max(1, int(top_k_beams))
+        self.top_k_beams = max(1, int(top_k_beams)) if top_k_beams is not None else 1
+        self.spaced_punctuation: bool = False
         self._kenlm_path_override = str(kenlm_path) if kenlm_path is not None else None
         self._kenlm_alpha_override = float(kenlm_alpha) if kenlm_alpha is not None else None
         self._kenlm_beta_override = float(kenlm_beta) if kenlm_beta is not None else None
@@ -174,6 +179,12 @@ class CRNNEngine(Engine):
 
         raw_granularity = str(self._meta.get("granularity") or "word").strip().lower()
         self.granularity = "line" if raw_granularity == "line" else "word"
+        self.spaced_punctuation = self._resolve_spaced_punctuation()
+        if self.granularity == "line" and self.case_aware:
+            if not self._decoder_explicit:
+                self.decoder = "prefix_beam_search"
+            if not self._top_k_explicit and self.decoder == "prefix_beam_search":
+                self.top_k_beams = 5
 
         raw_temp = self._meta.get("temperature")
         if raw_temp is not None and not isinstance(raw_temp, bool):
@@ -414,23 +425,82 @@ class CRNNEngine(Engine):
         candidates.sort(key=lambda kv: kv[1], reverse=True)
         return candidates[:eff_limit]
 
-    def _infer_line_with_alts(
+    def _resolve_spaced_punctuation(self) -> bool:
+        """Resolve whether the loaded model emits IAM-style spaced punctuation tokens."""
+        explicit = self._meta.get("spaced_punctuation")
+        if isinstance(explicit, bool):
+            return explicit
+        if explicit is not None:
+            return bool(explicit)
+        return self.granularity == "line" and parse_semver_major(self.model_version) < 4
+
+    @staticmethod
+    def _compute_beam_margin(norm_beams: list[tuple[str, float]]) -> float | None:
+        """Compute top1 - top2 normalized score gap ignoring whitespace-only duplicate beams."""
+        if not norm_beams:
+            return None
+        top1_text, top1_score = norm_beams[0]
+        top1_key = " ".join(top1_text.split())
+        for alt_text, alt_score in norm_beams[1:]:
+            if " ".join(alt_text.split()) != top1_key:
+                return float(max(0.0, top1_score - alt_score))
+        return None
+
+    def _infer_line_with_details(
         self,
         crop: np.ndarray,
         line_box: tuple[int, int, int, int],
-    ) -> tuple[str, float | None, list[Token], list[tuple[str, float]]]:
-        """Recognize an entire line crop in a single forward pass with proportional word boxes and optional beams."""
+    ) -> tuple[str, float | None, list[Token], list[tuple[str, float]], float | None, str | None]:
+        """Recognize an entire line crop returning text, conf, tokens, beams, beam_margin, beam_margin_scale."""
         if crop is None or crop.size == 0 or crop.ndim < 2:
-            return "", None, [], []
+            return "", None, [], [], None, None
         h, w = crop.shape[0], crop.shape[1]
         if h <= _MIN_WORD_DIM or w <= _MIN_WORD_DIM:
-            return "", None, [], []
+            return "", None, [], [], None, None
+
+        if self._session is not None and self._transform is not None and self._read_word is self._default_read:
+            img = self._call_transform(crop)[None, None].astype(np.float32)
+            probs = self._session.run(None, {"input": img})[0]
+            return self._decode_line_probs(probs, line_box)
 
         lx0, ly0, lx1, ly1 = line_box
         bx0, bx1 = min(int(lx0), int(lx1)), max(int(lx0), int(lx1))
         by0, by1 = min(int(ly0), int(ly1)), max(int(ly0), int(ly1))
         by1 = max(by0 + 1, by1)
         line_w = max(1, bx1 - bx0)
+
+        raw_text = self._read_word(crop, self.decoder, self._tree)
+        text = unicodedata.normalize("NFC", raw_text.strip())
+        if not text:
+            return "", None, [], [], None, None
+        total_chars = max(1, len(text))
+        tokens: list[Token] = []
+        for m in re.finditer(r"\S+", text):
+            wx0 = min(bx0 + int(line_w * (m.start() / total_chars)), max(bx0, bx0 + line_w - 1))
+            wx1 = min(bx0 + line_w, max(wx0 + 1, bx0 + int(line_w * (m.end() / total_chars))))
+            tokens.append(Token(m.group(0), None, (wx0, by0, wx1, by1)))
+        if self.spaced_punctuation:
+            tokens = detokenize_tokens(tokens)
+        return " ".join(t.text for t in tokens), None, tokens, [], None, None
+
+    def _decode_line_probs(
+        self,
+        probs: np.ndarray,
+        line_box: tuple[int, int, int, int],
+    ) -> tuple[str, float | None, list[Token], list[tuple[str, float]], float | None, str | None]:
+        """Decode a single (T, 1, C) CTC output tensor into tokens, beam margin, and normalized alts."""
+        from htr_pipeline.reader.ctc import (
+            ctc_best_path_with_spans,
+            ctc_kenlm_beam_search,
+            ctc_prefix_beam_search,
+        )
+
+        lx0, ly0, lx1, ly1 = line_box
+        bx0, bx1 = min(int(lx0), int(lx1)), max(int(lx0), int(lx1))
+        by0, by1 = min(int(ly0), int(ly1)), max(int(ly0), int(ly1))
+        by1 = max(by0 + 1, by1)
+        line_w = max(1, bx1 - bx0)
+        total_t = max(1, int(probs.shape[0]))
 
         def _proportional_tokens(text: str, conf: float | None) -> list[Token]:
             total_chars = max(1, len(text))
@@ -442,93 +512,126 @@ class CRNNEngine(Engine):
                 toks.append(Token(word, conf, (wx0, by0, wx1, by1)))
             return toks
 
-        if self._session is not None and self._transform is not None and self._read_word is self._default_read:
-            from htr_pipeline.reader.ctc import (
-                ctc_best_path_with_spans,
-                ctc_kenlm_beam_search,
-                ctc_prefix_beam_search,
-            )
+        def _spans_to_tokens(spans: list[tuple[str, float, int, int]]) -> list[Token]:
+            toks: list[Token] = []
+            for word, word_conf, start_t, end_t in spans:
+                norm_word = unicodedata.normalize("NFC", word.strip())
+                if not norm_word:
+                    continue
+                wx0 = min(bx0 + int(line_w * (start_t / total_t)), max(bx0, bx0 + line_w - 1))
+                wx1 = min(bx0 + line_w, max(wx0 + 1, bx0 + int(line_w * (end_t / total_t))))
+                toks.append(Token(norm_word, word_conf, (wx0, by0, wx1, by1)))
+            return toks
 
-            img = self._call_transform(crop)[None, None].astype(np.float32)
-            probs = self._session.run(None, {"input": img})[0]
-            total_t = max(1, int(probs.shape[0]))
+        def _maybe_detok_tokens(toks: list[Token]) -> list[Token]:
+            return detokenize_tokens(toks) if self.spaced_punctuation else toks
 
-            if self.decoder in ("best_path", "word_beam_search"):
-                if self.decoder == "word_beam_search":
-                    log.warning("CRNN line granularity does not support single-word beam search; using ctc_best_path_with_spans")
-                _raw_text, line_conf, spans = ctc_best_path_with_spans(probs, self._chars)[0]
-                tokens: list[Token] = []
-                for word, word_conf, start_t, end_t in spans:
-                    norm_word = unicodedata.normalize("NFC", word.strip())
-                    if not norm_word:
-                        continue
-                    wx0 = min(bx0 + int(line_w * (start_t / total_t)), max(bx0, bx0 + line_w - 1))
-                    wx1 = min(bx0 + line_w, max(wx0 + 1, bx0 + int(line_w * (end_t / total_t))))
-                    tokens.append(Token(norm_word, word_conf, (wx0, by0, wx1, by1)))
-                text = " ".join(t.text for t in tokens)
-                if not tokens:
-                    return "", None, [], []
-                return text, line_conf, tokens, []
+        def _maybe_detok_beams(beams: list[tuple[str, float]]) -> list[tuple[str, float]]:
+            if not self.spaced_punctuation:
+                return beams
+            out: list[tuple[str, float]] = []
+            for bt, bs in beams:
+                dt = detokenize_text(bt)
+                if dt:
+                    out.append((dt, bs))
+            return out
 
-            if self.decoder == "prefix_beam_search":
-                eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
-                if self.kenlm_path:
-                    beams = ctc_kenlm_beam_search(
-                        probs,
-                        self._chars,
-                        kenlm_path=self.kenlm_path,
-                        alpha=self.kenlm_alpha,
-                        beta=self.kenlm_beta,
-                        beam_width=max(25, eff_top_k, self.beam_width),
-                        top_k=eff_top_k,
-                    )[0]
-                    norm_beams = [
-                        (unicodedata.normalize("NFC", t.strip()), float(s))
-                        for t, s in beams
-                        if t.strip()
-                    ]
-                    if not norm_beams:
-                        return "", None, [], []
-                    top_text = norm_beams[0][0]
-                    bp_text, bp_conf, _ = ctc_best_path_with_spans(probs, self._chars)[0]
-                    line_conf = bp_conf if unicodedata.normalize("NFC", bp_text.strip()) == top_text else None
-                    tokens = _proportional_tokens(top_text, line_conf)
-                    return " ".join(t.text for t in tokens), line_conf, tokens, norm_beams
-                if self.top_k_beams > 1:
-                    beams = ctc_prefix_beam_search(
-                        probs,
-                        self._chars,
-                        beam_width=max(self.beam_width, self.top_k_beams),
-                        return_top_k=self.top_k_beams,
-                    )[0]
-                    norm_beams = [
-                        (unicodedata.normalize("NFC", t.strip()), float(s))
-                        for t, s in beams
-                        if t.strip()
-                    ]
-                    if not norm_beams:
-                        return "", None, [], []
-                    top_text, top_lp = norm_beams[0]
-                    line_conf = float(min(1.0, max(0.0, math.exp(top_lp))))
-                    tokens = _proportional_tokens(top_text, line_conf)
-                    return " ".join(t.text for t in tokens), line_conf, tokens, norm_beams
-                raw_text, line_conf = ctc_prefix_beam_search(
-                    probs, self._chars, beam_width=self.beam_width, return_top_k=1
+        if self.decoder in ("best_path", "word_beam_search"):
+            if self.decoder == "word_beam_search":
+                log.warning("CRNN line granularity does not support single-word beam search; using ctc_best_path_with_spans")
+            _raw_text, line_conf, spans = ctc_best_path_with_spans(probs, self._chars)[0]
+            tokens = _maybe_detok_tokens(_spans_to_tokens(spans))
+            text = " ".join(t.text for t in tokens)
+            if not tokens:
+                return "", None, [], [], None, None
+            return text, line_conf, tokens, [], None, "acoustic"
+
+        if self.decoder == "prefix_beam_search":
+            eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
+            if self.kenlm_path:
+                beams = ctc_kenlm_beam_search(
+                    probs,
+                    self._chars,
+                    kenlm_path=self.kenlm_path,
+                    alpha=self.kenlm_alpha,
+                    beta=self.kenlm_beta,
+                    beam_width=max(25, eff_top_k, self.beam_width),
+                    top_k=eff_top_k,
                 )[0]
-                text = unicodedata.normalize("NFC", raw_text.strip())
-                if not text:
-                    return "", None, [], []
+                norm_beams = [
+                    (unicodedata.normalize("NFC", t.strip()), float(s))
+                    for t, s in beams
+                    if t.strip()
+                ]
+                if not norm_beams:
+                    return "", None, [], [], None, "kenlm_fused"
+                top_text = norm_beams[0][0]
+                margin = self._compute_beam_margin(norm_beams)
+                bp_text, bp_conf, bp_spans = ctc_best_path_with_spans(probs, self._chars)[0]
+                bp_norm = " ".join(unicodedata.normalize("NFC", bp_text.strip()).split())
+                top_norm = " ".join(top_text.split())
+                if bp_norm == top_norm and bp_spans:
+                    line_conf = bp_conf
+                    tokens = _spans_to_tokens(bp_spans)
+                else:
+                    line_conf = None
+                    tokens = _proportional_tokens(top_text, line_conf)
+                tokens = _maybe_detok_tokens(tokens)
+                detok_beams = _maybe_detok_beams(norm_beams)
+                return " ".join(t.text for t in tokens), line_conf, tokens, detok_beams, margin, "kenlm_fused"
+            if self.top_k_beams > 1:
+                beams = ctc_prefix_beam_search(
+                    probs,
+                    self._chars,
+                    beam_width=max(self.beam_width, self.top_k_beams),
+                    return_top_k=self.top_k_beams,
+                )[0]
+                norm_beams = [
+                    (unicodedata.normalize("NFC", t.strip()), float(s))
+                    for t, s in beams
+                    if t.strip()
+                ]
+                if not norm_beams:
+                    return "", None, [], [], None, "acoustic"
+                top_text, top_lp = norm_beams[0]
+                # ctc_prefix_beam_search_top_k already returns length-normalized log-prob;
+                # do NOT divide by length a second time!
+                line_conf = float(min(1.0, max(0.0, math.exp(top_lp))))
+                margin = self._compute_beam_margin(norm_beams)
+                bp_text, _bp_conf, bp_spans = ctc_best_path_with_spans(probs, self._chars)[0]
+                bp_norm = " ".join(unicodedata.normalize("NFC", bp_text.strip()).split())
+                top_norm = " ".join(top_text.split())
+                if bp_norm == top_norm and bp_spans:
+                    tokens = _spans_to_tokens(bp_spans)
+                else:
+                    tokens = _proportional_tokens(top_text, line_conf)
+                tokens = _maybe_detok_tokens(tokens)
+                detok_beams = _maybe_detok_beams(norm_beams)
+                return " ".join(t.text for t in tokens), line_conf, tokens, detok_beams, margin, "acoustic"
+            raw_text, line_conf = ctc_prefix_beam_search(
+                probs, self._chars, beam_width=self.beam_width, return_top_k=1
+            )[0]
+            text = unicodedata.normalize("NFC", raw_text.strip())
+            if not text:
+                return "", None, [], [], None, "acoustic"
+            bp_text, _bp_conf, bp_spans = ctc_best_path_with_spans(probs, self._chars)[0]
+            if " ".join(unicodedata.normalize("NFC", bp_text.strip()).split()) == " ".join(text.split()) and bp_spans:
+                tokens = _spans_to_tokens(bp_spans)
+            else:
                 tokens = _proportional_tokens(text, line_conf)
-                return " ".join(t.text for t in tokens), line_conf, tokens, []
+            tokens = _maybe_detok_tokens(tokens)
+            return " ".join(t.text for t in tokens), line_conf, tokens, [], None, "acoustic"
 
-            raise ValueError(f"Unknown CRNN decoder: {self.decoder!r}")
+        raise ValueError(f"Unknown CRNN decoder: {self.decoder!r}")
 
-        raw_text = self._read_word(crop, self.decoder, self._tree)
-        text = unicodedata.normalize("NFC", raw_text.strip())
-        if not text:
-            return "", None, [], []
-        tokens = _proportional_tokens(text, None)
-        return " ".join(t.text for t in tokens), None, tokens, []
+    def _infer_line_with_alts(
+        self,
+        crop: np.ndarray,
+        line_box: tuple[int, int, int, int],
+    ) -> tuple[str, float | None, list[Token], list[tuple[str, float]]]:
+        """Recognize an entire line crop in a single forward pass with optional beams."""
+        text, line_conf, tokens, alts, _margin, _scale = self._infer_line_with_details(crop, line_box)
+        return text, line_conf, tokens, alts
 
     def _infer_line(
         self,
@@ -571,15 +674,102 @@ class CRNNEngine(Engine):
         return [(int(d.aabb.xmin), int(d.aabb.ymin), int(d.aabb.xmax), int(d.aabb.ymax))
                 for d in detect(gray, 0.4, 1)]
 
-    def _read(self, prep: Prepared, lines: list[Line]) -> list[Hypothesis]:
+    def _line_crop(self, page: np.ndarray, line: Line, all_boxes: list[tuple[int, int, int, int]]) -> np.ndarray:
+        """Crop a line with safe extra horizontal margin so slanted cursive strokes aren't clipped."""
+        line_h = max(1, line.box[3] - line.box[1])
+        pad_x = min(10, max(6, int(0.08 * line_h)))
+        pad_y = 4
+        from ..layout import quad_angle_deg, safe_crop_box
+
+        angle = abs(quad_angle_deg(line.quad)) if line.quad and len(line.quad) >= 2 else 0.0
+        if angle < 0.5:
+            h, w = page.shape[:2]
+            x0, y0, x1, y1 = safe_crop_box(line.box, all_boxes, w, h, pad=pad_y, pad_x=pad_x, pad_y=pad_y)
+            return page[y0:y1, x0:x1].copy()
+        return crop_quad(page, np.asarray(line.quad), pad=pad_y, pad_x=pad_x, pad_y=pad_y)
+
+    def _read_lines_batched(
+        self,
+        prep: Prepared,
+        lines: list[Line],
+        *,
+        batch_size: int | None = None,
+        cancel_check=None,
+    ) -> list[Hypothesis]:
+        """Batched line inference over lines whose model input has exactly the same shape.
+
+        The network's attention, GroupNorm and squeeze-excite layers see the whole width and the
+        ONNX graph has no padding mask, so padding a line would change its reading (SC-012-04).
+        """
+        if not lines:
+            return []
+        eff_batch = max(1, int(batch_size if batch_size is not None else getattr(settings, "crnn_batch_size", 8)))
+        page = prep.enhanced
+        all_boxes = [ln.box for ln in lines]
+        results: list[Hypothesis | None] = [None] * len(lines)
+
+        can_batch = (
+            eff_batch > 1
+            and self._session is not None
+            and self._transform is not None
+            and self._read_word is self._default_read
+        )
+        if not can_batch:
+            for idx, line in enumerate(lines):
+                if cancel_check is not None:
+                    cancel_check()
+                crop = self._line_crop(page, line, all_boxes)
+                text, hyp_conf, tokens, alternatives, margin, scale = self._infer_line_with_details(crop, line.box)
+                results[idx] = Hypothesis(
+                    self.name, text, hyp_conf, tokens,
+                    alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
+                )
+            return [r for r in results if r is not None]
+
+        by_shape: dict[tuple[int, ...], list[tuple[int, Line, np.ndarray]]] = {}
+        for idx, line in enumerate(lines):
+            if cancel_check is not None:
+                cancel_check()
+            crop = self._line_crop(page, line, all_boxes)
+            if crop is None or crop.size == 0 or crop.ndim < 2 or crop.shape[0] <= _MIN_WORD_DIM or crop.shape[1] <= _MIN_WORD_DIM:
+                continue
+            arr = self._call_transform(crop).astype(np.float32)
+            by_shape.setdefault(arr.shape, []).append((idx, line, arr))
+
+        for shape in sorted(by_shape):
+            same_shape = by_shape[shape]
+            for start in range(0, len(same_shape), eff_batch):
+                if cancel_check is not None:
+                    cancel_check()
+                chunk = same_shape[start : start + eff_batch]
+                batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
+                probs_batch = self._session.run(None, {"input": batch})[0]
+                for bi, (idx, line, _arr) in enumerate(chunk):
+                    text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(
+                        probs_batch[:, bi : bi + 1, :], line.box
+                    )
+                    results[idx] = Hypothesis(
+                        self.name, text, hyp_conf, tokens,
+                        alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
+                    )
+
+        return [
+            r if r is not None else Hypothesis(self.name, "", None, [])
+            for r in results
+        ]
+
+    def read(self, prep: Prepared, lines: list[Line], cancel_check=None) -> list[Hypothesis]:
+        with self._lock:
+            return self._read(prep, lines, cancel_check=cancel_check)
+
+    def _read(self, prep: Prepared, lines: list[Line], cancel_check=None) -> list[Hypothesis]:
+        if self.granularity == "line":
+            return self._read_lines_batched(prep, lines, cancel_check=cancel_check)
         out = []
         page = prep.enhanced
         for line in lines:
-            if self.granularity == "line":
-                crop = crop_quad(page, np.asarray(line.quad), pad=4)
-                text, hyp_conf, tokens, alternatives = self._infer_line_with_alts(crop, line.box)
-                out.append(Hypothesis(self.name, text, hyp_conf, tokens, alternatives=alternatives))
-                continue
+            if cancel_check is not None:
+                cancel_check()
             words_with_boxes = [(w, box) for seg in line.segments for w, box in seg["words"]]
             tokens = []
             word_alts: list[list[tuple[str, float]]] = []
