@@ -6,6 +6,7 @@ import { CopyButton } from '../../components/CopyButton';
 import type { WordRef } from '../../components/PageOverlay';
 import { WordInspector } from '../../components/WordInspector';
 import { WordPopover, type Anchor } from '../../components/WordPopover';
+import { coherenceKey, formatCoherenceTooltip, indexCoherenceEdits, isCoherenceEditActive } from '../../lib/coherence';
 import { confClass, pct } from '../../lib/format';
 import {
   canRedo,
@@ -57,8 +58,16 @@ interface Props {
   onQueueReview?: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
+function isValidTable(t: Record<string, unknown>): boolean {
+  return typeof t.rows === 'number' && t.rows > 0 && typeof t.cols === 'number' && t.cols > 0;
+}
+
 export function Summary({ run }: { run: Run }) {
   const s = run.summary;
+  const tableCount = run.pages.reduce(
+    (acc, p) => acc + (Array.isArray(p.tables) ? p.tables.filter(isValidTable).length : 0),
+    0,
+  );
   return (
     <ul className="chips" aria-label="Summary">
       <li className="chip">
@@ -71,11 +80,16 @@ export function Summary({ run }: { run: Run }) {
         flagged <b>{s.flagged}</b>
       </li>
       <li className="chip">
-        mean conf. <b>{pct(s.mean_conf, 0)}%</b>
+        conf. <b>{pct(s.mean_conf, 0)}%</b>
       </li>
       <li className="chip">
         time <b>{s.seconds.toFixed(1)} s</b>
       </li>
+      {tableCount > 0 && (
+        <li className="chip">
+          tables <b>{tableCount}</b>
+        </li>
+      )}
       {run.review && (
         <li className="chip chip-human">
           checked <b>{run.review.summary.flagged_decided}/{run.review.summary.flagged}</b>
@@ -95,6 +109,7 @@ export function TranscriptTab(props: Props) {
   const [localWord, setLocalWord] = useState<WordRef | null>(null);
   const showFinal = view === 'final' && hasFinal;
   const finals = run.final?.[String(pageIndex)] ?? [];
+  const coherenceEdits = indexCoherenceEdits(page?.coherence_edits);
   const k = (line: number, word: number) => `${pageIndex}:${line}:${word}`;
   const list = useRef<HTMLOListElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -121,14 +136,18 @@ export function TranscriptTab(props: Props) {
   const unsavedCount = dirtyCount(drafts);
   const undoEnabled = Boolean(props.onUndo && props.history && canUndo(props.history));
   const redoEnabled = Boolean(props.onRedo && props.history && canRedo(props.history));
-  const hasTables = run.pages.some((p) => Array.isArray(p.tables) && p.tables.length > 0);
+  const hasTables = run.pages.some(
+    (p) => Array.isArray(p.tables) && p.tables.some(isValidTable),
+  );
   const visibleExports = EXPORTS.filter((x) => !x.requiresTables || hasTables);
 
   // scroll the selected line into view when the viewer selected it
   useEffect(() => {
     if (!props.revealToken || selectedLine == null) return;
-    list.current?.querySelector(`[data-line="${selectedLine}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [props.revealToken, selectedLine]);
+    list.current?.querySelector(`[data-line="${selectedLine}"]`)?.scrollIntoView({
+      block: activeWord != null ? 'center' : 'nearest',
+    });
+  }, [props.revealToken, selectedLine, activeWord]);
 
   const enter = (ref: WordRef, el: HTMLElement) => {
     const w = wrap.current?.getBoundingClientRect();
@@ -266,10 +285,13 @@ export function TranscriptTab(props: Props) {
                       const key = k(line.id, wi);
                       const checked = props.reviewed?.has(key);
                       const hasDraft = key in drafts;
+                      const rawCohEdit = coherenceEdits.get(coherenceKey(line.id, wi));
+                      const cohEdit = isCoherenceEditActive(rawCohEdit, text, showFinal) ? rawCohEdit : undefined;
                       const cls = [
                         'w',
                         showFinal && checked ? 'rev' : `${confClass(w.conf)}${w.flagged ? ' flag' : ''}`,
                         showFinal && text !== w.text ? 'chg' : '',
+                        cohEdit ? 'coh' : '',
                         isHot ? 'hot' : '',
                         isSelected ? 'sel-w' : '',
                         hasDraft ? 'has-draft' : '',
@@ -278,6 +300,7 @@ export function TranscriptTab(props: Props) {
                         .filter(Boolean)
                         .join(' ');
                       const titleParts = [];
+                      if (cohEdit) titleParts.push(formatCoherenceTooltip(cohEdit));
                       if (showFinal && text !== w.text) titleParts.push(`was “${w.text}”`);
                       if (hasDraft) titleParts.push('unsaved draft');
                       return (
@@ -286,7 +309,7 @@ export function TranscriptTab(props: Props) {
                             role="button"
                             tabIndex={0}
                             aria-pressed={isSelected}
-                            aria-label={`Word ${text}, confidence ${pct(w.conf, 0)}%${hasDraft ? ', unsaved draft' : ''}`}
+                            aria-label={`Word ${text}, confidence ${pct(w.conf, 0)}%${cohEdit ? `, rescored from ${cohEdit.original}` : ''}${hasDraft ? ', unsaved draft' : ''}`}
                             className={cls}
                             title={titleParts.length > 0 ? titleParts.join(' · ') : 'Click to inspect, double-click to edit'}
                             onPointerEnter={(e) => enter({ line: line.id, word: wi }, e.currentTarget)}
@@ -308,6 +331,11 @@ export function TranscriptTab(props: Props) {
                             }}
                           >
                             {text}
+                            {cohEdit && (
+                              <span className="coh-badge" aria-hidden="true">
+                                c
+                              </span>
+                            )}
                           </span>{' '}
                         </span>
                       );
@@ -358,6 +386,11 @@ export function TranscriptTab(props: Props) {
         <li>
           <span className="swatch mark" aria-hidden /> flagged: the only words constrained correction may change
         </li>
+        {coherenceEdits.size > 0 && (
+          <li>
+            <span className="swatch coh" aria-hidden /> coherence rescored
+          </li>
+        )}
         {run.review && (
           <li>
             <span className="swatch human" aria-hidden /> checked in Review
@@ -378,7 +411,10 @@ export function TranscriptTab(props: Props) {
             </li>
           ))}
         </ul>
-        <p className="hint">Exports use the final text: your review, then the LLM correction, then the consensus.</p>
+        <p className="hint">
+          Exports use the final text: your review, then the LLM correction, then the consensus.
+          {!hasTables && ' Tables CSV appears when tables are detected.'}
+        </p>
       </div>
     </div>
   );

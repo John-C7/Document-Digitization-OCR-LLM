@@ -13,6 +13,7 @@ The built studio (client/dist) is served at / when present, so `make serve` is o
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -41,12 +42,15 @@ from . import (
     security,
     vlm,
 )
+from .cache import SessionLexiconCollector, get_cache
 from .config import DEFAULT_WEIGHTS, settings
 from .correct import PRESETS, CorrectionRequest, correct
 from .errors import InputError, NotFound
 from .imaging import PreprocessOptions, decode
 from .model import ConsensusLine, Hypothesis, Word
 from .pipeline import RunOptions, run_page
+
+_DEFAULT_CORRECT = correct
 
 log = logging.getLogger("docdigitize.api")
 
@@ -188,6 +192,25 @@ def _options(raw: str | None) -> RunOptions:
     max_workers = o.get("max_workers")
     if max_workers is not None and (isinstance(max_workers, bool) or not isinstance(max_workers, int) or not 1 <= max_workers <= 8):
         raise InputError("max_workers must be an integer from 1 to 8")
+    coherence_backend = o.get("coherence_backend", "ngram")
+    if coherence_backend not in ("ngram", "mlm_onnx"):
+        raise InputError("coherence_backend must be ngram or mlm_onnx")
+    coherence_lambda = o.get("coherence_lambda", 0.35)
+    if isinstance(coherence_lambda, bool) or not isinstance(coherence_lambda, (int, float)) or not 0 <= coherence_lambda <= 5:
+        raise InputError("coherence_lambda must be a number from 0 to 5")
+    coherence_lock_threshold = o.get("coherence_lock_threshold", 0.85)
+    if isinstance(coherence_lock_threshold, bool) or not isinstance(coherence_lock_threshold, (int, float)) or not 0 <= coherence_lock_threshold <= 1:
+        raise InputError("coherence_lock_threshold must be a number from 0 to 1")
+    coherence_min_delta = o.get("coherence_min_delta", 0.15)
+    if isinstance(coherence_min_delta, bool) or not isinstance(coherence_min_delta, (int, float)) or not 0 <= coherence_min_delta <= 5:
+        raise InputError("coherence_min_delta must be a number from 0 to 5")
+    multiview_retry_below = o.get("multiview_retry_below")
+    if multiview_retry_below is not None and (
+        isinstance(multiview_retry_below, bool)
+        or not isinstance(multiview_retry_below, (int, float))
+        or not 0 <= multiview_retry_below <= 1
+    ):
+        raise InputError("multiview_retry_below must be a number from 0 to 1")
     return RunOptions(preprocess=PreprocessOptions(deskew=bool(pre.get("deskew", True)),
                                                    normalize_illumination=bool(pre.get("normalize_illumination", True)),
                                                    binarization=pre.get("binarization", "sauvola")),
@@ -198,12 +221,20 @@ def _options(raw: str | None) -> RunOptions:
                       analyze_structure=bool(o.get("analyze_structure", True)),
                       detect_tables=bool(o.get("detect_tables", False)),
                       max_workers=max_workers,
-                      profile=bool(o.get("profile", False)))
+                      profile=bool(o.get("profile", False)),
+                      coherence_rescore=bool(o.get("coherence_rescore", False)),
+                      coherence_backend=coherence_backend,
+                      coherence_lambda=float(coherence_lambda),
+                      coherence_lock_threshold=float(coherence_lock_threshold),
+                      coherence_min_delta=float(coherence_min_delta),
+                      multiview_retry_below=float(multiview_retry_below) if multiview_retry_below is not None else None,
+                      bypass_cache=bool(o.get("bypass_cache", False)))
 
 
 @app.post("/api/runs")
-async def create_run(stream: bool = False, file: UploadFile | None = File(None), sample_id: str | None = Form(None),
-                     options: str | None = Form(None), ground_truth: str | None = Form(None)):
+async def create_run(request: Request, stream: bool = False, file: UploadFile | None = File(None),
+                     sample_id: str | None = Form(None), options: str | None = Form(None),
+                     ground_truth: str | None = Form(None)):
     opts = _options(options)
     if file is not None and file.filename:
         max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -254,7 +285,11 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
             acquired = True
             t = time.perf_counter()
             emit("queued", "done", {"pages": len(pages_bgr)})
-            pages = [run_page(i, img, opts, emit, cancel_check=job.check) for i, img in enumerate(pages_bgr)]
+            sess_lex = SessionLexiconCollector()
+            pages = [
+                run_page(i, img, opts, emit, cancel_check=job.check, session_lexicon=sess_lex)
+                for i, img in enumerate(pages_bgr)
+            ]
             job.check()
             runs.save_pages(run_id, pages)
             job.check()
@@ -286,13 +321,28 @@ async def create_run(stream: bool = False, file: UploadFile | None = File(None),
                 yield json.dumps(ev) + "\n"
         return StreamingResponse(gen(), media_type="application/x-ndjson")
 
-    def drain() -> dict | None:
-        last = None
-        while (ev := events.get()) is not None:
-            last = ev
-        return last
-
-    last = await run_in_threadpool(drain)
+    last = None
+    done = False
+    try:
+        while not done:
+            while True:
+                try:
+                    ev = events.get_nowait()
+                except queue.Empty:
+                    break
+                if ev is None:
+                    done = True
+                    break
+                last = ev
+            if done:
+                break
+            if await request.is_disconnected():
+                job.cancel.set()
+                return JSONResponse({"error": "The run was cancelled.", "run_id": run_id}, status_code=409)
+            await asyncio.sleep(0.05)
+    except asyncio.CancelledError:
+        job.cancel.set()
+        raise
     if last and last["type"] == "result":
         return last["run"]
     if last and last["type"] == "cancelled":
@@ -391,6 +441,7 @@ class CorrectBody(BaseModel):
     cloud_consent: bool | None = None
     max_retries: int | None = Field(None, ge=0, le=5)
     timeout_s: float | None = Field(None, gt=0, le=300)
+    bypass_cache: bool = False
 
     @field_validator("model")
     @classmethod
@@ -410,7 +461,16 @@ def _lines_of(page: dict) -> list[ConsensusLine]:
             box=tuple(line["box"]),
             quad=line["quad"],
             hypotheses={
-                eng: Hypothesis(engine=eng, text=h["text"], conf=h.get("conf"))
+                eng: Hypothesis(
+                    engine=eng,
+                    text=h["text"],
+                    conf=h.get("conf"),
+                    alternatives=[
+                        (str(item[0]), float(item[1]))
+                        for item in (h.get("alternatives") or [])
+                        if isinstance(item, (list, tuple)) and len(item) == 2
+                    ],
+                )
                 for eng, h in (line.get("hypotheses") or {}).items()
             },
             words=[
@@ -478,7 +538,10 @@ def correct_run(run_id: str, body: CorrectBody, x_gemini_key: str | None = Heade
             locked_words=locked_by_page.get(p["index"]) or None,
         )
         image = runs.page_image(run_id, p["index"], "deskewed").read_bytes() if body.vision else None
-        res = correct(_lines_of(p), req, image)
+        if correct is _DEFAULT_CORRECT:
+            res = correct(_lines_of(p), req, image, cache=get_cache(), bypass_cache=body.bypass_cache)
+        else:
+            res = correct(_lines_of(p), req, image)
         pages[str(p["index"])] = res["lines"]
         diffs[str(p["index"])] = res["diff"]
         audits[str(p["index"])] = res.get("audit", [])
@@ -687,8 +750,18 @@ def _process_batch_file(filename: str, data: bytes, raw_opts: dict, cancel_check
         with jobs._lock:
             job.state = "running"
         t = time.perf_counter()
-        pages = [run_page(i, img, opts, job.progress, cancel_check=lambda: (cancel_check(), job.check()))
-                 for i, img in enumerate(pages_bgr)]
+        sess_lex = SessionLexiconCollector()
+        pages = [
+            run_page(
+                i,
+                img,
+                opts,
+                job.progress,
+                cancel_check=lambda: (cancel_check(), job.check()),
+                session_lexicon=sess_lex,
+            )
+            for i, img in enumerate(pages_bgr)
+        ]
         cancel_check()
         job.check()
         runs.save_pages(run_id, pages)
@@ -830,9 +903,21 @@ def export_run(run_id: str, fmt: str):
     else:
         body = {"txt": export.to_text, "md": export.to_markdown, "json": export.to_json,
                 "alto": export.to_alto, "csv": export.to_tables_csv}[fmt](run)
+        if fmt == "csv" and not body:
+            raise NotFound("No tables were detected in this run.")
     ext = "xml" if fmt == "alto" else fmt
     return Response(body, media_type=EXPORTS[fmt],
                     headers={"Content-Disposition": f'attachment; filename="{stem}.{ext}"'})
+
+
+@app.get("/api/cache/stats")
+def cache_stats() -> dict:
+    return get_cache().stats()
+
+
+@app.delete("/api/cache")
+def clear_cache() -> dict:
+    return get_cache().clear()
 
 
 @app.get("/api/eval")

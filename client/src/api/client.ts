@@ -2,6 +2,8 @@
 // to fix the problem; network failures become BackendDown so the studio can say so plainly.
 import type {
   ActiveRun,
+  CacheClearResponse,
+  CacheStatsResponse,
   CollectionSearchResponse,
   CustomFieldSpec,
   Health,
@@ -82,7 +84,7 @@ export const api = {
   deleteRun: (id: string) => request<void>(`/api/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   correct: (
     id: string,
-    body: { mode: 'constrained' | 'free'; preset: string; provider: string; model: string; vision: boolean },
+    body: { mode: 'constrained' | 'free'; preset: string; provider: string; model: string; vision: boolean; bypass_cache?: boolean },
     geminiKey?: string,
   ) =>
     request<Run>(
@@ -119,6 +121,8 @@ export const api = {
   ) => request<Run>(`/api/runs/${encodeURIComponent(id)}/extract/verify`, json(body)),
   scripts: (id: string, signal?: AbortSignal) =>
     request<ScriptAnalysis>(`/api/runs/${encodeURIComponent(id)}/scripts`, { signal }),
+  getCacheStats: (signal?: AbortSignal) => request<CacheStatsResponse>('/api/cache/stats', { signal }),
+  clearCache: () => request<CacheClearResponse>('/api/cache', { method: 'DELETE' }),
   exportUrl: (id: string, fmt: ExportFormat) => `/api/runs/${encodeURIComponent(id)}/export/${fmt}`,
 };
 

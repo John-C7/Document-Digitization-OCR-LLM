@@ -42,6 +42,21 @@ export function bytes(n: number): string {
   return `${n} B`;
 }
 
+/** Human-readable label for a pipeline timing stage key. */
+export function stageName(key: string, labels?: (engine: string) => string): string {
+  if (key === 'preprocess') return 'Preprocess';
+  if (key === 'detect') return 'Detect lines';
+  if (key === 'rover') return 'ROVER vote';
+  if (key === 'tables') return 'Detect tables';
+  if (key === 'structure' || key === 'layout') return 'Layout structure';
+  if (key === 'calibrate') return 'Calibrate confidence';
+  if (key.startsWith('read:')) {
+    const eng = key.slice(5);
+    return `Read: ${labels ? labels(eng) : eng}`;
+  }
+  return key;
+}
+
 export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

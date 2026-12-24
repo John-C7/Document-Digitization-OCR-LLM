@@ -34,6 +34,53 @@ export interface RunOptions {
   detect_tables?: boolean;
   max_workers?: number;
   profile?: boolean;
+  coherence_rescore?: boolean;
+  coherence_backend?: 'ngram' | 'mlm_onnx';
+  coherence_lambda?: number;
+  coherence_lock_threshold?: number;
+  coherence_min_delta?: number;
+  multiview_retry_below?: number | null;
+  bypass_cache?: boolean;
+}
+
+export interface CacheStats {
+  tier1_hits: number;
+  tier1_misses: number;
+  tier2_hits: number;
+  tier2_rejects: number;
+  tier3_hits: number;
+  tier3_misses: number;
+  saved_ms: number;
+}
+
+export interface CacheStatsResponse extends CacheStats {
+  enabled: boolean;
+  db_path: string;
+  entries: number;
+  size_bytes: number;
+  size_mb: number;
+  max_mb: number;
+  ttl_days: number;
+  hit_rate: number;
+}
+
+export interface CacheClearResponse {
+  cleared: boolean;
+  removed_entries: number;
+  size_bytes: number;
+}
+
+export interface CoherenceEdit {
+  line_id: number;
+  word_idx: number;
+  original: string;
+  replacement: string;
+  candidates_scored: number;
+  ocr_score: number;
+  lm_score: number;
+  margin: number;
+  backend: string;
+  reason: string;
 }
 
 export interface Word {
@@ -52,7 +99,7 @@ export interface Word {
 
 export interface Line {
   id: number; box: Box; quad: number[][]; text: string; conf: number;
-  hypotheses: Record<string, { text: string; conf: number | null }>;
+  hypotheses: Record<string, { text: string; conf: number | null; alternatives?: [string, number][] }>;
   words: Word[];
   region_id?: string | null;
   reading_order?: number | null;
@@ -63,11 +110,14 @@ export interface Page {
   timings_ms: Record<string, number>;        // preprocess, detect, read:<engine>, rover
   images: Record<Stage, string>;             // URLs (JPEG)
   lines: Line[];
+  coherence_edits?: CoherenceEdit[];
   structure?: Record<string, unknown> | null;
   tables?: Record<string, unknown>[];
+  cache_stats?: CacheStats | null;
   profile?: { page_index: number; total_ms: number; peak_mem_kb: number | null;
               stages: { stage: string; wall_ms: number; cpu_ms: number; peak_mem_kb: number | null }[];
-              cold_start: boolean } | null;
+              cold_start: boolean;
+              cache_stats?: CacheStats | null } | null;
 }
 
 export type DiffOp =
@@ -304,4 +354,6 @@ export type RunEvent =
 // POST   /api/runs/{id}/extract JSON {custom_fields?, include_tables?} -> Run
 // POST   /api/runs/{id}/extract/verify JSON {field_id, status, value?} -> Run
 // GET    /api/runs/{id}/scripts -> ScriptAnalysis
+// GET    /api/cache/stats -> CacheStatsResponse
+// DELETE /api/cache -> CacheClearResponse
 // Errors: JSON {error: string} with 4xx/5xx; show the message, it says how to fix the problem.

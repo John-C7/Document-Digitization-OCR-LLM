@@ -17,7 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Runtime CTC & line-granularity integration (Phase 2):** Targets `HTRPipeline` `input_height` forwarding, `ctc_prefix_beam_search` and `ctc_best_path_with_spans` decoding in `htr_pipeline.reader.ctc`, and `CRNNEngine` `granularity="line"` mode while preserving legacy word-level behavior and keeping class attribute `CRNNEngine.case_aware = False`.
-- **Preserved v2 assets:** `notebooks/train_modern_htr_colab.ipynb` and the `OCR-LLM-Models/htr_v2` Drive workspace remain untouched. All unmeasured v2 T4 and v3 A100 metrics remain pending GPU run completion (zero fabricated numbers).
+- **Preserved v2 assets:** `notebooks/train_modern_htr_colab.ipynb` and the `OCR-LLM-Models/htr_v2` Drive workspace remain untouched.
+- **Completed GPU & local full-pipeline benchmarks (2026-12-24):** All HTR v3 L4 runs finished (`v3-multi-stage2` FP32: **4.84% CER / 16.37% WER** beam10 on full 2,915-line IAM test, **2.95% / 10.64%** on 1,084-line Bentham test, **0.18% / 1.33%** on Hard-ASCII 200 — beating fine-tuned 334M TrOCR on CER across all 3 suites). End-to-end `eval/run_eval.py --fresh` on Windows CPU dropped bundled samples ROVER from **3.2% / 19.2%** → **2.5% / 15.4%** (`1.4% / 6.7%` norm) and IAM CRNN-CTC from **83.7% / 101.8%** → **7.4% / 41.7%** raw (**4.6% / 19.2%** norm; see `docs/findings.md` for the IAM space-before-punctuation diagnostic).
+- **Eval harness & lint fixes:** `eval/run_eval.py` now reads `crnn`'s `case_aware` flag dynamically and searches `crnn` weights up to `2.0` on the dev split; fixed a pre-existing `react-hooks/set-state-in-effect` eslint error in `client/src/studio/SettingsPanel.tsx`.
+- **Merged `origin/main` (PR #8, Spec 1 coherence rescorer, Spec 2 SQLite WAL scan cache):** Cleanly merged with HTR v3 in `ctc.py`, `reader/__init__.py`, and `engines/crnn.py`. `models/reader.json` stays at v1 in git so `scripts/download_models.py` stays consistent for fresh clones.
 
 ## [Unreleased] - Modern HTR v2 Model, Optional TrOCR Engine & Colab GPU Pipeline - 2026-12-23
 
@@ -31,6 +34,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`HTRPipeline/htr_pipeline/reader/__init__.py`:** Reads and caches full `reader.json` metadata via `_load_model_meta()` while keeping `_load_model()` returning `(ort_session, chars)` and `transform(img, target_height=48)` backwards compatible.
 - **`backend/docdigitize/engines/crnn.py`:** Dynamically derives instance `self.case_aware` from loaded vocabulary (keeping class attribute `CRNNEngine.case_aware = False` unchanged for legacy models), adds mixed-case lexicon variants to `PrefixTree` when case-aware, and reports `architecture`, `version`, and `case_aware` in `vocab_summary()`.
 - **`models/rcnn_train.py`:** Converted to a deprecation wrapper delegating `main()` to `models/train_htr.py`.
+
+## [Unreleased] - Real-World QA, Fresh Benchmarks & Wave 2 Polish - 2026-12-23
+
+### Added
+- **Opt-in PaddleOCR CPU tuning (`config.py`, `engines/paddle.py`):** Added env-backed `PADDLE_DET_LIMIT_SIDE_LEN`, `PADDLE_DET_LIMIT_TYPE` (`min`/`max`), and `PADDLE_CPU_THREADS` forwarded only when set (defaults unchanged to preserve recall on dense historical handwriting).
+- **Studio polish & WCAG AA contrast (`client/src/`):** Added dedicated high-contrast text tokens (`--conf-low-ink`, `--conf-mid-ink`, `--conf-high-ink`, `--human-ink`), deepened light `--muted` (`#596170`), sticky desktop `WordInspector` and `.panel-right-head`, viewer dot-grid backdrop and Compare corner pills, chart axis baselines, and pure `stageName()` helper with `format.test.ts` (4 tests).
+- **Regression tests:** Added tests for disconnect cancellation (`test_api.py`), 404 CSV on zero tables and `peak_mem_kb` profiling (`test_backend_audit.py`), 2% non-Latin noise threshold (`test_multilingual.py`), PaddleOCR optional CPU knobs (`test_paddle_helpers.py`), and fixed `Page` stub fields (`test_eval.py`).
+- **Fresh benchmarks & documentation (`eval/RESULTS.md`, `eval/results.json`, `docs/findings.md`, `README.md`):** Re-ran `eval/run_eval.py --fresh` on Windows CPU (`samples` ROVER 3.2% CER / 19.2% WER; `iam` 8.0% CER / 30.6% WER), documented real-world 7-image QA findings and negative results (`rover.adaptive_weights`, CPU detection latency, 2-engine flag-recall collapse under `FLAG_BELOW=0.6`, layout edge cases), and added fresh Studio screenshots in `docs/screenshots/`.
+
+### Fixed
+- **Non-streaming `POST /api/runs` disconnect cancellation (`api.py`):** Polls `request.is_disconnected()` / `asyncio.CancelledError`, triggers `job.cancel.set()`, and returns `409` JSON so orphaned runs release `jobs.slot` and clean up partial files.
+- **`StageProfiler` `peak_mem_kb` (`pipeline.py`):** Wrapped `preprocess`, `detect`, `rover`, `tables`, and sequential `read:*` in `profiler.stage(...)` so `tracemalloc` records peak memory cleanly without racing across worker threads.
+- **Empty CSV export (`api.py`):** `GET /api/runs/{run_id}/export/csv` now returns HTTP `404` JSON instead of a silent 0-byte `200 OK` when no tables are detected.
+- **Spurious non-Latin script exclusion (`multilingual.py`):** Added `MIN_NON_LATIN_RATIO = 0.02` so tiny stray noise (e.g., 0.92% `Han` on `03_ledger_table_1860.jpg`) does not trigger experimental routing or exclude `crnn`.
+- **Studio UI bugs (`Studio.tsx`, `Viewer.tsx`, `HistoryDrawer.tsx`):** Fixed `ExtractTab` Jump highlight in Viewer, `Heatmap` `aria-pressed` mismatch when overlays are off, `HistoryDrawer` match-jump pill flex layout and date filter labels, and single-row 8-tab layout at 1440px.
 
 ## [Unreleased] - Phase 4 (Studio Redesign, Analytics Dashboard & P2 Capabilities) - 2026-12-22
 

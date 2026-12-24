@@ -1,5 +1,8 @@
-import { RotateCcw } from 'lucide-react';
-import type { EngineName, EngineStatus, Health } from '../api/types';
+import { useCallback, useEffect, useState } from 'react';
+import { RotateCcw, Trash2 } from 'lucide-react';
+import { api } from '../api/client';
+import type { CacheStatsResponse, EngineName, EngineStatus, Health } from '../api/types';
+import { formatCacheSummary } from '../lib/cache';
 import { ENGINES, engineClass, engineLabel } from '../lib/engines';
 import { defaults, type StudioSettings } from './settings';
 
@@ -38,6 +41,46 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
   const status = (e: EngineName) => health?.engines.find((x) => x.name === e);
   const pre = settings.preprocess;
   const setPre = (p: Partial<StudioSettings['preprocess']>) => update((s) => ({ ...s, preprocess: { ...s.preprocess, ...p } }));
+
+  const [cacheStats, setCacheStats] = useState<CacheStatsResponse | null>(null);
+  const [cacheClearing, setCacheClearing] = useState(false);
+  const [cacheError, setCacheError] = useState<string | null>(null);
+
+  const refreshCacheStats = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const next = await api.getCacheStats(signal);
+      if (!signal?.aborted) setCacheStats(next);
+    } catch {
+      if (!signal?.aborted) setCacheStats(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api.getCacheStats(ctrl.signal).then(
+      (next) => {
+        if (!ctrl.signal.aborted) setCacheStats(next);
+      },
+      () => {
+        if (!ctrl.signal.aborted) setCacheStats(null);
+      },
+    );
+    return () => ctrl.abort();
+  }, []);
+
+  const handleClearCache = useCallback(async () => {
+    setCacheClearing(true);
+    setCacheError(null);
+    try {
+      await api.clearCache();
+      await refreshCacheStats();
+    } catch (ex) {
+      setCacheError(ex instanceof Error ? ex.message : 'Failed to clear cache.');
+      await refreshCacheStats();
+    } finally {
+      setCacheClearing(false);
+    }
+  }, [refreshCacheStats]);
 
   return (
     <>
@@ -160,6 +203,81 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
             disabled={disabled}
           />
         </label>
+      </section>
+
+      <section className="panel-section" aria-labelledby="h-coh">
+        <h2 id="h-coh" className="panel-title">
+          Line coherence rescorer
+        </h2>
+        <label className="switch">
+          <span>Rescore flagged words</span>
+          <input
+            type="checkbox"
+            checked={settings.coherence_rescore}
+            onChange={(ev) => update((s) => ({ ...s, coherence_rescore: ev.target.checked }))}
+            disabled={disabled}
+          />
+        </label>
+        {settings.coherence_rescore && (
+          <div className="field-row">
+            <span className="field-label" id="coh-backend-label">
+              Backend
+            </span>
+            <div className="seg" role="radiogroup" aria-labelledby="coh-backend-label">
+              {([
+                { value: 'ngram', label: 'N-gram' },
+                { value: 'mlm_onnx', label: 'MLM (ONNX)' },
+              ] as const).map((b) => (
+                <button
+                  key={b.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={settings.coherence_backend === b.value}
+                  onClick={() => update((s) => ({ ...s, coherence_backend: b.value }))}
+                  disabled={disabled}
+                >
+                  {b.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <p className="hint">
+          Runs offline on flagged words only, picking among existing OCR candidates using line context.
+        </p>
+      </section>
+
+      <section className="panel-section" aria-labelledby="h-cache">
+        <div className="panel-title-row">
+          <h2 id="h-cache" className="panel-title">
+            Local scan cache
+          </h2>
+          <button
+            type="button"
+            className="btn btn-quiet btn-small"
+            onClick={() => void handleClearCache()}
+            disabled={disabled || cacheClearing || !cacheStats?.enabled || cacheStats.entries === 0}
+          >
+            <Trash2 aria-hidden /> Clear cache
+          </button>
+        </div>
+        <label className="switch">
+          <span>Bypass cache</span>
+          <input
+            type="checkbox"
+            checked={settings.bypass_cache}
+            onChange={(ev) => update((s) => ({ ...s, bypass_cache: ev.target.checked }))}
+            disabled={disabled}
+          />
+        </label>
+        <p className="hint num">
+          {cacheStats ? formatCacheSummary(cacheStats) : 'Forces fresh OCR when enabled. Live stats unavailable.'}
+        </p>
+        {cacheError && (
+          <p className="hint engine-error" role="alert">
+            {cacheError}
+          </p>
+        )}
       </section>
 
       <section className="panel-section" aria-labelledby="h-gt">

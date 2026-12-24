@@ -61,10 +61,15 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
     for p in pages:
         lines = []
         for line in p.lines:
+            hyp_dict = {}
+            for e, h in line.hypotheses.items():
+                hd = {"text": h.text, "conf": None if h.conf is None else round(h.conf, 3)}
+                if h.alternatives:
+                    hd["alternatives"] = [[t, round(float(s), 4)] for t, s in h.alternatives]
+                hyp_dict[e] = hd
             line_dict = {"id": line.id, "box": list(line.box), "quad": line.quad, "text": line.text,
                          "conf": line.conf,
-                         "hypotheses": {e: {"text": h.text, "conf": None if h.conf is None else round(h.conf, 3)}
-                                        for e, h in line.hypotheses.items()},
+                         "hypotheses": hyp_dict,
                          "words": [asdict(w) | {"box": list(w.box) if w.box else None} for w in line.words]}
             if line.region_id is not None:
                 line_dict["region_id"] = line.region_id
@@ -74,13 +79,16 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
         page_dict = {"index": p.index, "width": p.width, "height": p.height, "skew_deg": p.skew_deg,
                      "detector": p.detector, "timings_ms": p.timings_ms,
                      "images": {s: f"/api/runs/{run_id}/pages/{p.index}/{s}.jpg" for s in STAGES},
-                     "lines": lines}
+                     "lines": lines,
+                     "coherence_edits": list(p.coherence_edits)}
         if p.structure is not None:
             page_dict["structure"] = p.structure
         if p.tables:
             page_dict["tables"] = p.tables
         if p.profile is not None:
             page_dict["profile"] = p.profile
+        if p.cache_stats is not None:
+            page_dict["cache_stats"] = p.cache_stats
         page_dicts.append(page_dict)
     words = [w for p in page_dicts for line in p["lines"] for w in line["words"]]
     used = sorted({e for p in pages for line in p.lines for e in line.hypotheses},
@@ -94,7 +102,14 @@ def build(run_id: str, name: str, kind: str, sample_id: str | None, opts: RunOpt
                        "analyze_structure": opts.analyze_structure,
                        "detect_tables": opts.detect_tables,
                        "max_workers": opts.max_workers,
-                       "profile": opts.profile},
+                       "profile": opts.profile,
+                       "coherence_rescore": opts.coherence_rescore,
+                       "coherence_backend": opts.coherence_backend,
+                       "coherence_lambda": opts.coherence_lambda,
+                       "coherence_lock_threshold": opts.coherence_lock_threshold,
+                       "coherence_min_delta": opts.coherence_min_delta,
+                       "multiview_retry_below": opts.multiview_retry_below,
+                       "bypass_cache": opts.bypass_cache},
            "engines_used": used,
            "engines": [{k: s[k] for k in ("name", "label", "version", "model", "case_aware")}
                        for s in engine_statuses() if s["name"] in used],

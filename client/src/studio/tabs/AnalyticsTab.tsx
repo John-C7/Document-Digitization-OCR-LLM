@@ -24,7 +24,7 @@ import {
   type DatasetResults,
   type EvalResults,
 } from '../../lib/eval';
-import { ms, pct } from '../../lib/format';
+import { ms, pct, stageName } from '../../lib/format';
 import { useWidth } from '../../lib/useWidth';
 import '../../styles/analytics.css';
 
@@ -82,6 +82,7 @@ function WerBars({ rows, title }: { rows: BarRow[]; title: string }) {
             </g>
           );
         })}
+        <line x1={labelW} x2={labelW + plotW} y1={top + rows.length * rowH} y2={top + rows.length * rowH} className="axis" />
       </svg>
     </div>
   );
@@ -91,7 +92,7 @@ function WerBars({ rows, title }: { rows: BarRow[]; title: string }) {
 function ConfidenceHistogramChart({ bins }: { bins: ConfidenceBin[] }) {
   const [ref, width] = useWidth<HTMLDivElement>(460);
   const w = Math.max(260, width);
-  const m = { l: 38, r: 12, t: 28, b: 36 };
+  const m = { l: 38, r: 12, t: 36, b: 36 };
   const plotW = w - m.l - m.r;
   const plotH = 150;
   const H = plotH + m.t + m.b;
@@ -368,7 +369,7 @@ export function AnalyticsTab({ run, labels }: Props) {
             {latency.stages.map((st) => (
               <li key={st.stage} className="latency-row">
                 <div className="latency-meta">
-                  <span className="latency-stage">{st.stage}</span>
+                  <span className="latency-stage">{stageName(st.stage, labels)}</span>
                   <span className="latency-val">
                     {ms(st.totalMs)} ({pct(st.share, 0)}%)
                   </span>

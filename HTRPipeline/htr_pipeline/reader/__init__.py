@@ -16,9 +16,24 @@ from .ctc import (
     PrefixTree,
     ctc_best_path,
     ctc_best_path_with_spans as ctc_best_path_with_spans,
+    ctc_kenlm_beam_search,
     ctc_prefix_beam_search,
+    ctc_prefix_beam_search_top_k,
     ctc_single_word_beam_search,
 )
+
+__all__ = [
+    'PrefixTree',
+    'ctc_best_path',
+    'ctc_best_path_with_spans',
+    'ctc_kenlm_beam_search',
+    'ctc_prefix_beam_search',
+    'ctc_prefix_beam_search_top_k',
+    'ctc_single_word_beam_search',
+    'model_sha256',
+    'read',
+    'transform',
+]
 
 _GPU_PROVIDERS = (
     'CUDAExecutionProvider',

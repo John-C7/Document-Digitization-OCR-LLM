@@ -21,7 +21,7 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-feature-settings: 'kern' 1;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 img,
@@ -365,12 +365,12 @@ input[type='checkbox'] {
 .chip {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
-  padding: 4px 9px;
+  gap: 5px;
+  padding: 3px 8px;
   border: 1px solid var(--rule);
   border-radius: 999px;
   background: var(--surface);
-  font-size: var(--fs-xs);
+  font-size: 0.78rem;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -468,14 +468,17 @@ table.booktabs tbody th {
 /* Confidence: three bins, never colour alone (the legend and hover carry the number). */
 .c-low {
   --c: var(--conf-low);
+  --c-ink: var(--conf-low-ink);
 }
 
 .c-mid {
   --c: var(--conf-mid);
+  --c-ink: var(--conf-mid-ink);
 }
 
 .c-high {
   --c: var(--conf-high);
+  --c-ink: var(--conf-high-ink);
 }
 
 .swatch {
@@ -574,7 +577,7 @@ table.booktabs tbody th {
 
 .popover .pv-conf {
   font-family: var(--font-mono);
-  color: var(--c);
+  color: var(--c-ink, var(--c));
   font-weight: 600;
   white-space: nowrap;
 }
@@ -672,7 +675,7 @@ table.booktabs tbody th {
 }
 
 .notice.warn svg {
-  color: var(--conf-mid);
+  color: var(--conf-mid-ink);
 }
 
 .spin {

@@ -597,7 +597,10 @@ export default function Studio() {
       if (loc.line_id != null) {
         setSelectedLine(loc.line_id);
         const wi = loc.word_indices.length ? loc.word_indices[0] : null;
-        if (wi != null) setSelectedWord({ line: loc.line_id, word: wi });
+        setSelectedWord(wi != null ? { line: loc.line_id, word: wi } : null);
+      } else {
+        setSelectedLine(null);
+        setSelectedWord(null);
       }
       setHot(null);
       setFocusToken((n) => n + 1);
@@ -728,7 +731,7 @@ export default function Studio() {
       ? { line: reviewFocus.line, word: reviewFocus.word }
       : findOpen && findIdx >= 0 && matches[findIdx]?.page === pageIndex
         ? { line: matches[findIdx].line, word: matches[findIdx].word }
-        : selectedWord && tab === 'transcript'
+        : selectedWord && (tab === 'transcript' || tab === 'extract')
           ? selectedWord
           : null;
 
@@ -936,20 +939,22 @@ export default function Studio() {
         <section className="panel panel-right" aria-label="Results">
           {shown ? (
             <>
-              <div className="tabbar">
-                <TabList tabs={tabs} active={tab} onChange={setTab} idPrefix="res" label="Results" />
+              <div className="panel-right-head">
+                <div className="tabbar">
+                  <TabList tabs={tabs} active={tab} onChange={setTab} idPrefix="res" label="Results" />
+                </div>
+                {findOpen && (
+                  <FindBar
+                    query={findQ}
+                    onQuery={onFindQuery}
+                    count={matches.length}
+                    index={findIdx}
+                    onStep={stepMatch}
+                    onClose={closeFind}
+                    focusToken={findFocus}
+                  />
+                )}
               </div>
-              {findOpen && (
-                <FindBar
-                  query={findQ}
-                  onQuery={onFindQuery}
-                  count={matches.length}
-                  index={findIdx}
-                  onStep={stepMatch}
-                  onClose={closeFind}
-                  focusToken={findFocus}
-                />
-              )}
               <div
                 role="tabpanel"
                 id={`res-panel-${tab}`}

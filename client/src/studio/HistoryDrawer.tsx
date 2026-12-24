@@ -192,12 +192,30 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
               <input type="checkbox" checked={onlyReviewed} onChange={(e) => setOnlyReviewed(e.target.checked)} />
               Reviewed
             </label>
+            {(onlyCorrected || onlyReviewed || dateFrom || dateTo || mode !== 'hybrid' || q.trim()) && (
+              <button
+                type="button"
+                className="btn btn-small btn-quiet history-clear-btn"
+                onClick={() => {
+                  setQ('');
+                  setMode('hybrid');
+                  setOnlyCorrected(false);
+                  setOnlyReviewed(false);
+                  setDateFrom('');
+                  setDateTo('');
+                }}
+              >
+                Clear filters
+              </button>
+            )}
+          </div>
+          <div className="history-filter-row">
             <label className="history-date">
-              <span className="visually-hidden">From date</span>
+              <span>From</span>
               <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} aria-label="From date" />
             </label>
             <label className="history-date">
-              <span className="visually-hidden">To date</span>
+              <span>To</span>
               <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} aria-label="To date" />
             </label>
           </div>
@@ -258,38 +276,54 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
           <ul className="history-list">
             {runs.map((r) => (
               <li key={r.id} className={`history-item${r.id === currentId ? ' current' : ''}`}>
-                <button
-                  type="button"
-                  className="history-open"
-                  onClick={() => {
-                    if (onOpenRun(r.id) !== false) onClose();
-                  }}
-                  aria-current={r.id === currentId ? 'true' : undefined}
-                >
-                  <span className="history-thumb" aria-hidden>
-                    {r.thumb && <img src={r.thumb} alt="" loading="lazy" />}
-                  </span>
-                  <span className="history-text">
-                    <span className="history-name">{r.name}</span>
-                    <span className="history-meta">
-                      {dateTime(r.created_at)} · {r.lines} {r.lines === 1 ? 'line' : 'lines'}
-                      {r.pages > 1 ? ` · ${r.pages} pages` : ''}
+                <div className="history-row-main">
+                  <button
+                    type="button"
+                    className="history-open"
+                    onClick={() => {
+                      if (onOpenRun(r.id) !== false) onClose();
+                    }}
+                    aria-current={r.id === currentId ? 'true' : undefined}
+                  >
+                    <span className="history-thumb" aria-hidden>
+                      {r.thumb && <img src={r.thumb} alt="" loading="lazy" />}
                     </span>
-                    <span className="history-meta">
-                      <span className={`dot ${confClass(r.mean_conf)}`} aria-hidden /> mean conf. {pct(r.mean_conf, 0)}%
-                      {r.corrected ? ' · corrected' : ''}
-                      {r.reviewed ? ` · checked ${r.reviewed[0]}/${r.reviewed[1]}` : ''}
-                    </span>
-                    {r.match && (
-                      <span className="history-snippet">
-                        {r.match.before}
-                        <mark>{r.match.hit}</mark>
-                        {r.match.after}
-                        {r.hits && r.hits > 1 ? <span className="hint"> ({r.hits} hits)</span> : null}
+                    <span className="history-text">
+                      <span className="history-name">{r.name}</span>
+                      <span className="history-meta">
+                        {dateTime(r.created_at)} · {r.lines} {r.lines === 1 ? 'line' : 'lines'}
+                        {r.pages > 1 ? ` · ${r.pages} pages` : ''}
                       </span>
-                    )}
-                  </span>
-                </button>
+                      <span className="history-meta">
+                        <span className={`dot ${confClass(r.mean_conf)}`} aria-hidden /> mean conf. {pct(r.mean_conf, 0)}%
+                        {r.corrected ? ' · corrected' : ''}
+                        {r.reviewed ? ` · checked ${r.reviewed[0]}/${r.reviewed[1]}` : ''}
+                      </span>
+                      {r.match && (
+                        <span className="history-snippet">
+                          {r.match.before}
+                          <mark>{r.match.hit}</mark>
+                          {r.match.after}
+                          {r.hits && r.hits > 1 ? <span className="hint"> ({r.hits} hits)</span> : null}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                  {confirm === r.id ? (
+                    <div className="history-confirm">
+                      <button type="button" className="btn btn-small btn-danger" onClick={() => remove(r.id)}>
+                        Delete
+                      </button>
+                      <button type="button" className="btn btn-small btn-quiet" onClick={() => setConfirm(null)}>
+                        Keep
+                      </button>
+                    </div>
+                  ) : (
+                    <button type="button" className="icon-btn" aria-label={`Delete run ${r.name}, ${dateTime(r.created_at)}`} onClick={() => setConfirm(r.id)}>
+                      <Trash2 aria-hidden />
+                    </button>
+                  )}
+                </div>
                 {'locations' in r && r.locations.length > 0 && onOpenLocation && (
                   <div className="history-locations" aria-label="Match locations">
                     {r.locations.slice(0, 3).map((loc, idx) => (
@@ -305,20 +339,6 @@ export function HistoryDrawer({ open, onClose, currentId, onOpenRun, onOpenLocat
                       </button>
                     ))}
                   </div>
-                )}
-                {confirm === r.id ? (
-                  <div className="history-confirm">
-                    <button type="button" className="btn btn-small btn-danger" onClick={() => remove(r.id)}>
-                      Delete
-                    </button>
-                    <button type="button" className="btn btn-small btn-quiet" onClick={() => setConfirm(null)}>
-                      Keep
-                    </button>
-                  </div>
-                ) : (
-                  <button type="button" className="icon-btn" aria-label={`Delete run ${r.name}, ${dateTime(r.created_at)}`} onClick={() => setConfirm(r.id)}>
-                    <Trash2 aria-hidden />
-                  </button>
                 )}
               </li>
             ))}

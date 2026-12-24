@@ -26,6 +26,16 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def _opt_int(name: str) -> int | None:
+    v = _env(name)
+    if not v:
+        return None
+    try:
+        return int(v)
+    except ValueError as ex:
+        raise ValueError(f"Environment variable {name} must be an integer, got {v!r}") from ex
+
+
 def _flag(name: str, default: bool) -> bool:
     v = _env(name)
     return default if not v else v.lower() in ("1", "true", "yes", "on")
@@ -52,6 +62,13 @@ class Settings:
         e.strip() for e in (_env("ENGINES") or "paddle,crnn,tesseract,easyocr").split(",") if e.strip()))
     paddle_det_model: str = field(default_factory=lambda: _env("PADDLE_DET_MODEL", "PP-OCRv6_medium_det"))
     paddle_rec_model: str = field(default_factory=lambda: _env("PADDLE_REC_MODEL", "PP-OCRv6_medium_rec"))
+    paddle_det_limit_side_len: int | None = field(
+        default_factory=lambda: _opt_int("PADDLE_DET_LIMIT_SIDE_LEN")
+    )
+    paddle_det_limit_type: str = field(default_factory=lambda: _env("PADDLE_DET_LIMIT_TYPE").lower())
+    paddle_cpu_threads: int | None = field(
+        default_factory=lambda: _opt_int("PADDLE_CPU_THREADS")
+    )
     tesseract_cmd: str = field(default_factory=lambda: _env("TESSERACT_CMD"))
     trocr_model: str = field(default_factory=lambda: _env("TROCR_MODEL", "microsoft/trocr-base-handwritten"))
     trocr_max_new_tokens: int = field(default_factory=lambda: int(_env("TROCR_MAX_NEW_TOKENS", "64")))
@@ -77,6 +94,16 @@ class Settings:
     use_gpu: bool = field(default_factory=lambda: _flag("DOCDIGITIZE_USE_GPU", False))
     require_cloud_consent: bool = field(default_factory=lambda: _flag("REQUIRE_CLOUD_CONSENT", False))
     run_retention_days: float = field(default_factory=lambda: float(_env("RUN_RETENTION_DAYS", "0")))
+
+    crnn_kenlm_path: str = field(default_factory=lambda: _env("CRNN_KENLM_PATH"))
+    crnn_kenlm_alpha: float = field(default_factory=lambda: float(_env("CRNN_KENLM_ALPHA", "0.5")))
+    crnn_kenlm_beta: float = field(default_factory=lambda: float(_env("CRNN_KENLM_BETA", "1.0")))
+    coherence_mlm_onnx_path: str = field(default_factory=lambda: _env("COHERENCE_MLM_ONNX_PATH"))
+
+    ocr_cache_enabled: bool = field(default_factory=lambda: _flag("OCR_CACHE_ENABLED", True))
+    ocr_cache_dir: Path = field(default_factory=lambda: Path(_env("OCR_CACHE_DIR") or REPO / "backend" / ".cache"))
+    ocr_cache_max_mb: int = field(default_factory=lambda: max(0, int(_env("OCR_CACHE_MAX_MB", "512"))))
+    ocr_cache_ttl_days: int = field(default_factory=lambda: max(0, int(_env("OCR_CACHE_TTL_DAYS", "30"))))
 
 
 settings = Settings()

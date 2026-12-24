@@ -216,16 +216,126 @@ HTR v3 upgrades the model, data pipeline, decoding, and A100 training workflow i
 - **CTC decoding (`htr_pipeline.reader.ctc`):** Adds `ctc_prefix_beam_search` and `ctc_best_path_with_spans` alongside greedy `ctc_best_path`.
 - **`CRNNEngine`:** Supports `granularity="line"` mode for full-line v3 Conformer-CTC inference while preserving legacy word-level mode and keeping the class attribute `CRNNEngine.case_aware = False`.
 
-### GPU benchmarks (v2 T4 measured; v3 A100 pending)
+### GPU benchmarks (v2 T4 & v3 L4 measured from `benchmark_report_v3.json`)
 
-All v3 A100 entries below are **Pending GPU run completion**. Exact measured values will be populated directly from `benchmark_report_v3.json` (v3 A100) and local `make eval`.
+Exact measured values populated directly from `benchmark_report_v3.json` (Colab NVIDIA L4 run completed 2026-12-24 09:31 IST; `iam_test_full`: 2,915 lines, `bentham_test_disjoint`: 1,084 lines, `hard_ascii_200`: 200 synthetic hard-ASCII lines).
 
-| Model / Variant | Input H | Decoder | IAM Test CER / WER | Bentham / GNHK Test (writer-disjoint) CER / WER | Hard-ASCII (200) CER / WER | Size (MB) / CPU ms/line |
+| Model / Variant | Input H | Decoder | IAM Test (2,915) CER / WER | Bentham Test (1,084) CER / WER | Hard-ASCII (200) CER / WER | Size (MB) / ms/line |
 |---|---|---|---|---|---|---|
-| v2 T4 `hybrid_cnn_transformer_ctc` (FP32) | 48 | greedy | 10.53% / 36.12% (250-line IAM test); checkpoint full-split 8.15% / 29.90% | N/A | N/A | 19.54 MB / 68.91 ms/line CPU |
-| v2 T4 `hybrid_cnn_transformer_ctc` (INT8) | 48 | greedy | 10.55% / 35.83% (250-line IAM test) | N/A | N/A | 5.82 MB / 364.05 ms/line CPU |
-| Zero-shot `trocr_base_handwritten` (baseline) | ViT | beam/greedy | 4.94% / 12.72% (250-line IAM test) | N/A | N/A | CUDA 226.29 ms/line |
-| v3 A100 `v3-iam-only` (`conformer_ctc`, FP32) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
-| v3 A100 `v3-multi-stage2` (`conformer_ctc`, FP32) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
-| v3 A100 `v3-multi-stage2` (`conformer_ctc`, INT8) | 64 | greedy / prefix beam | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
-| Track B `trocr_v3` (fine-tuned) | ViT | beam/greedy | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion | Pending GPU run completion |
+| v2 T4 `hybrid_cnn_transformer_ctc` (FP32) | 48 | greedy | 11.61% / 37.77% (case-folded 11.34%) | 32.96% / 72.17% | 57.31% / 132.96% | 19.54 MB / 20.24 ms CPU |
+| v2 T4 `hybrid_cnn_transformer_ctc` (FP32) | 48 | beam10 | 11.40% / 37.22% (case-folded 11.13%) | 32.39% / 71.58% | 56.88% / 131.64% | 19.54 MB / 36.53 ms CPU |
+| v3 L4 `v3-iam-only` (`conformer_ctc`, FP32) | 64 | greedy | 12.90% / 37.86% (case-folded 12.61%) | 32.74% / 69.45% | 70.41% / 126.11% | 60.43 MB / 66.18 ms CPU |
+| v3 L4 `v3-iam-only` (`conformer_ctc`, FP32) | 64 | beam10 | 12.62% / 37.16% (case-folded 12.32%) | 32.24% / 68.67% | 70.16% / 127.43% | 60.43 MB / 86.30 ms CPU |
+| **v3 L4 `v3-multi-stage2` (`conformer_ctc`, FP32)** | **64** | **greedy** | **4.88% / 16.54% (case-folded 4.61%)** | **2.96% / 10.68%** | **0.18% / 1.33%** | **60.43 MB / 61.48 ms CPU** |
+| **v3 L4 `v3-multi-stage2` (`conformer_ctc`, FP32)** | **64** | **beam10** | **4.84% / 16.37% (case-folded 4.57%)** | **2.95% / 10.64%** | **0.18% / 1.33%** | **60.43 MB / 78.14 ms CPU** |
+| v3 L4 `v3-multi-stage2` (`conformer_ctc`, INT8) | 64 | greedy | 4.88% / 16.53% (case-folded 4.60%) | 2.97% / 10.71% | 0.18% / 1.33% | 16.10 MB / 120.76 ms CPU |
+| v3 L4 `v3-multi-stage2` (`conformer_ctc`, INT8) | 64 | beam10 | 4.84% / 16.34% (case-folded 4.57%) | 2.94% / 10.57% | 0.18% / 1.33% | 16.10 MB / 133.04 ms CPU |
+| Track B `trocr_v3` (fine-tuned 334M) | ViT | beam/greedy | 5.24% / 13.00% (case-folded 5.05%) | 3.88% / 11.32% | 28.27% / 150.66% | CUDA L4 47.19 ms/line |
+
+Key takeaways:
+- **Multi-dataset curriculum (`v3-multi-stage1` → `v3-multi-stage2`) drove almost the entire gain:** IAM-only `conformer_ctc` (12.90% IAM CER) showed slight overfitting/scale hunger compared to v2 T4, whereas Stage 1 multi-dataset pretraining (85,345 lines: IAM + Bentham + RIMES + 60k synthetic) followed by Stage 2 real English fine-tuning (`v3-multi-stage2`) cut IAM CER **2.4×** (11.61% → **4.88%**), Bentham CER **11.1×** (32.96% → **2.96%**), and Hard-ASCII CER **318×** (57.31% → **0.18%**).
+- **60 MB CPU Conformer-CTC beat 334M GPU TrOCR on CER across all three suites** (IAM 4.84% vs 5.24%, Bentham 2.95% vs 3.88%, Hard-ASCII 0.18% vs 28.27%) and beat TrOCR on Bentham WER (10.64% vs 11.32%).
+- **FP32 beats INT8 on CPU latency:** `v3-stage2-int8` matches FP32 accuracy (`16.10 MB`, 3.75× smaller) but is **~2× slower on CPU** (120.76 ms vs 61.48 ms greedy on IAM). FP32 `reader.onnx` is recommended for local CPU deployment.
+- **Stage 1 & Stage 2 checkpoints verified:** `stage1_pretrain/best_htr_v3.pt` (228.1 MB, all 25/25 epochs, `val_cer=0.0325`, held-out 4,777-line test `CER=0.0416`, `WER=0.1481`, `T=1.3101`) initialized Stage 2 (`v3-multi-stage2`, all 40/40 epochs, `val_cer=0.0287`, `val_wer=0.1104`, `T=1.2111`, held-out 3,999-line test `CER=0.0405`, `WER=0.1411`).
+- **v2 T4 reference (250-line IAM subset from `htr_v2/benchmark_report.json`):** legacy v1 CRNN 46.62% / 99.84% (106.76 ms CPU), v2 T4 FP32 10.53% / 36.12% (68.91 ms CPU), zero-shot `trocr_base_handwritten` 4.94% / 12.72% (226.29 ms CUDA).
+
+### Local full-pipeline benchmark with HTR v3 (`eval/run_eval.py --fresh`, 2026-12-24, AMD64 Windows CPU)
+
+Installed FP32 `v3-multi-stage2` (`conformer_ctc` v3.0, `input_height=64`, `granularity=line`, `case_aware=True`, `temperature=1.2111`, `model_hash: 1cdc7229...`) locally and ran the full 4-engine pipeline end-to-end (`eval/RESULTS.md`, `eval/results.json`, `client/src/data/results.json`). `DEFAULT_WEIGHTS` was kept at `{'paddle': 1.0, 'crnn': 0.59, 'tesseract': 0.0, 'easyocr': 0.0}` (`LEXICON_BONUS = 2.0`) for compatibility with fresh clones that download v1 weights; `eval/run_eval.py` now reads `crnn`'s `case_aware` flag dynamically and searches `crnn` up to `2.0` on the dev split.
+
+| System | Samples (3 pages) Raw CER / WER | Samples Norm CER / WER | IAM (100 lines) Raw CER / WER | IAM Norm CER / WER |
+|---|---:|---:|---:|---:|
+| PP-OCRv6 (medium) | 4.6 / 24.0 | 3.8 / 17.1 | 9.0 / 34.4 | 7.8 / 28.4 |
+| Custom CRNN-CTC **v1** (baseline from 2026-12-23) | 81.2 / 99.0 | — | 83.7 / 101.8 | — |
+| **Custom CRNN-CTC v3 (`conformer_ctc`, raw)** | **3.9 / 37.5** | **0.5 / 4.8** | **7.4 / 41.7** | **4.6 / 19.2** |
+| Tesseract 5 | 37.3 / 80.8 | 35.9 / 77.1 | 40.7 / 81.7 | 38.3 / 74.0 |
+| EasyOCR | 42.9 / 97.1 | 41.0 / 94.3 | 44.4 / 97.1 | 42.2 / 88.5 |
+| ROVER, equal weights | 6.1 / 23.1 | 2.6 / 8.6 | 9.5 / 32.3 | 6.2 / 18.6 |
+| ROVER (default, v1 baseline) | 3.2 / 19.2 | — | 8.0 / 30.6 | — |
+| **ROVER (default, with HTR v3)** | **2.5 / 15.4** | **1.4 / 6.7** | **8.3 / 30.3** | **6.7 / 22.7** |
+| ROVER (adaptive weights) | 2.5 / 15.4 | 1.4 / 6.7 | 9.0 / 32.4 | 6.5 / 22.1 |
+| **ROVER (50-line dev-tuned on 50 held-out IAM lines)** | — | — | **8.7% CER** (vs 9.2% default, 10.8% Paddle) | — |
+
+Key end-to-end findings:
+- **Normalized accuracy breakthrough:** HTR v3 alone reached **0.5% norm CER / 4.8% norm WER** on bundled samples (vs PP-OCRv6 3.8% / 17.1%) and **4.6% norm CER / 19.2% norm WER** on IAM (vs PP-OCRv6 7.8% / 28.4%). On bundled samples, ROVER (default) improved from **3.2% / 19.2%** → **2.5% / 15.4%** raw (**1.4% / 6.7%** norm; paired bootstrap vs Paddle: **-2.03 pp CER** `[-4.29, -1.20]`, **-8.65 pp WER** `[-19.35, -5.13]`).
+- **IAM space-before-punctuation insight (follow-up opportunity, not shipped in this PR):** Raw `crnn` v3 emits IAM-tokenized spaces before punctuation (e.g., `"operations ."`, `"dark ;"`, `"station ,"`), inflating raw WER from ~15% to 37.5% on samples and ~21% to 41.7% on IAM. A read-only diagnostic regex (`re.sub(r"\s+([.,;:!?])", r"\1", text)`) on cached CRNN v3 outputs dropped:
+  - Samples: `3.90% CER / 37.50% WER` → **`1.69% CER / 15.38% WER`** (`0.52% / 4.76%` norm).
+  - IAM: `7.36% CER / 41.71% WER` → **`5.15% CER / 21.36% WER`** (`4.64% / 19.25%` norm).
+  Because HTR v3 was trained on IAM-style tokenized transcripts, adding an opt-in or model-metadata-gated punctuation despacer in a follow-up PR is the single highest-leverage post-processing improvement remaining.
+- **Dev-split symmetric weight search:** With `crnn` searched up to `2.0` strictly on the 50-line IAM dev half, the best weights were `{'paddle': 1.0, 'crnn': 1.0, 'tesseract': 0.9, 'easyocr': 0.0}`, `lexicon_bonus=2.0`, scoring **8.7% CER** on the 50 held-out lines vs **9.2%** default (**-0.48 pp** `[-2.19, +1.07]`) and **10.8%** PP-OCRv6 alone.
+- **Coherence rescorer ablation (read-only on cached HTR v3 outputs, default lexical fallback):**
+  - Samples (`n=3`): `0` edits (`2.54% CER / 15.38% WER` unchanged).
+  - IAM (`n=100`): `2` edits (`8.26% → 8.49% CER`, `30.28% WER` unchanged; +0.23 pp CER). Remains opt-in.
+- **Calibration & negative results:**
+  - Samples: ECE **0.106**, Brier **0.077** (103 words, 0.0% flag recall under `FLAG_BELOW=0.6`, 2 deletions).
+  - IAM: ECE **0.155**, Brier **0.139** (754 words, 5.0% flag recall under `FLAG_BELOW=0.6`, 25 deletions; `rover_adaptive` worsened IAM by **+0.78 pp CER** `[+0.22, +1.35]` / **+2.14 pp WER** `[+0.85, +3.68]`).
+- **Stage latency (Windows CPU):** Samples mean **41.52 s/page** (`detect=37,197.5 ms`, `read:crnn=990.3 ms`, `read:easyocr=2,669.1 ms`, `read:tesseract=2,453.8 ms`, `rover=319.0 ms`; peak Python heap `216.6 MB`). IAM mean **5.20 s/line** (`detect=4,487.2 ms`, `read:crnn=203.8 ms`, `read:easyocr=423.9 ms`, `read:tesseract=438.4 ms`, `rover=13.2 ms`; peak Python heap `24.0 MB`).
+- **LLM correction / selective VLM:** **unmeasured** (no Ollama at `localhost:11434`, `GEMINI_API_KEY` and `OPENAI_API_KEY` unset).
+- **Note on `models/reader.json`:** Git retains v1's 42-symbol `models/reader.json` so fresh clones that fetch v1 `reader.onnx` via `scripts/download_models.py` continue working; HTR v3 `reader.onnx` + `reader.json` are deployed locally from `htr_v3_bundle.zip`.
+
+## Real-world QA, benchmarks & Wave 2 fixes (2026-12-23)
+
+### Real-world sample QA (7 open-license images + synthesized 3-page PDF, outside repo)
+
+Live E2E testing ran against 7 Wikimedia Commons handwritten images (kept outside the git repository)
+and a synthesized 3-page PDF (`combined_multipage_handwritten_3p.pdf`).
+
+- **Verified ground-truth sample (`01_historical_letter_1746.jpg`, 1010×1507, 2,104 chars / 399 words, 18th-c. cursive):**
+  - `paddle`: CER **22.81%**, WER **49.12%** (norm 22.42% / 46.60%)
+  - `crnn`: CER 84.41%, WER 98.75% (norm 40.95% / 77.83%)
+  - `easyocr`: CER 59.65%, WER 98.75% (norm 57.28% / 96.98%)
+  - `tesseract`: CER 86.03%, WER 99.25% (norm 84.81% / 98.99%)
+  - `rover` (default): CER **23.00%**, WER **48.37%** (norm 22.62% / 45.84%; ECE **0.091**, Brier **0.2034**, flagged error rate 80.0% vs 32.1%, flag recall **11.0%**, 62 deletions)
+  - `rover_adaptive` (`crnn→0.63`): CER **23.34%**, WER **49.87%** (norm 22.91% / 47.61%; flag recall 21.7%)
+- **Table recognition (`03_ledger_table_1860.jpg`, 1794×2204):** Detected 1 table (**6×3**) with valid `547 B` CSV export. PaddleOCR hallucinated 3 stray `Han` characters (`0.92%` ratio), previously triggering experimental multilingual exclusion of `crnn` (fixed in Wave 2).
+- **Downstream extraction (`05_inn_receipt_cursive.jpg`, 1153×750):** OCR garbled currency/amount tokens (`£ 880` → `£ 88o`, `100 Pounds` → `Ioe Pound5n. o. o`), causing regex `POST /api/runs/{id}/extract` to miss amount and date (returned `Title` only).
+- **3-page PDF (`combined_multipage_handwritten_3p.pdf`):** Completed in **309.89 s** wall time (`decode: 560.5 ms`; p0: 25 lines / 59.2 s, p1: 3 lines / 136.9 s, p2: 7 lines / 113.1 s).
+- **Working E2E flows verified live:** stage images (`original`, `deskewed`, `binary`, `enhanced`), `422` policy/config guards for unconfigured LLM/VLM, human review propagation across `txt`/`md`/`json`/`page`/`alto`/`pdf` and `lexical`/`semantic`/`hybrid` search, `extract`/`verify` with `source_location`, batch upload dedupe/cancel, and strict error codes (`404`/`422`).
+
+### Fresh standard benchmarks (`eval/run_eval.py --fresh`, 2026-12-23, AMD64 Windows, CPU)
+
+Commit `6e06369+dirty`, `DEFAULT_WEIGHTS = {paddle: 1.0, crnn: 0.59, tesseract: 0.0, easyocr: 0.0}`,
+`LEXICON_BONUS = 2.0`. LLM correction / selective VLM: **unmeasured** (no Ollama at `localhost:11434`,
+`GEMINI_API_KEY` and `OPENAI_API_KEY` unset). Full tables in `eval/RESULTS.md`.
+
+| System | Samples (3 pages) CER / WER | IAM (100 lines) CER / WER |
+|---|---:|---:|
+| PP-OCRv6 (medium) | 4.6 / 24.0 | 9.0 / 34.4 |
+| Custom CRNN-CTC | 81.2 / 99.0 | 83.7 / 101.8 |
+| Tesseract 5 | 37.3 / 80.8 | 40.7 / 81.7 |
+| EasyOCR | 42.9 / 97.1 | 44.4 / 97.1 |
+| ROVER, equal weights | 6.3 / 27.9 | 11.1 / 35.4 |
+| ROVER, no lexicon bonus | 4.6 / 24.0 | 9.0 / 34.4 |
+| **ROVER (default)** | **3.2 / 19.2** | **8.0 / 30.6** |
+| ROVER (adaptive weights) | 3.2 / 19.2 | 8.2 / 31.2 |
+
+- **Paired bootstrap (`rover_vs_paddle`, 1000 resamples, seed 0, 95% CI):**
+  - Samples: CER **-1.36 pp** `[-2.94, -0.72]`, WER **-4.81 pp** `[-12.90, -2.56]`.
+  - IAM: CER **-0.97 pp** `[-1.47, -0.51]`, WER **-3.77 pp** `[-5.11, -2.47]`.
+- **Held-out 50-line IAM split:** dev-searched `{'paddle': 1.0, 'crnn': 0.5, 'tesseract': 0.0, 'easyocr': 0.0}`, lexicon bonus `2.0` → CER **9.6%** (default **9.2%**, PP-OCRv6 alone **10.8%**; tuned − default `+0.38 pp [-0.10, +0.90]`).
+- **Preprocessing off ablation:** ROVER CER slightly worse without preprocessing on samples (**3.4%** vs **3.2%**) and IAM (**8.1%** vs **8.0%**); Tesseract degraded on samples (**42.9%** vs **37.3%**).
+- **Calibration:** Samples ECE **0.140** / Brier **0.123** (103 words); IAM ECE **0.077** / Brier **0.142** (754 words).
+- **Stage latencies (mean):** Samples wall-clock `31.67 s/page` (summed stage times `33,463.8 ms` due to concurrent `read:*`: `detect=29,112.8 ms`, `preprocess=220.5`, `read:crnn=427.2`, `read:easyocr=1,785.6`, `read:tesseract=1,838.5`, `read:paddle=0.7`, `rover=78.4`); IAM wall-clock `5.49 s/line` (summed stage times `5,877.1 ms`: `detect=4,779.0 ms`, `preprocess=34.3`, `read:crnn=134.8`, `read:easyocr=531.1`, `read:tesseract=394.7`, `read:paddle=0.1`, `rover=3.1`). Note: `read:paddle` only retrieves text already recognized during `detect`.
+
+### Negative results & root causes (kept on purpose)
+
+1. **`rover.adaptive_weights` slightly hurt accuracy.** Boosting `crnn` on degraded flags worsened IAM by **+0.21 pp CER** `[+0.00, +0.50]` / **+0.50 pp WER** `[+0.00, +1.21]` (27/100 adjusted) and `01_historical_letter_1746.jpg` by **+0.34 pp CER** / **+1.50 pp WER** (`23.00% → 23.34%` CER, `48.37% → 49.87%` WER). Kept opt-in.
+2. **`PP-OCRv6_medium_det` CPU detection latency.** Accounts for **71%–95%** of real-world page time (total `26.6–134.7 s/page`, `detect` `19.8–112.1 s`). Root cause: PaddleOCR 3.7 defaults to `limit_type=min, limit_side_len=64, max_side_limit=4000` (full-resolution CPU inference). Live 8-core comparison (`sample_2` / `01_historical_letter_1746` / `02_modern_notebook_notes`):
+   - Default (`min`, 64): `63.02s` (405 ch) / `52.23s` (1565 ch) / `114.22s` (67 segs, 1131 ch)
+   - `max`, 1280: `30.84s` (404 ch, **2.04×**) / `44.25s` (1439 ch, **-8.1%**) / `43.28s` (56 segs, 930 ch, **-17.8%**)
+   - `max`, 960: `24.03s` (405 ch, **2.62×**) / `39.09s` (846 ch, **-45.9%**) / `28.82s` (39 segs, 656 ch, **-42.0%**)
+   - Defaults left unchanged to protect historical handwriting recall; exposed as opt-in env vars.
+3. **2-engine `DEFAULT_WEIGHTS` flag-recall collapse under `FLAG_BELOW=0.6`.** Flag recall fell to **0.0%** (`samples`, 0/7 flagged wrong vs 11.5% unflagged, 2 deletions), **7.0%** (`iam`, 27.1% flagged wrong vs 21.1% unflagged, 25 deletions), and **11.0%** (`01_historical_letter_1746.jpg`, 80.0% flagged wrong vs 32.1% unflagged, 62 deletions). With `paddle=1.0, crnn=0.59`, single-engine disagreements often score `0.62–0.73` confidence. **Contract lock:** `specs/002-rover-voting/spec.md` (`SC-002-04`) and `test_punctuation_preservation_and_splits_merges` lock `conf=0.693 → flagged=False`, so `rover.py` was left unchanged; `flag_reasons` and `risk_score` already capture those disagreements.
+4. **Layout & structure edge cases on non-flat/non-Latin spreads.**
+   - `02_modern_notebook_notes.jpg`: ~25° tilted handheld open 2-page notebook photo (`use_doc_unwarping=False`); `group_lines` collapsed 67 detected segments into **3 rotated/merged lines**.
+   - `06_account_book_ledger_met.jpg`: 2-page ledger spread with narrow spine gap (< 4 line heights); `group_lines` merged rows across the spine → `region_count=1`.
+   - `07_two_column_armenian_ms.jpg`: Armenian manuscript outside PP-OCRv6 Latin vocab with narrow gutter + inline marginalia defeating `_x_clusters` → `region_count=1`.
+
+### Wave 2 backend & frontend fixes applied
+
+- **Non-streaming `POST /api/runs` disconnect cancellation (`backend/docdigitize/api.py`).** Replaced blocking `run_in_threadpool(drain)` with a non-blocking poll checking `request.is_disconnected()` / `asyncio.CancelledError`, setting `job.cancel.set()` and returning `409` JSON so orphaned threads stop holding `jobs.slot`.
+- **`StageProfiler` `peak_mem_kb` populated (`backend/docdigitize/pipeline.py`).** Wrapped `preprocess`, `detect`, `rover`, `tables` (and sequential `read:*`) with `profiler.stage(...)` so `tracemalloc` records real `peak_mem_kb` while keeping parallel `read:*` thread-safe.
+- **Empty CSV export (`backend/docdigitize/api.py`).** `GET /api/runs/{id}/export/csv` now returns HTTP `404` JSON (`"No tables were detected in this run."`) instead of a silent 0-byte `200 OK`.
+- **2% non-Latin noise threshold (`backend/docdigitize/multilingual.py`).** Added `MIN_NON_LATIN_RATIO = 0.02` so sub-2% spurious characters (e.g., 3 stray `Han` chars at `0.92%` on `03_ledger_table_1860.jpg`) no longer set `experimental=True` or exclude `crnn`; `detect_scripts()` continues reporting every detected script honestly.
+- **Opt-in PaddleOCR CPU knobs (`backend/docdigitize/config.py`, `engines/paddle.py`).** Exposed `PADDLE_DET_LIMIT_SIDE_LEN`, `PADDLE_DET_LIMIT_TYPE`, and `PADDLE_CPU_THREADS` (forwarded only when set).
+- **Studio WCAG AA contrast & UI/UX polish (`client/src/`).** Fixed all `< 4.5:1` contrast failures with dedicated `--conf-*-ink` / `--human-ink` tokens and deepened light `--muted` to `#596170` (`5.20:1–11.21:1` across both themes); fit all 8 tabs on a single row at 1440px; added sticky `WordInspector` and `.panel-right-head`; added dot-grid viewer backdrop and Compare corner pills; fixed `ExtractTab` jump highlight, `Heatmap` `aria-pressed`, `HistoryDrawer` jump-pill layout & date filter labels, and added pure `stageName()` helper + unit tests. Verified live with zero console/page/network errors.

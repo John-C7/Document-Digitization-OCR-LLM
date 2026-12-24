@@ -114,3 +114,58 @@ def test_split_at_gaps_respects_max_aspect_on_padded_final_chunk():
     assert chunks[0][0] == 0 and chunks[-1][1] == 1188
     assert all(b - a <= 600 for a, b in chunks)
 
+
+def test_paddle_load_forwards_optional_cpu_and_det_limit_settings(monkeypatch):
+    import dataclasses
+    import sys
+    import types
+
+    from docdigitize.engines import paddle as paddle_mod
+
+    captured = {}
+
+    class FakePaddleOCR:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.paddlex_pipeline = types.SimpleNamespace(text_rec_model=object())
+
+    fake_pkg = types.ModuleType("paddleocr")
+    fake_pkg.__version__ = "3.7.0-fake"
+    fake_pkg.PaddleOCR = FakePaddleOCR
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_pkg)
+    monkeypatch.setattr(
+        paddle_mod,
+        "settings",
+        dataclasses.replace(
+            paddle_mod.settings,
+            paddle_det_limit_side_len=1280,
+            paddle_det_limit_type="max",
+            paddle_cpu_threads=4,
+        ),
+    )
+
+    eng = paddle_mod.PaddleEngine()
+    eng._load()
+    assert captured["text_det_limit_side_len"] == 1280
+    assert captured["text_det_limit_type"] == "max"
+    assert captured["cpu_threads"] == 4
+    assert eng.version == "3.7.0-fake"
+
+    # Unset or invalid optional settings must be omitted cleanly.
+    captured.clear()
+    monkeypatch.setattr(
+        paddle_mod,
+        "settings",
+        dataclasses.replace(
+            paddle_mod.settings,
+            paddle_det_limit_side_len=None,
+            paddle_det_limit_type="invalid",
+            paddle_cpu_threads=None,
+        ),
+    )
+    paddle_mod.PaddleEngine()._load()
+    assert "text_det_limit_side_len" not in captured
+    assert "text_det_limit_type" not in captured
+    assert "cpu_threads" not in captured
+
+

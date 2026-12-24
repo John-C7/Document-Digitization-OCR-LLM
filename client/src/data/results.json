@@ -1,9 +1,17 @@
 {
  "version": "3.1.0",
- "generated": "2026-11-29",
+ "generated": "2026-12-24",
  "machine": "AMD64 Windows, CPU only",
- "commit": "70441f8+dirty",
+ "commit": "71e067c+dirty",
  "command": "make eval",
+ "llm_status": {
+  "configured": false,
+  "provider": "gemini",
+  "ollama_reachable": false,
+  "gemini_api_key_set": false,
+  "openai_api_key_set": false,
+  "status": "not_configured"
+ },
  "datasets": {
   "samples": {
    "items": 3,
@@ -18,54 +26,63 @@
      "items": 3
     },
     "crnn": {
-     "cer": 0.8203,
-     "wer": 1.0481,
-     "cer_norm": 0.1344,
-     "wer_norm": 0.4952,
+     "cer": 0.039,
+     "wer": 0.375,
+     "cer_norm": 0.0052,
+     "wer_norm": 0.0476,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "tesseract": {
-     "cer": 0.3763,
-     "wer": 0.8558,
-     "cer_norm": 0.363,
-     "wer_norm": 0.8,
+     "cer": 0.3729,
+     "wer": 0.8077,
+     "cer_norm": 0.3595,
+     "wer_norm": 0.7714,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "easyocr": {
-     "cer": 0.422,
-     "wer": 0.9904,
-     "cer_norm": 0.4049,
+     "cer": 0.4288,
+     "wer": 0.9712,
+     "cer_norm": 0.4101,
      "wer_norm": 0.9429,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "rover": {
-     "cer": 0.0373,
-     "wer": 0.1923,
-     "cer_norm": 0.0262,
-     "wer_norm": 0.1143,
+     "cer": 0.0254,
+     "wer": 0.1538,
+     "cer_norm": 0.014,
+     "wer_norm": 0.0667,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "rover_adaptive": {
+     "cer": 0.0254,
+     "wer": 0.1538,
+     "cer_norm": 0.014,
+     "wer_norm": 0.0667,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "rover_equal": {
-     "cer": 0.0542,
-     "wer": 0.2692,
-     "cer_norm": 0.0244,
-     "wer_norm": 0.1048,
+     "cer": 0.061,
+     "wer": 0.2308,
+     "cer_norm": 0.0262,
+     "wer_norm": 0.0857,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "rover_no_lexicon": {
-     "cer": 0.0508,
+     "cer": 0.0458,
      "wer": 0.2404,
-     "cer_norm": 0.0419,
+     "cer_norm": 0.0384,
      "wer_norm": 0.1714,
      "ref_chars": 590,
      "ref_words": 104,
@@ -74,10 +91,10 @@
    },
    "ablation": {
     "without_paddle": {
-     "cer": 0.1864,
-     "wer": 0.6538,
-     "cer_norm": 0.1396,
-     "wer_norm": 0.4952,
+     "cer": 0.039,
+     "wer": 0.375,
+     "cer_norm": 0.0052,
+     "wer_norm": 0.0476,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
@@ -92,95 +109,204 @@
      "items": 3
     },
     "without_tesseract": {
-     "cer": 0.0576,
-     "wer": 0.2404,
-     "cer_norm": 0.0489,
-     "wer_norm": 0.1619,
+     "cer": 0.0254,
+     "wer": 0.1538,
+     "cer_norm": 0.014,
+     "wer_norm": 0.0667,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "without_easyocr": {
-     "cer": 0.0373,
-     "wer": 0.1923,
-     "cer_norm": 0.0262,
-     "wer_norm": 0.1143,
+     "cer": 0.0254,
+     "wer": 0.1538,
+     "cer_norm": 0.014,
+     "wer_norm": 0.0667,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     }
    },
    "calibration": {
-    "words": 104,
-    "ece": 0.253,
+    "words": 103,
+    "deletions": 2,
+    "errors": 9,
+    "ece": 0.106,
+    "brier": 0.0772,
     "bins": [
      {
       "lo": 0.0,
       "hi": 0.1,
       "n": 0,
-      "accuracy": null
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.1,
       "hi": 0.2,
       "n": 0,
-      "accuracy": null
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.2,
       "hi": 0.3,
-      "n": 1,
-      "accuracy": 0.0
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.3,
       "hi": 0.4,
-      "n": 6,
-      "accuracy": 1.0
+      "n": 11,
+      "accuracy": 1.0,
+      "mean_conf": 0.375
      },
      {
       "lo": 0.4,
       "hi": 0.5,
-      "n": 37,
-      "accuracy": 0.73
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.5,
       "hi": 0.6,
-      "n": 1,
-      "accuracy": 1.0
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.6,
       "hi": 0.7,
       "n": 8,
-      "accuracy": 1.0
+      "accuracy": 0.25,
+      "mean_conf": 0.633
      },
      {
       "lo": 0.7,
       "hi": 0.8,
-      "n": 31,
-      "accuracy": 0.968
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.8,
       "hi": 0.9,
-      "n": 8,
-      "accuracy": 1.0
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.9,
       "hi": 1.0,
-      "n": 12,
-      "accuracy": 1.0
+      "n": 84,
+      "accuracy": 0.988,
+      "mean_conf": 1.0
      }
     ],
-    "flagged": 45,
-    "flagged_error_rate": 0.244,
-    "unflagged_error_rate": 0.017,
-    "errors_caught_by_flags": 0.917
+    "flagged": 11,
+    "flagged_error_rate": 0.0,
+    "unflagged_error_rate": 0.076,
+    "errors_caught_by_flags": 0.0
    },
-   "seconds_per_item": 26.88,
+   "adaptive_rover_items_adjusted": 0,
+   "profiling": {
+    "total_ms": {
+     "mean": 41520.0,
+     "median": 17210.0,
+     "p95": 89507.0,
+     "basis": "wall_clock"
+    },
+    "summed_stage_ms": {
+     "mean": 43933.33
+    },
+    "stage_mean_ms": {
+     "detect": 37197.5,
+     "preprocess": 282.77,
+     "read:crnn": 990.33,
+     "read:easyocr": 2669.1,
+     "read:paddle": 20.87,
+     "read:tesseract": 2453.77,
+     "rover": 319.0
+    },
+    "peak_mem_kb": {
+     "mean": 100863.01,
+     "max": 216631.99,
+     "note": "StageProfiler/tracemalloc Python heap peak (excludes native C++/ONNX/Paddle allocations)"
+    }
+   },
+   "bootstrap": {
+    "rover_vs_paddle": {
+     "n_items": 3,
+     "n_resamples": 1000,
+     "seed": 0,
+     "alpha": 0.05,
+     "cer": {
+      "delta": -0.0203,
+      "ci_low": -0.0429,
+      "ci_high": -0.012,
+      "baseline": 0.0458,
+      "candidate": 0.0254
+     },
+     "wer": {
+      "delta": -0.0865,
+      "ci_low": -0.1935,
+      "ci_high": -0.0513,
+      "baseline": 0.2404,
+      "candidate": 0.1538
+     },
+     "cer_norm": {
+      "delta": -0.0244,
+      "ci_low": -0.0504,
+      "ci_high": -0.0149,
+      "baseline": 0.0384,
+      "candidate": 0.014
+     },
+     "wer_norm": {
+      "delta": -0.1048,
+      "ci_low": -0.2381,
+      "ci_high": -0.0633,
+      "baseline": 0.1714,
+      "candidate": 0.0667
+     }
+    },
+    "rover_adaptive_vs_rover": {
+     "n_items": 3,
+     "n_resamples": 1000,
+     "seed": 0,
+     "alpha": 0.05,
+     "cer": {
+      "delta": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "baseline": 0.0254,
+      "candidate": 0.0254
+     },
+     "wer": {
+      "delta": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "baseline": 0.1538,
+      "candidate": 0.1538
+     },
+     "cer_norm": {
+      "delta": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "baseline": 0.014,
+      "candidate": 0.014
+     },
+     "wer_norm": {
+      "delta": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0,
+      "baseline": 0.0667,
+      "candidate": 0.0667
+     }
+    }
+   },
+   "seconds_per_item": 41.52,
    "preprocess_off": {
     "paddle": {
      "cer": 0.0458,
@@ -192,37 +318,46 @@
      "items": 3
     },
     "crnn": {
-     "cer": 0.8237,
-     "wer": 1.0481,
-     "cer_norm": 0.1344,
-     "wer_norm": 0.4952,
+     "cer": 0.039,
+     "wer": 0.375,
+     "cer_norm": 0.0052,
+     "wer_norm": 0.0476,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "tesseract": {
-     "cer": 0.4746,
-     "wer": 0.875,
-     "cer_norm": 0.4625,
-     "wer_norm": 0.8571,
+     "cer": 0.4288,
+     "wer": 0.9038,
+     "cer_norm": 0.4119,
+     "wer_norm": 0.8667,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "easyocr": {
-     "cer": 0.4254,
-     "wer": 0.9904,
-     "cer_norm": 0.4066,
-     "wer_norm": 0.9524,
+     "cer": 0.4288,
+     "wer": 0.9712,
+     "cer_norm": 0.4101,
+     "wer_norm": 0.9429,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
     },
     "rover": {
-     "cer": 0.0356,
-     "wer": 0.1923,
-     "cer_norm": 0.0262,
-     "wer_norm": 0.1143,
+     "cer": 0.0271,
+     "wer": 0.1635,
+     "cer_norm": 0.014,
+     "wer_norm": 0.0667,
+     "ref_chars": 590,
+     "ref_words": 104,
+     "items": 3
+    },
+    "rover_adaptive": {
+     "cer": 0.0271,
+     "wer": 0.1635,
+     "cer_norm": 0.014,
+     "wer_norm": 0.0667,
      "ref_chars": 590,
      "ref_words": 104,
      "items": 3
@@ -233,63 +368,72 @@
    "items": 100,
    "systems": {
     "paddle": {
-     "cer": 0.09,
-     "wer": 0.3417,
-     "cer_norm": 0.0779,
-     "wer_norm": 0.2817,
+     "cer": 0.0898,
+     "wer": 0.3442,
+     "cer_norm": 0.0777,
+     "wer_norm": 0.2842,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "crnn": {
-     "cer": 0.84,
-     "wer": 1.0214,
-     "cer_norm": 0.1291,
-     "wer_norm": 0.4651,
+     "cer": 0.0736,
+     "wer": 0.4171,
+     "cer_norm": 0.0464,
+     "wer_norm": 0.1925,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "tesseract": {
-     "cer": 0.4097,
-     "wer": 0.8329,
-     "cer_norm": 0.3872,
-     "wer_norm": 0.7558,
+     "cer": 0.4074,
+     "wer": 0.8166,
+     "cer_norm": 0.3826,
+     "wer_norm": 0.7403,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "easyocr": {
-     "cer": 0.446,
+     "cer": 0.4441,
      "wer": 0.9711,
-     "cer_norm": 0.424,
-     "wer_norm": 0.8837,
+     "cer_norm": 0.4218,
+     "wer_norm": 0.885,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "rover": {
-     "cer": 0.0836,
-     "wer": 0.2977,
-     "cer_norm": 0.0685,
-     "wer_norm": 0.2339,
-     "ref_chars": 4332,
-     "ref_words": 796,
-     "items": 100
-    },
-    "rover_equal": {
-     "cer": 0.1117,
-     "wer": 0.343,
-     "cer_norm": 0.0859,
+     "cer": 0.0826,
+     "wer": 0.3028,
+     "cer_norm": 0.0673,
      "wer_norm": 0.2274,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
+    "rover_adaptive": {
+     "cer": 0.0905,
+     "wer": 0.3241,
+     "cer_norm": 0.0654,
+     "wer_norm": 0.2209,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "rover_equal": {
+     "cer": 0.0951,
+     "wer": 0.3229,
+     "cer_norm": 0.0625,
+     "wer_norm": 0.186,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
     "rover_no_lexicon": {
-     "cer": 0.0949,
-     "wer": 0.3442,
-     "cer_norm": 0.081,
+     "cer": 0.0896,
+     "wer": 0.343,
+     "cer_norm": 0.0777,
      "wer_norm": 0.2842,
      "ref_chars": 4332,
      "ref_words": 796,
@@ -298,193 +442,354 @@
    },
    "ablation": {
     "without_paddle": {
-     "cer": 0.1907,
-     "wer": 0.6181,
-     "cer_norm": 0.1325,
-     "wer_norm": 0.4341,
+     "cer": 0.0736,
+     "wer": 0.4171,
+     "cer_norm": 0.0464,
+     "wer_norm": 0.1925,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "without_crnn": {
-     "cer": 0.1013,
-     "wer": 0.3518,
-     "cer_norm": 0.0866,
+     "cer": 0.0898,
+     "wer": 0.3442,
+     "cer_norm": 0.0777,
      "wer_norm": 0.2842,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "without_tesseract": {
-     "cer": 0.087,
-     "wer": 0.3103,
-     "cer_norm": 0.0746,
-     "wer_norm": 0.2494,
+     "cer": 0.0826,
+     "wer": 0.3028,
+     "cer_norm": 0.0673,
+     "wer_norm": 0.2274,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "without_easyocr": {
-     "cer": 0.0836,
-     "wer": 0.2977,
-     "cer_norm": 0.0685,
-     "wer_norm": 0.2339,
+     "cer": 0.0826,
+     "wer": 0.3028,
+     "cer_norm": 0.0673,
+     "wer_norm": 0.2274,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     }
    },
    "calibration": {
-    "words": 763,
-    "ece": 0.132,
+    "words": 754,
+    "deletions": 25,
+    "errors": 180,
+    "ece": 0.155,
+    "brier": 0.1388,
     "bins": [
      {
       "lo": 0.0,
       "hi": 0.1,
       "n": 0,
-      "accuracy": null
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.1,
       "hi": 0.2,
       "n": 0,
-      "accuracy": null
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.2,
       "hi": 0.3,
-      "n": 1,
-      "accuracy": 0.0
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.3,
       "hi": 0.4,
-      "n": 63,
-      "accuracy": 0.667
+      "n": 50,
+      "accuracy": 0.84,
+      "mean_conf": 0.38
      },
      {
       "lo": 0.4,
       "hi": 0.5,
-      "n": 233,
-      "accuracy": 0.511
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.5,
       "hi": 0.6,
-      "n": 5,
-      "accuracy": 1.0
+      "n": 1,
+      "accuracy": 0.0,
+      "mean_conf": 0.598
      },
      {
       "lo": 0.6,
       "hi": 0.7,
-      "n": 68,
-      "accuracy": 0.926
+      "n": 139,
+      "accuracy": 0.266,
+      "mean_conf": 0.626
      },
      {
       "lo": 0.7,
       "hi": 0.8,
-      "n": 171,
-      "accuracy": 0.936
+      "n": 4,
+      "accuracy": 0.0,
+      "mean_conf": 0.73
      },
      {
       "lo": 0.8,
       "hi": 0.9,
-      "n": 85,
-      "accuracy": 0.953
+      "n": 0,
+      "accuracy": null,
+      "mean_conf": null
      },
      {
       "lo": 0.9,
       "hi": 1.0,
-      "n": 137,
-      "accuracy": 0.985
+      "n": 560,
+      "accuracy": 0.929,
+      "mean_conf": 1.0
      }
     ],
-    "flagged": 302,
-    "flagged_error_rate": 0.45,
-    "unflagged_error_rate": 0.048,
-    "errors_caught_by_flags": 0.861
+    "flagged": 51,
+    "flagged_error_rate": 0.176,
+    "unflagged_error_rate": 0.208,
+    "errors_caught_by_flags": 0.05
    },
-   "seconds_per_item": 4.17,
+   "adaptive_rover_items_adjusted": 27,
+   "profiling": {
+    "total_ms": {
+     "mean": 5204.5,
+     "median": 5145.0,
+     "p95": 8139.0,
+     "basis": "wall_clock"
+    },
+    "summed_stage_ms": {
+     "mean": 5626.07
+    },
+    "stage_mean_ms": {
+     "detect": 4487.16,
+     "preprocess": 47.21,
+     "read:crnn": 203.81,
+     "read:easyocr": 423.85,
+     "read:paddle": 12.47,
+     "read:tesseract": 438.37,
+     "rover": 13.21
+    },
+    "peak_mem_kb": {
+     "mean": 15186.29,
+     "max": 24004.01,
+     "note": "StageProfiler/tracemalloc Python heap peak (excludes native C++/ONNX/Paddle allocations)"
+    }
+   },
+   "bootstrap": {
+    "rover_vs_paddle": {
+     "n_items": 100,
+     "n_resamples": 1000,
+     "seed": 0,
+     "alpha": 0.05,
+     "cer": {
+      "delta": -0.0072,
+      "ci_low": -0.0163,
+      "ci_high": 0.0068,
+      "baseline": 0.0898,
+      "candidate": 0.0826
+     },
+     "wer": {
+      "delta": -0.0415,
+      "ci_low": -0.0559,
+      "ci_high": -0.0264,
+      "baseline": 0.3442,
+      "candidate": 0.3028
+     },
+     "cer_norm": {
+      "delta": -0.0103,
+      "ci_low": -0.0201,
+      "ci_high": 0.0037,
+      "baseline": 0.0777,
+      "candidate": 0.0673
+     },
+     "wer_norm": {
+      "delta": -0.0568,
+      "ci_low": -0.0742,
+      "ci_high": -0.0393,
+      "baseline": 0.2842,
+      "candidate": 0.2274
+     }
+    },
+    "rover_adaptive_vs_rover": {
+     "n_items": 100,
+     "n_resamples": 1000,
+     "seed": 0,
+     "alpha": 0.05,
+     "cer": {
+      "delta": 0.0078,
+      "ci_low": 0.0022,
+      "ci_high": 0.0135,
+      "baseline": 0.0826,
+      "candidate": 0.0905
+     },
+     "wer": {
+      "delta": 0.0214,
+      "ci_low": 0.0085,
+      "ci_high": 0.0368,
+      "baseline": 0.3028,
+      "candidate": 0.3241
+     },
+     "cer_norm": {
+      "delta": -0.0019,
+      "ci_low": -0.006,
+      "ci_high": 0.0,
+      "baseline": 0.0673,
+      "candidate": 0.0654
+     },
+     "wer_norm": {
+      "delta": -0.0065,
+      "ci_low": -0.0186,
+      "ci_high": 0.0,
+      "baseline": 0.2274,
+      "candidate": 0.2209
+     }
+    }
+   },
+   "seconds_per_item": 5.2,
    "weight_search": {
     "dev_items": 50,
     "test_items": 50,
     "weights": {
      "paddle": 1.0,
-     "crnn": 0.7,
-     "tesseract": 0.0,
+     "crnn": 1.0,
+     "tesseract": 0.9,
      "easyocr": 0.0
     },
     "lexicon_bonus": 2.0,
     "test_tuned": {
-     "cer": 0.0962,
-     "wer": 0.3013,
-     "cer_norm": 0.0813,
-     "wer_norm": 0.2281,
+     "cer": 0.0867,
+     "wer": 0.2911,
+     "cer_norm": 0.0582,
+     "wer_norm": 0.1698,
      "ref_chars": 2099,
      "ref_words": 395,
      "items": 50
     },
     "test_default": {
-     "cer": 0.1039,
-     "wer": 0.3165,
-     "cer_norm": 0.0843,
-     "wer_norm": 0.2467,
+     "cer": 0.0915,
+     "wer": 0.319,
+     "cer_norm": 0.0728,
+     "wer_norm": 0.2387,
+     "ref_chars": 2099,
+     "ref_words": 395,
+     "items": 50
+    },
+    "test_adaptive": {
+     "cer": 0.101,
+     "wer": 0.3468,
+     "cer_norm": 0.0688,
+     "wer_norm": 0.2281,
      "ref_chars": 2099,
      "ref_words": 395,
      "items": 50
     },
     "test_paddle": {
-     "cer": 0.1101,
+     "cer": 0.1077,
      "wer": 0.3696,
-     "cer_norm": 0.0959,
-     "wer_norm": 0.305,
+     "cer_norm": 0.0944,
+     "wer_norm": 0.3103,
      "ref_chars": 2099,
      "ref_words": 395,
      "items": 50
+    },
+    "bootstrap_tuned_vs_default": {
+     "n_items": 50,
+     "n_resamples": 1000,
+     "seed": 0,
+     "alpha": 0.05,
+     "cer": {
+      "delta": -0.0048,
+      "ci_low": -0.0219,
+      "ci_high": 0.0107,
+      "baseline": 0.0915,
+      "candidate": 0.0867
+     },
+     "wer": {
+      "delta": -0.0278,
+      "ci_low": -0.062,
+      "ci_high": 0.005,
+      "baseline": 0.319,
+      "candidate": 0.2911
+     },
+     "cer_norm": {
+      "delta": -0.0146,
+      "ci_low": -0.0316,
+      "ci_high": 0.001,
+      "baseline": 0.0728,
+      "candidate": 0.0582
+     },
+     "wer_norm": {
+      "delta": -0.069,
+      "ci_low": -0.1065,
+      "ci_high": -0.0361,
+      "baseline": 0.2387,
+      "candidate": 0.1698
+     }
     }
    },
    "preprocess_off": {
     "paddle": {
-     "cer": 0.0886,
-     "wer": 0.3379,
-     "cer_norm": 0.0772,
-     "wer_norm": 0.2804,
+     "cer": 0.0898,
+     "wer": 0.3442,
+     "cer_norm": 0.0777,
+     "wer_norm": 0.2842,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "crnn": {
-     "cer": 0.8382,
-     "wer": 1.0226,
-     "cer_norm": 0.1239,
-     "wer_norm": 0.4509,
+     "cer": 0.0741,
+     "wer": 0.4158,
+     "cer_norm": 0.0464,
+     "wer_norm": 0.1886,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "tesseract": {
-     "cer": 0.419,
-     "wer": 0.8166,
-     "cer_norm": 0.3968,
-     "wer_norm": 0.7532,
+     "cer": 0.4077,
+     "wer": 0.8204,
+     "cer_norm": 0.3843,
+     "wer_norm": 0.7506,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "easyocr": {
-     "cer": 0.4432,
+     "cer": 0.4441,
      "wer": 0.9711,
-     "cer_norm": 0.4209,
+     "cer_norm": 0.4218,
      "wer_norm": 0.885,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
     },
     "rover": {
-     "cer": 0.0787,
-     "wer": 0.2902,
-     "cer_norm": 0.0654,
-     "wer_norm": 0.2222,
+     "cer": 0.0833,
+     "wer": 0.3053,
+     "cer_norm": 0.0676,
+     "wer_norm": 0.2274,
+     "ref_chars": 4332,
+     "ref_words": 796,
+     "items": 100
+    },
+    "rover_adaptive": {
+     "cer": 0.0916,
+     "wer": 0.3279,
+     "cer_norm": 0.0657,
+     "wer_norm": 0.2209,
      "ref_chars": 4332,
      "ref_words": 796,
      "items": 100
@@ -502,18 +807,18 @@
    "model": "PP-OCRv6_medium_det + PP-OCRv6_medium_rec",
    "case_aware": true,
    "description": "PaddleOCR 3.7 text detection + recognition (PP-OCRv6)",
-   "load_ms": 10717
+   "load_ms": 13128
   },
   {
    "name": "crnn",
    "label": "Custom CRNN-CTC",
    "state": "ready",
    "error": null,
-   "version": "htr-pipeline 1.2",
-   "model": "reader.onnx (IAM words, 42 symbols)",
-   "case_aware": false,
+   "version": "htr-pipeline 3.0",
+   "model": "reader.onnx (conformer_ctc, 95 symbols, mixed-case, sha256:1cdc7229)",
+   "case_aware": true,
    "description": "Project CRNN-CTC word reader trained on IAM (best-path decoding)",
-   "load_ms": 2447
+   "load_ms": 748
   },
   {
    "name": "tesseract",
@@ -524,7 +829,7 @@
    "model": "eng (LSTM), --psm 7",
    "case_aware": true,
    "description": "Tesseract LSTM, single-line mode on the binarised page",
-   "load_ms": 40
+   "load_ms": 72
   },
   {
    "name": "easyocr",
@@ -535,7 +840,7 @@
    "model": "english_g2",
    "case_aware": true,
    "description": "EasyOCR English recogniser on each detected line",
-   "load_ms": 5174
+   "load_ms": 8730
   }
  ]
 }

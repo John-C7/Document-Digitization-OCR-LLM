@@ -10,6 +10,7 @@ Word boxes come from PP-OCRv6's word regions. When Paddle is off, the HTR word d
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import math
 import re
@@ -53,12 +54,35 @@ class CRNNEngine(Engine):
         lexicon_path: Path | None = None,
         use_gpu: bool | None = None,
         beam_width: int = 10,
+        top_k_beams: int = 1,
+        kenlm_path: str | Path | None = None,
+        kenlm_alpha: float | None = None,
+        kenlm_beta: float | None = None,
     ) -> None:
         super().__init__()
         self.decoder = decoder
         self.lexicon_path = Path(lexicon_path) if lexicon_path is not None else None
         self.use_gpu = use_gpu
         self.beam_width: int = int(beam_width)
+        self.top_k_beams = max(1, int(top_k_beams))
+        self._kenlm_path_override = str(kenlm_path) if kenlm_path is not None else None
+        self._kenlm_alpha_override = float(kenlm_alpha) if kenlm_alpha is not None else None
+        self._kenlm_beta_override = float(kenlm_beta) if kenlm_beta is not None else None
+        self.kenlm_path: str = (
+            self._kenlm_path_override
+            if self._kenlm_path_override is not None
+            else getattr(settings, "crnn_kenlm_path", "")
+        )
+        self.kenlm_alpha: float = (
+            self._kenlm_alpha_override
+            if self._kenlm_alpha_override is not None
+            else float(getattr(settings, "crnn_kenlm_alpha", 0.5))
+        )
+        self.kenlm_beta: float = (
+            self._kenlm_beta_override
+            if self._kenlm_beta_override is not None
+            else float(getattr(settings, "crnn_kenlm_beta", 1.0))
+        )
         self.model_hash: str | None = None
         self.providers: list[str] = []
         self.architecture: str = "crnn_ctc"
@@ -73,6 +97,46 @@ class CRNNEngine(Engine):
         self._session = None
         self._chars: list[str] = []
         self._transform = None
+
+    def _resolve_kenlm_meta(self, reader_mod) -> None:
+        meta: dict = {}
+        meta_dir: Path | None = None
+        model_path_fn = getattr(reader_mod, "model_path", None)
+        if callable(model_path_fn):
+            try:
+                p = Path(model_path_fn("reader.json"))
+                if p.is_file():
+                    meta_dir = p.parent
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        meta = raw
+            except Exception:
+                meta = {}
+                meta_dir = None
+        if self._kenlm_path_override is not None:
+            self.kenlm_path = self._kenlm_path_override
+        elif isinstance(meta.get("kenlm_path"), str) and meta["kenlm_path"].strip():
+            raw_kp = Path(meta["kenlm_path"].strip())
+            if not raw_kp.is_absolute() and meta_dir is not None:
+                self.kenlm_path = str((meta_dir / raw_kp).resolve())
+            else:
+                self.kenlm_path = str(raw_kp)
+        else:
+            self.kenlm_path = getattr(settings, "crnn_kenlm_path", "")
+
+        if self._kenlm_alpha_override is not None:
+            self.kenlm_alpha = self._kenlm_alpha_override
+        elif isinstance(meta.get("kenlm_alpha"), (int, float)) and not isinstance(meta["kenlm_alpha"], bool):
+            self.kenlm_alpha = float(meta["kenlm_alpha"])
+        else:
+            self.kenlm_alpha = float(getattr(settings, "crnn_kenlm_alpha", 0.5))
+
+        if self._kenlm_beta_override is not None:
+            self.kenlm_beta = self._kenlm_beta_override
+        elif isinstance(meta.get("kenlm_beta"), (int, float)) and not isinstance(meta["kenlm_beta"], bool):
+            self.kenlm_beta = float(meta["kenlm_beta"])
+        else:
+            self.kenlm_beta = float(getattr(settings, "crnn_kenlm_beta", 1.0))
 
     def _load(self) -> None:
         import importlib
@@ -123,6 +187,26 @@ class CRNNEngine(Engine):
 
         sha_fn = getattr(reader_mod, "model_sha256", None)
         self.model_hash = sha_fn() if callable(sha_fn) else None
+        if not self.model_hash:
+            model_path_fn = getattr(reader_mod, "model_path", None)
+            if callable(model_path_fn):
+                import hashlib
+
+                digest = hashlib.sha256()
+                hashed_any = False
+                for fname in ("reader.onnx", "reader.json"):
+                    try:
+                        fpath = Path(model_path_fn(fname))
+                        if fpath.is_file():
+                            digest.update(fname.encode("utf-8"))
+                            digest.update(fpath.read_bytes())
+                            hashed_any = True
+                    except Exception:
+                        pass
+                if hashed_any:
+                    self.model_hash = digest.hexdigest()
+
+        self._resolve_kenlm_meta(reader_mod)
 
         get_providers = getattr(self._session, "get_providers", None)
         if callable(get_providers):
@@ -211,12 +295,18 @@ class CRNNEngine(Engine):
             log.warning("CRNN received ultra-wide word crop (%dx%d, aspect=%.1f); letting guarded transform handle it", w, h, aspect)
         return True
 
-    def _infer_word(self, word: np.ndarray, *, _validated: bool = False) -> tuple[str, float | None]:
+    def _infer_word_with_alts(
+        self,
+        word: np.ndarray,
+        *,
+        _validated: bool = False,
+    ) -> tuple[str, float | None, list[tuple[str, float]]]:
         if not _validated and not self._valid_word_crop(word):
-            return "", None
+            return "", None, []
         if self._session is not None and self._transform is not None and self._read_word is self._default_read:
             from htr_pipeline.reader.ctc import (
                 ctc_best_path_with_conf,
+                ctc_kenlm_beam_search,
                 ctc_prefix_beam_search,
                 ctc_single_word_beam_search,
             )
@@ -225,16 +315,104 @@ class CRNNEngine(Engine):
             probs = self._session.run(None, {"input": img})[0]
             if self.decoder == "best_path":
                 text, conf = ctc_best_path_with_conf(probs, self._chars)[0]
-                return unicodedata.normalize("NFC", text.strip()), conf
+                return unicodedata.normalize("NFC", text.strip()), conf, []
             if self.decoder == "word_beam_search":
                 text = ctc_single_word_beam_search(probs, self._chars, 25, self._tree)[0]
-                return unicodedata.normalize("NFC", text.strip()), None
+                return unicodedata.normalize("NFC", text.strip()), None, []
             if self.decoder == "prefix_beam_search":
-                text, conf = ctc_prefix_beam_search(probs, self._chars, beam_width=self.beam_width)[0]
-                return unicodedata.normalize("NFC", text.strip()), conf
+                eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
+                if self.kenlm_path:
+                    beams = ctc_kenlm_beam_search(
+                        probs,
+                        self._chars,
+                        kenlm_path=self.kenlm_path,
+                        alpha=self.kenlm_alpha,
+                        beta=self.kenlm_beta,
+                        beam_width=max(25, eff_top_k),
+                        top_k=eff_top_k,
+                    )[0]
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(s))
+                        for t, s in beams
+                        if t.strip()
+                    ]
+                    if not norm_beams:
+                        return "", None, []
+                    top_text = norm_beams[0][0]
+                    # Do not coerce LM-fused KenLM scores (which can exceed 0 or differ in scale)
+                    # into acoustic confidence; use greedy acoustic peak confidence only if text matches.
+                    bp_text, bp_conf = ctc_best_path_with_conf(probs, self._chars)[0]
+                    top_conf = bp_conf if unicodedata.normalize("NFC", bp_text.strip()) == top_text else None
+                    return top_text, top_conf, norm_beams
+                if self.top_k_beams > 1:
+                    beams = ctc_prefix_beam_search(
+                        probs,
+                        self._chars,
+                        beam_width=max(self.beam_width, self.top_k_beams),
+                        return_top_k=self.top_k_beams,
+                    )[0]
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(s))
+                        for t, s in beams
+                        if t.strip()
+                    ]
+                    if not norm_beams:
+                        return "", None, []
+                    top_text, top_lp = norm_beams[0]
+                    top_conf = float(min(1.0, max(0.0, math.exp(top_lp))))
+                    return top_text, top_conf, norm_beams
+                text, conf = ctc_prefix_beam_search(
+                    probs, self._chars, beam_width=self.beam_width, return_top_k=1
+                )[0]
+                return unicodedata.normalize("NFC", text.strip()), conf, []
             raise ValueError(f"Unknown CRNN decoder: {self.decoder!r}")
         text = self._read_word(word, self.decoder, self._tree)
-        return unicodedata.normalize("NFC", text.strip()), None
+        return unicodedata.normalize("NFC", text.strip()), None, []
+
+    def _infer_word(self, word: np.ndarray, *, _validated: bool = False) -> tuple[str, float | None]:
+        text, conf, _ = self._infer_word_with_alts(word, _validated=_validated)
+        return text, conf
+
+    def _build_line_alternatives(
+        self,
+        tokens: list[Token],
+        word_alts: list[list[tuple[str, float]]],
+        *,
+        limit: int | None = None,
+    ) -> list[tuple[str, float]]:
+        if not tokens or not any(word_alts):
+            return []
+        eff_limit = max(1, limit if limit is not None else self.top_k_beams)
+        base_words = [t.text for t in tokens]
+        base_scores = [
+            alts[0][1] if alts else (math.log(max(1e-6, t.conf)) if t.conf is not None else -0.5)
+            for t, alts in zip(tokens, word_alts)
+        ]
+        mean_base = sum(base_scores) / len(base_scores)
+        seen: set[str] = set()
+        candidates: list[tuple[str, float]] = []
+
+        primary = " ".join(base_words)
+        seen.add(primary)
+        candidates.append((primary, float(mean_base)))
+
+        # Single-word substitution beams preserve word count so coherence rescoring aligns cleanly.
+        for wi, alts in enumerate(word_alts):
+            base_s = base_scores[wi]
+            for alt_text, alt_score in alts:
+                if not alt_text or " " in alt_text or alt_text == base_words[wi]:
+                    continue
+                alt_words = list(base_words)
+                alt_words[wi] = alt_text
+                line_text = " ".join(alt_words)
+                if line_text in seen:
+                    continue
+                seen.add(line_text)
+                line_score = mean_base + (alt_score - base_s) / len(base_scores)
+                candidates.append((line_text, float(line_score)))
+
+        candidates.sort(key=lambda kv: kv[1], reverse=True)
+        return candidates[:eff_limit]
 
     def _infer_line(
         self,
@@ -351,6 +529,7 @@ class CRNNEngine(Engine):
                 continue
             words_with_boxes = [(w, box) for seg in line.segments for w, box in seg["words"]]
             tokens = []
+            word_alts: list[list[tuple[str, float]]] = []
             if words_with_boxes:
                 for text_hint, (x0, y0, x1, y1) in words_with_boxes:
                     if _is_punct_only_box(text_hint, (x0, y0, x1, y1)):
@@ -358,9 +537,10 @@ class CRNNEngine(Engine):
                     x0, y0 = max(0, x0 - 3), max(0, y0 - 3)
                     word = page[y0:y1 + 3, x0:x1 + 3]
                     if self._valid_word_crop(word):
-                        text, conf = self._infer_word(word, _validated=True)
+                        text, conf, alts = self._infer_word_with_alts(word, _validated=True)
                         if text:
                             tokens.append(Token(text, conf, (x0, y0, x1, y1)))
+                            word_alts.append(alts)
             else:
                 crop = crop_quad(page, np.asarray(line.quad), pad=4)
                 for (x0, y0, x1, y1) in sorted(self.detect_words(crop)):
@@ -368,10 +548,17 @@ class CRNNEngine(Engine):
                         continue
                     word = crop[y0:y1, x0:x1]
                     if self._valid_word_crop(word):
-                        text, conf = self._infer_word(word, _validated=True)
+                        text, conf, alts = self._infer_word_with_alts(word, _validated=True)
                         if text:
                             tokens.append(Token(text, conf))
+                            word_alts.append(alts)
             confs = [t.conf for t in tokens if t.conf is not None]
             hyp_conf = float(np.mean(confs)) if confs else None
-            out.append(Hypothesis(self.name, " ".join(t.text for t in tokens), hyp_conf, tokens))
+            eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
+            alternatives = (
+                self._build_line_alternatives(tokens, word_alts, limit=eff_top_k)
+                if self.decoder == "prefix_beam_search" and (self.top_k_beams > 1 or bool(self.kenlm_path))
+                else []
+            )
+            out.append(Hypothesis(self.name, " ".join(t.text for t in tokens), hyp_conf, tokens, alternatives=alternatives))
         return out

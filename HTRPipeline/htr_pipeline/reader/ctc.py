@@ -1,10 +1,14 @@
+import logging
 import math
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import groupby
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
+log = logging.getLogger(__name__)
 _NEG_INF = float("-inf")
 
 
@@ -228,6 +232,100 @@ def ctc_best_path_with_conf(predictions: np.ndarray, chars: List[str]) -> List[T
     return res
 
 
+def ctc_prefix_beam_search_top_k(
+    predictions: np.ndarray,
+    chars: List[str],
+    beam_width: int = 10,
+    *,
+    blank_skip_threshold: float = 0.995,
+    top_k_chars: int = 10,
+    top_k: int = 5,
+) -> List[List[Tuple[str, float]]]:
+    """Decode CTC predictions with prefix beam search, returning top-K length-normalized log-probs.
+
+    predictions: shape (T, B, C) containing probabilities or raw logits; index 0 is blank.
+    Returns a list of length B, each holding up to ``top_k`` ``(text, length_normalized_log_prob)``
+    pairs ranked highest-first.
+    """
+    arr = np.asarray(predictions, dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected 3D (T, B, C) predictions, got shape {arr.shape}")
+    num_timesteps, batch_size, num_classes = arr.shape
+    eff_beam = max(1, int(beam_width))
+    eff_top_k = max(1, int(top_k))
+    eff_chars = max(1, int(top_k_chars))
+    char_to_idx = {c: i + 1 for i, c in enumerate(chars) if i + 1 < num_classes}
+    max_char_idx = min(num_classes, len(chars) + 1)
+
+    res: List[List[Tuple[str, float]]] = []
+    for batch_idx in range(batch_size):
+        if num_timesteps == 0 or max_char_idx <= 1:
+            res.append([('', 0.0)])
+            continue
+        log_probs = _to_log_probs(arr[:, batch_idx, :])
+        prev: Dict[str, List[float]] = {'': [0.0, _NEG_INF]}
+
+        for time_idx in range(num_timesteps):
+            row = log_probs[time_idx]
+            log_p_blank = float(row[0])
+            best_beams = sorted(
+                prev.items(),
+                key=lambda kv: _log_add(kv[1][0], kv[1][1]),
+                reverse=True,
+            )[:eff_beam]
+
+            curr: Dict[str, List[float]] = {}
+            if blank_skip_threshold < 1.0 and log_p_blank >= math.log(max(blank_skip_threshold, 1e-12)):
+                for text, (lp_b, lp_nb) in best_beams:
+                    _merge_beam(curr, text, _log_add(lp_b, lp_nb) + log_p_blank, _NEG_INF)
+                prev = curr
+                continue
+
+            non_blank_row = row[1:max_char_idx]
+            n_avail = non_blank_row.shape[0]
+            if n_avail <= eff_chars:
+                top_char_offsets = np.argsort(-non_blank_row)
+            else:
+                part = np.argpartition(-non_blank_row, eff_chars)[:eff_chars]
+                top_char_offsets = part[np.argsort(-non_blank_row[part])]
+            top_char_items = [
+                (chars[int(offset)], int(offset) + 1, float(non_blank_row[int(offset)]))
+                for offset in top_char_offsets
+            ]
+
+            for text, (lp_b, lp_nb) in best_beams:
+                lp_total = _log_add(lp_b, lp_nb)
+                new_lp_b = lp_total + log_p_blank
+
+                new_lp_nb = _NEG_INF
+                if text:
+                    last_idx = char_to_idx.get(text[-1])
+                    if last_idx is not None:
+                        new_lp_nb = lp_nb + float(row[last_idx])
+                _merge_beam(curr, text, new_lp_b, new_lp_nb)
+
+                last_ch = text[-1] if text else None
+                for c, _label_idx, lp_c in top_char_items:
+                    if lp_c == _NEG_INF:
+                        continue
+                    ext_lp_nb = (lp_b + lp_c) if (last_ch == c) else (lp_total + lp_c)
+                    _merge_beam(curr, text + c, _NEG_INF, ext_lp_nb)
+
+            prev = curr
+
+        scored: List[Tuple[str, float]] = []
+        for text, (lp_b, lp_nb) in prev.items():
+            total_lp = _log_add(lp_b, lp_nb)
+            if math.isinf(total_lp) and total_lp < 0:
+                continue
+            norm_lp = total_lp / max(1, len(text))
+            scored.append((text, float(norm_lp)))
+        scored.sort(key=lambda kv: kv[1], reverse=True)
+        res.append(scored[:eff_top_k] if scored else [('', 0.0)])
+
+    return res
+
+
 def ctc_prefix_beam_search(
     predictions: np.ndarray,
     chars: List[str],
@@ -235,103 +333,42 @@ def ctc_prefix_beam_search(
     *,
     blank_skip_threshold: float = 0.995,
     top_k_chars: int = 10,
-) -> List[Tuple[str, Optional[float]]]:
-    """Decode full multi-word lines with lexicon-free CTC prefix beam search in log space.
+    return_top_k: int = 1,
+):
+    """CTC prefix beam search.
 
-    Accepts ``(T, B, C)`` probabilities or raw logits. Uses a blank-frame fast path and
-    per-timestep top-k non-blank character pruning for fast CPU inference.
+    When ``return_top_k == 1`` (default), returns ``List[Tuple[str, Optional[float]]]`` with
+    length-normalized probability in ``[0, 1]`` (``None`` for empty strings) for backwards
+    compatibility with ``ctc_best_path_with_conf``.
+    When ``return_top_k > 1``, delegates to ``ctc_prefix_beam_search_top_k`` and returns
+    ``List[List[Tuple[str, float]]]`` in log space.
     """
-    bw = max(1, int(beam_width))
-    topk = max(1, int(top_k_chars))
-    num_timesteps = int(predictions.shape[0])
-    num_batches = int(predictions.shape[1])
-    num_classes = int(predictions.shape[2])
-    max_char_idx = min(len(chars), num_classes - 1)
-    char_to_idx = {c: i + 1 for i, c in enumerate(chars[:max_char_idx])}
-    log_blank_thresh = math.log(max(1e-12, min(1.0, float(blank_skip_threshold))))
-
-    res: List[Tuple[str, Optional[float]]] = []
-    for batch_idx in range(num_batches):
-        if num_timesteps == 0 or max_char_idx <= 0:
-            res.append(('', None))
-            continue
-
-        log_probs = _to_log_probs(predictions[:, batch_idx, :])
-        prev: Dict[str, List[float]] = {'': [0.0, _NEG_INF]}
-
-        for time_idx in range(num_timesteps):
-            row = log_probs[time_idx]
-            log_p_blank = float(row[0])
-
-            best_beams = sorted(
-                prev.items(),
-                key=lambda kv: _log_add(kv[1][0], kv[1][1]),
-                reverse=True,
-            )[:bw]
-
-            curr: Dict[str, List[float]] = {}
-            if log_p_blank >= log_blank_thresh:
-                for text, (lp_b, lp_nb) in best_beams:
-                    lp_total = _log_add(lp_b, lp_nb)
-                    _merge_beam(curr, text, lp_total + log_p_blank, _NEG_INF)
-                prev = curr
-                continue
-
-            non_blank_slice = row[1:max_char_idx + 1]
-            if non_blank_slice.size > topk:
-                top_offsets = np.argpartition(non_blank_slice, -topk)[-topk:]
-                top_indices = top_offsets[np.argsort(non_blank_slice[top_offsets])[::-1]] + 1
-            else:
-                top_indices = np.argsort(non_blank_slice)[::-1] + 1
-
-            candidates: List[Tuple[int, str, float]] = []
-            for raw_idx in top_indices:
-                idx = int(raw_idx)
-                if 1 <= idx <= max_char_idx:
-                    lp_c = float(row[idx])
-                    if lp_c > _NEG_INF:
-                        candidates.append((idx, chars[idx - 1], lp_c))
-
-            for text, (lp_b, lp_nb) in best_beams:
-                lp_total = _log_add(lp_b, lp_nb)
-
-                # Stay on prefix ending with blank.
-                new_lp_b = lp_total + log_p_blank
-
-                # Stay on prefix ending with non-blank (repeat last char).
-                new_lp_nb = _NEG_INF
-                if text:
-                    last_idx = char_to_idx.get(text[-1])
-                    if last_idx is not None:
-                        new_lp_nb = lp_nb + float(row[last_idx])
-
-                _merge_beam(curr, text, new_lp_b, new_lp_nb)
-
-                # Extend prefix with top-k non-blank characters.
-                last_ch = text[-1] if text else ''
-                for _idx, ch, lp_c in candidates:
-                    if last_ch == ch:
-                        ext_lp_nb = lp_b + lp_c
-                    else:
-                        ext_lp_nb = lp_total + lp_c
-                    _merge_beam(curr, text + ch, _NEG_INF, ext_lp_nb)
-
-            prev = curr
-
-        ranked = sorted(
-            prev.items(),
-            key=lambda kv: _log_add(kv[1][0], kv[1][1]),
-            reverse=True,
+    if return_top_k > 1:
+        return ctc_prefix_beam_search_top_k(
+            predictions,
+            chars,
+            beam_width=beam_width,
+            blank_skip_threshold=blank_skip_threshold,
+            top_k_chars=top_k_chars,
+            top_k=return_top_k,
         )
-        non_empty = [(text, _log_add(lps[0], lps[1])) for text, lps in ranked if text]
-        if non_empty:
-            best_text, best_lp = non_empty[0]
-            conf = float(min(1.0, max(0.0, math.exp(best_lp / max(1, num_timesteps)))))
-            res.append((best_text, conf))
+    top_lists = ctc_prefix_beam_search_top_k(
+        predictions,
+        chars,
+        beam_width=beam_width,
+        blank_skip_threshold=blank_skip_threshold,
+        top_k_chars=top_k_chars,
+        top_k=1,
+    )
+    out: List[Tuple[str, Optional[float]]] = []
+    for candidates in top_lists:
+        if not candidates or not candidates[0][0]:
+            out.append(('', None))
         else:
-            res.append(ctc_best_path_with_conf(predictions[:, batch_idx:batch_idx + 1, :], chars)[0])
-
-    return res
+            text, norm_lp = candidates[0]
+            conf = float(min(1.0, max(0.0, math.exp(norm_lp))))
+            out.append((text, conf))
+    return out
 
 
 def ctc_best_path_with_spans(
@@ -397,3 +434,83 @@ def ctc_best_path_with_spans(
         res.append((full_text, line_conf, word_spans))
 
     return res
+
+
+@lru_cache(maxsize=4)
+def _load_kenlm_decoder(model_path: str, chars: Tuple[str, ...], alpha: float, beta: float):
+    from pyctcdecode import build_ctcdecoder
+
+    labels = [''] + list(chars)
+    return build_ctcdecoder(labels, kenlm_model_path=model_path, alpha=alpha, beta=beta)
+
+
+def ctc_kenlm_beam_search(
+    predictions: np.ndarray,
+    chars: List[str],
+    *,
+    kenlm_path: Optional[Union[str, Path]] = None,
+    alpha: float = 0.5,
+    beta: float = 1.0,
+    beam_width: int = 25,
+    top_k: int = 5,
+    score_mode: str = "fused",
+) -> List[List[Tuple[str, float]]]:
+    """CTC shallow-fusion beam search using optional ``pyctcdecode`` + KenLM.
+
+    ``score_mode`` selects ``"fused"`` (normalized ``lm_score``) or ``"acoustic"``
+    (normalized ``logit_score``). Falls back gracefully to ``ctc_prefix_beam_search_top_k``
+    when ``kenlm_path`` is unset/missing or when ``pyctcdecode`` / ``kenlm`` is not installed.
+    """
+    resolved = Path(kenlm_path) if kenlm_path else None
+    if resolved is None or not resolved.is_file():
+        if kenlm_path:
+            log.warning("KenLM model path %s not found; falling back to prefix beam search", kenlm_path)
+        return ctc_prefix_beam_search_top_k(
+            predictions,
+            chars,
+            beam_width=beam_width,
+            top_k=top_k,
+        )
+    try:
+        import kenlm  # noqa: F401
+        decoder = _load_kenlm_decoder(str(resolved), tuple(chars), float(alpha), float(beta))
+    except Exception as ex:
+        log.warning("pyctcdecode/KenLM unavailable (%s: %s); falling back to prefix beam search",
+                    type(ex).__name__, ex)
+        return ctc_prefix_beam_search_top_k(
+            predictions,
+            chars,
+            beam_width=beam_width,
+            top_k=top_k,
+        )
+
+    arr = np.asarray(predictions, dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected 3D (T, B, C) predictions, got shape {arr.shape}")
+    eff_beam = max(1, int(beam_width))
+    eff_top_k = max(1, int(top_k))
+    results: List[List[Tuple[str, float]]] = []
+    try:
+        for batch_idx in range(arr.shape[1]):
+            log_probs = _to_log_probs(arr[:, batch_idx, :])
+            beams = decoder.decode_beams(log_probs, beam_width=eff_beam)
+            scored = [
+                (
+                    b.text,
+                    float(b.logit_score if score_mode == "acoustic" else b.lm_score) / max(1, len(b.text)),
+                )
+                for b in beams[:eff_top_k]
+            ]
+            if not scored:
+                scored = [('', 0.0)]
+            results.append(scored)
+        return results
+    except Exception as ex:
+        log.warning("KenLM beam decoding failed (%s: %s); falling back to prefix beam search",
+                    type(ex).__name__, ex)
+        return ctc_prefix_beam_search_top_k(
+            predictions,
+            chars,
+            beam_width=beam_width,
+            top_k=top_k,
+        )
