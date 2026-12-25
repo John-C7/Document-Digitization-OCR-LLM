@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import inspect
 import json
 import math
 import os
+import pickle
 import random
 import re
 import time
@@ -1586,6 +1588,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--synthetic-count", type=int, default=0, help="Number of synthetic line images to add to train.")
     parser.add_argument("--fonts-dir", type=Path, default=None, help="Directory of handwriting fonts for synthetic generation.")
+    parser.add_argument("--synthetic-cache", type=Path, default=None,
+                        help="Keep rendered synthetic lines here (a local disk), so later runs do not render them again.")
     parser.add_argument("--word-crop-prob", type=float, default=0.0, help="Probability of random word-span cropping in train.")
     parser.add_argument("--data-dir", type=Path, default=Path("iam_dataset"))
     parser.add_argument("--output-dir", type=Path, default=Path("output_htr_v2"))
@@ -1734,6 +1738,24 @@ def _filter_ctc_feasible(records: Any, source: str, target_height: int) -> list[
     return kept
 
 
+def _render_once(synth_ds: Any, folder: Path | None) -> list[Any]:
+    """All synthetic lines. With ``folder`` they are kept on disk, so runs with the same settings render them once."""
+    if folder is None:
+        return [synth_ds[i] for i in range(len(synth_ds))]
+    settings = {k: v for k, v in vars(synth_ds).items() if k not in ("fonts", "fonts_dir")}
+    fonts = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in synth_ds.fonts]
+    key = hashlib.sha256(json.dumps([settings, fonts], sort_keys=True).encode()).hexdigest()[:16]
+    file = Path(folder) / f"synthetic-{key}.pkl"
+    if file.is_file():
+        return pickle.loads(file.read_bytes())  # written by this function on this machine
+    records = [synth_ds[i] for i in range(len(synth_ds))]
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file.with_suffix(".tmp")
+    tmp.write_bytes(pickle.dumps(records, protocol=pickle.HIGHEST_PROTOCOL))
+    os.replace(tmp, file)
+    return records
+
+
 def _load_multi_datasets(
     dataset_names: Sequence[str],
     *,
@@ -1742,6 +1764,7 @@ def _load_multi_datasets(
     target_height: int = V3_TARGET_HEIGHT,
     seed: int = 42,
     v4: bool = False,
+    synthetic_cache: Path | None = None,
 ):
     """Load multiple datasets (and optional synthetic samples) lazily via `htr_datasets.py`.
 
@@ -1794,7 +1817,7 @@ def _load_multi_datasets(
                 augment=False,
                 **({"v4_text": True} if v4 else {}),
             )
-            synth_records = [synth_ds[i] for i in range(len(synth_ds))]
+            synth_records = _render_once(synth_ds, synthetic_cache)
             counts["synthetic"] = len(synth_records)
             print(f"Added {len(synth_records)} synthetic training samples.")
             train_list.extend(synth_records)
@@ -1988,6 +2011,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_height=target_height,
             seed=args.seed,
             v4=args.v4_data,
+            synthetic_cache=args.synthetic_cache,
         )
         data_source = "multi"
     elif args.dataset == "huggingface":
@@ -2134,6 +2158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if ckpt.get("scaler_state_dict"):  # empty when no scaler is used
+            scaler.load_state_dict(ckpt["scaler_state_dict"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_cer = float(ckpt.get("best_cer", float("inf")))
         best_wer = float(ckpt.get("best_wer", float("inf")))
@@ -2149,6 +2175,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     epochs = range(start_epoch, args.epochs) if bad_epochs < args.patience else range(0)
     for epoch in epochs:
         t0 = time.perf_counter()
+        if args.v4_data:  # dropout and SpecAugment are then the same after a resume
+            torch.manual_seed(args.seed * 1000 + epoch)
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
         train_ds.epoch = epoch  # workers start anew every epoch and copy it
@@ -2238,6 +2266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "ema_step": ema._step,
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
             "best_cer": best_cer,
             "best_wer": best_wer,
             "bad_epochs": bad_epochs,

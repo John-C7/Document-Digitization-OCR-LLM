@@ -7,15 +7,23 @@ B  A with layers that ignore padding
 C  B with self-conditioning
 D  C with a ConvNeXt stem
 
+C also changes the auxiliary CTC loss, which belongs to self-conditioning: two outputs weighted 0.2 instead of one
+weighted 0.3. B against C measures both together.
+
 Runs with one seed get the same lines in the same order with the same augmentation, for the same number of steps.
-Everything is decided on half A of IAM validation. Short runs give a direction, not a proof.
+Checkpoints are chosen on half A of IAM validation, so Gate 3 is decided on half B. Short runs give a direction, not a proof.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
+import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,8 +47,12 @@ RECIPE = [
     "--scheduler", "cosine", "--warmup-ratio", "0.08", "--augment-v3", "--amp", "--num-workers", "4",
 ]
 EPOCHS = 8
-MIN_STEPS = 3000  # below this the runs are too short to rank models
+# Steps are batches of 32: with --grad-accum 2, two of them make one optimizer update.
+MIN_STEPS = 3000  # 1,500 updates; below this the runs are too short to rank models
 SAFETY = 0.85  # share of the remaining budget that is planned
+CAP = 12.0  # compute units for everything: setup, smoke test, all runs of all seeds, Gate 3
+RESERVE = 0.5  # units kept back for copying results to Drive and releasing the GPU
+IDLE_SECONDS = 20 * 60
 
 MIN_CER_GAIN = 0.0010
 MAX_CPU_RISE = 0.15
@@ -51,6 +63,7 @@ def command(run: str, out_dir: Path, fonts_dir: Path, *, steps_per_epoch: int, e
             seed: int = 42, python: str = "python") -> list[str]:
     """Training command of one run; it continues an interrupted one."""
     cmd = [python, "models/train_htr.py", *RUNS[run], *RECIPE, "--fonts-dir", str(fonts_dir),
+           "--synthetic-cache", str(Path(fonts_dir).parent / "synthetic-cache"),
            "--output-dir", str(out_dir), "--run-name", f"v4-ablation-{run}-s{seed}", "--seed", str(seed),
            "--epochs", str(epochs), "--steps-per-epoch", str(steps_per_epoch),
            "--patience", str(epochs + 1)]  # no early stop: every run has the same number of steps
@@ -58,7 +71,7 @@ def command(run: str, out_dir: Path, fonts_dir: Path, *, steps_per_epoch: int, e
     return cmd + (["--resume", str(last)] if last.is_file() else [])
 
 
-def plan(smoke: dict[str, dict], *, cu_per_hour: float, cu_used: float, cap: float = 12.0) -> dict:
+def plan(smoke: dict[str, dict], *, cu_per_hour: float, cu_used: float, cap: float = CAP) -> dict:
     """Steps per epoch that let every run fit in what is left of the cap.
 
     ``smoke`` has per run ``step_seconds``, ``val_seconds`` and ``overhead_seconds`` (loading, rendering, export).
@@ -78,6 +91,112 @@ def plan(smoke: dict[str, dict], *, cu_per_hour: float, cu_used: float, cap: flo
     return {"epochs": EPOCHS, "steps_per_epoch": steps, "hours": round(hours, 2),
             "cu_forecast": round(hours * cu_per_hour, 2), "cu_cap": cap, "cu_used_before": cu_used,
             "cu_per_hour": cu_per_hour}
+
+
+def write_json(path: Path, value) -> None:
+    """A kill during the write leaves the old file, not half of a new one."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class Budget:
+    """Units used by all sessions, kept in ``file``. Releases the GPU at the cap or when nothing has run for a while.
+
+    ``balance`` is what Colab shows at the start of the session; the higher of the two counts of use is kept.
+    ``release`` must end the session.
+    """
+
+    def __init__(self, file: Path, *, balance: float, cu_per_hour: float, release: Callable[[], None], cap: float = CAP,
+                 idle_seconds: float = IDLE_SECONDS, clock: Callable[[], float] = time.monotonic):
+        if cu_per_hour <= 0 or balance < 0:
+            raise ValueError("cu_per_hour must be positive and the balance not negative")
+        saved = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {"first_balance": balance, "used": 0.0}
+        self.first_balance = float(saved["first_balance"])
+        self.used = max(float(saved["used"]), self.first_balance - balance)
+        self.file, self.cu_per_hour, self.cap, self.idle_seconds = file, cu_per_hour, cap, idle_seconds
+        self._release, self._clock = release, clock
+        self._last = self._active = clock()
+        self._lock = threading.RLock()
+        self._process: subprocess.Popen | None = None
+        self.stopped = ""
+        write_json(file, {"first_balance": self.first_balance, "used": self.used})
+        if self.left <= 0:
+            self.stop("the budget is used up")
+
+    @property
+    def left(self) -> float:
+        return self.cap - RESERVE - self.used
+
+    def tick(self) -> None:
+        with self._lock:
+            now = self._clock()
+            self.used += (now - self._last) * self.cu_per_hour / 3600
+            self._last = now
+            if self._process is not None and self._process.poll() is None:
+                self._active = now
+            reason = ("the budget is used up" if self.left <= 0
+                      else "nothing has run for a while" if now - self._active > self.idle_seconds else "")
+        if reason:
+            self.stop(reason)
+            return
+        write_json(self.file, {"first_balance": self.first_balance, "used": self.used})
+
+    def stop(self, reason: str) -> None:
+        """Kill the running command, record why, and release the GPU. Only the first call does anything."""
+        with self._lock:
+            if self.stopped:
+                return
+            self.stopped = reason
+        print(f"Releasing the GPU: {reason}", flush=True)
+        self.kill()
+        try:
+            write_json(self.file, {"first_balance": self.first_balance, "used": self.used, "stopped": reason})
+        finally:  # a full Drive must not keep the GPU
+            self._release()
+
+    def watch(self, every: float = 20.0) -> None:
+        """Count time in the background, also between cells."""
+        def loop() -> None:
+            while not self.stopped:
+                time.sleep(every)
+                try:
+                    self.tick()
+                except OSError as exc:  # Drive hiccup: keep counting
+                    print(f"could not save the budget: {exc}", flush=True)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def start(self, command: list[str], log: Path) -> subprocess.Popen:
+        """Run in its own process group with all output added to ``log``."""
+        if self.stopped:
+            raise RuntimeError(f"stopped: {self.stopped}")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("ab") as out:
+            self._process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        return self._process
+
+    def kill(self) -> None:
+        process = self._process
+        if process is not None and process.poll() is None:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+            process.wait()
+
+    def run(self, command: list[str], log: Path) -> None:
+        """Run to the end; an error shows the end of the log."""
+        process = self.start(command, log)
+        try:
+            code = process.wait()
+        finally:
+            self.kill()
+        with self._lock:
+            self._active = self._clock()
+        if code != 0:
+            tail = log.read_text(encoding="utf-8", errors="replace")[-4000:]
+            raise RuntimeError(f"exit code {code}; {self.stopped or 'end of ' + str(log)}:\n{tail}")
 
 
 def _change(base: dict, new: dict) -> dict:
@@ -113,13 +232,15 @@ def gate3(runs: dict[str, dict]) -> dict:
 
 
 def read_runs(folder: Path) -> dict[str, dict]:
-    """Greedy validation-A counts and CPU time of every exported run, timed line by line in turn."""
+    """Greedy validation-B counts and CPU time of every exported run, timed line by line in turn."""
     from score_reader import Reader, load_items
 
     from htr_pipeline.reader.ctc import ctc_best_path
 
-    items = load_items("iam_val_a")
+    items = load_items("iam_val_b")
     readers = {d.name: Reader(d) for d in sorted(folder.glob("[A-D]-s*")) if (d / "reader.onnx").is_file()}
+    for reader in readers.values():  # the first calls allocate memory and are slower
+        list(reader.probs(items[:5]))
     texts: dict[str, list[str]] = {name: [] for name in readers}
     times: dict[str, list[float]] = {name: [] for name in readers}
     for item in items:
@@ -140,10 +261,27 @@ def read_runs(folder: Path) -> dict[str, dict]:
     return runs
 
 
+def hard_ascii_cer(folder: Path, fonts_dir: Path) -> dict[str, float]:
+    """Greedy CER on the Hard-ASCII validation set (dates, prices, codes). Reported next to Gate 3, not part of it."""
+    from score_reader import Reader, load_items
+
+    from htr_pipeline.reader.ctc import ctc_best_path
+
+    items = load_items("hard_ascii_val", fonts_dir)
+    out = {}
+    for d in sorted(folder.glob("[A-D]-s*")):
+        if (d / "reader.onnx").is_file():
+            reader = Reader(d)
+            texts = [ctc_best_path(p, reader.chars)[0].strip() for p in reader.probs(items)]
+            out[d.name] = round(rates(edit_counts([it["raw"] for it in items], texts))[0], 5)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("action", choices=("compare",))
     ap.add_argument("--runs", type=Path, required=True)
+    ap.add_argument("--fonts-dir", type=Path, help="also report CER on the Hard-ASCII validation set")
     args = ap.parse_args()
     runs = read_runs(args.runs)
     missing = {"A", "B", "C"} - set(runs)
@@ -152,7 +290,9 @@ def main() -> int:
     result = gate3(runs)
     table = {run: {"cer": round(rates(sum(r["counts"].values()))[0], 5), "wer": round(rates(sum(r["counts"].values()))[1], 5),
                    "cpu_ms_per_line": round(r["ms"], 1), "seeds": sorted(r["counts"])} for run, r in runs.items()}
-    report = {"set": "iam_val_a", "view": "joined", "decoder": "greedy", "runs": table, "gate3": result}
+    report = {"set": "iam_val_b", "view": "joined", "decoder": "greedy", "runs": table, "gate3": result}
+    if args.fonts_dir:
+        report["hard_ascii_val_cer"] = hard_ascii_cer(args.runs, args.fonts_dir)
     (args.runs / "gate3.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(json.dumps(report, indent=1))
     return 0

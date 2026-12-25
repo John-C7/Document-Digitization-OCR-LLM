@@ -121,6 +121,17 @@ def split_punctuation(text: str) -> str:
     return " ".join(out)
 
 
+_INNER_APOSTROPHE_RE = re.compile(r"(?<=[^\W_])(['\u2019])(?=[^\W_])")
+
+
+def lm_tokens(text: str) -> list[str]:
+    """Words as the language model counts them: ``split_punctuation`` and apostrophes on their own.
+
+    ``don't`` and IAM's ``don ' t`` give the same tokens, so one model serves readers with either spacing.
+    """
+    return _INNER_APOSTROPHE_RE.sub(r" \1 ", split_punctuation(text)).split()
+
+
 def join_flags(words: list[str], rule: Callable[[str], str] = detokenize) -> list[bool]:
     """For each word (non-empty, NFC, no spaces inside): does ``rule`` glue it to the word before it?"""
     joined = rule(" ".join(words))

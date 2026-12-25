@@ -53,7 +53,8 @@ If the file is missing or is not a complete ARPA file, the reader gives exactly 
 `active: false` with the reason, and caches the reading as one made without a language model.
 
 ### SC-014-08 Punctuation is split for scoring only (`models/build_lm.py`)
-The builder and the decoder split words the same way (`word,` is scored as `word` `,`). The text that is
+The builder and the decoder split words the same way (`word,` is scored as `word` `,`, and both `don't` and IAM's
+`don ' t` as `don` `'` `t`). The word bonus beta is not given for punctuation, which would reward stray marks. The text that is
 returned is the text of the beam. Sentences that share eight words in a row with a held-out transcript are
 left out of the training text, and every context of a pruned model still sums to one.
 
@@ -108,10 +109,13 @@ A is v3's architecture trained with `--v4-data`; B is v4 with `--no-self-conditi
 one seed, also after a resume. Every variant ignores padding except A.
 
 ### SC-014-17 Gate 3 is applied by code
-On half A of IAM validation, in joined punctuation: B stays unless the 95% interval of its CER change is wholly
+On half B of IAM validation (half A already chose the checkpoints), in joined punctuation: B stays unless the 95% interval of its CER change is wholly
 above zero. C, then D, stay only with at least 0.10 pp less CER and at most 15% more CPU time than the best kept
 so far. A gain within 0.05 pp of that limit asks for a second seed.
 
 ### SC-014-18 The notebook cannot plan beyond its budget
 The steps per run follow from measured speed, the measured rate and the units already used, with 15% kept in
-reserve. If fewer than 3,000 steps per run fit, planning is refused. Training stops 20% over the forecast.
+reserve. If fewer than 3,000 steps per run fit, planning is refused. One count of units covers setup,
+smoke test, every seed, Gate 3 and idle time, also across sessions; it is never lower than the drop in Colab's
+balance. The running command is killed and the GPU released when 0.5 unit is left, after a failed cell, and after
+20 minutes without a running command. A second seed is refused if its forecast does not fit in what is left.

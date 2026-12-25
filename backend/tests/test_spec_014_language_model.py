@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from docdigitize.detok import split_punctuation
+from docdigitize.detok import lm_tokens
 from docdigitize.engines.crnn import CRNNEngine
 from docdigitize.model import Line
 from docdigitize.pipeline import _engine_fingerprint
@@ -139,12 +139,42 @@ def test_SC_014_07_cached_readings_are_keyed_by_the_model_in_use(tmp_path, lm_fi
 def test_SC_014_08_punctuation_is_split_for_scoring_only(lm_file):
     lm = ArpaModel(lm_file)
     probs = ctc("the cat, sat", peak=0.9999)
-    beam = ctc_lm_beam_search(probs, CHARS, lm, alpha=1, beta=0, split_words=lambda w: split_punctuation(w).split())[0][0]
+    beam = ctc_lm_beam_search(probs, CHARS, lm, alpha=1, beta=0, split_words=lm_tokens)[0][0]
     assert beam.text == "the cat, sat"  # returned as written
     ln = math.log(10)
     # the | the cat | "," backs off from cat | sat backs off from ","
     assert beam.fused - beam.acoustic * 12 == pytest.approx((-1 - 0.5 + (-0.3 - 1) + (-0.3 - 2)) * ln, abs=1e-6)
     assert build_lm.model_words('He said "no", at 12:30.') == ["He", "said", '"', "no", '"', ",", "at", "<num>", "."]
+
+
+def test_SC_014_08_contractions_count_the_same_with_either_spacing(tmp_path):
+    joined, spaced = "I don't, it's the men's.", "I don ' t , it ' s the men ' s ."
+    assert lm_tokens(joined) == lm_tokens(spaced) == build_lm.model_words(joined) == spaced.split()
+    chars = [*CHARS, "'"]
+    lm = ArpaModel(write_arpa(tmp_path / "w.arpa", {"<unk>": -6, "don": -2, "'": -1, "t": -2}))
+
+    def bonus(text):
+        rows = np.full((2 * len(text), 1, len(chars) + 1), 1e-9)
+        for i, c in enumerate(text):
+            rows[2 * i, 0, chars.index(c) + 1] = rows[2 * i + 1, 0, 0] = 1.0
+        best = ctc_lm_beam_search(rows, chars, lm, alpha=0.5, beta=2, split_words=lm_tokens)[0][0]
+        assert best.text == text
+        return best.fused - best.acoustic * len(text)
+
+    assert bonus("don't") == pytest.approx(bonus("don ' t"), abs=1e-6)
+
+
+def test_SC_014_08_punctuation_earns_no_word_bonus(lm_file):
+    probs, lm = ctc("the cat,", peak=0.9999), ArpaModel(lm_file)
+    scores = [ctc_lm_beam_search(probs, CHARS, lm, alpha=0, beta=b, split_words=lm_tokens)[0][0].fused for b in (0, 1)]
+    assert scores[1] - scores[0] == pytest.approx(2)  # "the" and "cat"
+
+
+def test_SC_014_07_broken_input_is_named_or_refused(tmp_path):
+    with pytest.raises(ValueError, match="'dog' is in a 2-gram"):
+        ArpaModel(write_arpa(tmp_path / "w.arpa", {"the": -1}, {"the dog": -1}))
+    assert ctc_align(np.zeros((0, 1, len(CHARS) + 1)), CHARS, "the") is None
+    assert ctc_align(ctc("the")[:, :, :5], CHARS, "the") is None  # fewer classes than characters
 
 
 def test_SC_014_08_builder_cleans_text_and_drops_held_out_sentences():

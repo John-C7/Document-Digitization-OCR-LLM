@@ -213,6 +213,8 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
                 if self.training:
                     raise ValueError("v4 must be trained with a padding mask: use the line collate function")
                 key_padding_mask = torch.zeros(x.shape[0], x.shape[3] // STRIDE, dtype=torch.bool, device=x.device)
+            if not torch.jit.is_tracing() and x.shape[3] != key_padding_mask.shape[1] * STRIDE:
+                raise ValueError(f"width {x.shape[3]} does not fit a mask of {key_padding_mask.shape[1]} steps of {STRIDE} pixels")
             padding = key_padding_mask.to(torch.bool)
             keep = (~padding).to(x.dtype)
             feat = self.stem(x, keep.unsqueeze(1).unsqueeze(1))

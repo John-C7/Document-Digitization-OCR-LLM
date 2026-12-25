@@ -5,7 +5,7 @@
         --held-out ../eval/data/iam_validation ../eval/data/iam_test \
         --out ../models/lm/words.arpa.gz --prune 1 2
 
-- Text keeps its case. Punctuation is split off the way the decoder splits it (`detok.split_punctuation`).
+- Text keeps its case. Punctuation is split off the way the decoder splits it (`detok.lm_tokens`).
 - Numbers and codes are counted as the classes `<num>` and `<code>`; the decoder does the same.
 - Sentences that share 8 words in a row with a held-out transcript (or a whole shorter line of 5+ words)
   are dropped, so the model cannot have read the evaluation text.
@@ -30,7 +30,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "HTRPipeline")]
 
-from docdigitize.detok import detokenize, split_punctuation  # noqa: E402
+from docdigitize.detok import detokenize, lm_tokens  # noqa: E402
 from htr_pipeline.reader.lm import word_class  # noqa: E402
 
 BITS = 21  # three word ids fit in one int64
@@ -63,7 +63,7 @@ def sentences(raw: str) -> Iterator[str]:
 
 
 def model_words(sentence: str) -> list[str]:
-    return [word_class(w) or w for w in split_punctuation(sentence).split()]
+    return [word_class(w) or w for w in lm_tokens(sentence)]
 
 
 def _plain_words(text: str) -> list[str]:

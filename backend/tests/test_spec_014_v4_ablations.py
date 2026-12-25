@@ -101,12 +101,28 @@ def test_SC_014_16_runs_see_the_same_lines_also_after_a_resume(tmp_path, monkeyp
     assert all(row["train_seconds"] > 0 and row["val_seconds"] > 0 for row in history)
 
     last = tmp_path / "C" / "last_htr_v4.pt"
+    uninterrupted = torch.load(last, map_location="cpu", weights_only=False)["model_state_dict"]
+    save = train_htr._save_checkpoint
+
+    def die_after_first_epoch(state, path):
+        save(state, path)
+        if path.name.startswith("last"):
+            raise KeyboardInterrupt
+
+    elsewhere = ("--output-dir", str(tmp_path / "killed"))
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(train_htr, "_save_checkpoint", die_after_first_epoch)
+        train("C", *elsewhere)
+    train("C", *elsewhere, "--resume", str(tmp_path / "killed" / last.name))
+    weights = torch.load(tmp_path / "killed" / last.name, map_location="cpu", weights_only=False)["model_state_dict"]
+    assert all(torch.equal(weights[k], v) for k, v in uninterrupted.items())  # dropout and SpecAugment included
+
     state = torch.load(last, map_location="cpu", weights_only=False)
     torch.save({**state, "epoch": 0, "history": state["history"][:1]}, last)
     resumed = train("C", "--resume", str(last))
     assert len(resumed) == 2
     assert all(torch.equal(x, y) for x, y in zip(resumed, c[2:], strict=True))
-    assert exports == [True] * 3
+    assert exports == [True] * 4
 
 
 def _run(errors, ms=70.0, seeds=(42,), lines=400):
@@ -154,14 +170,15 @@ def test_SC_014_17_compare_reads_exported_runs(tmp_path, monkeypatch, capsys):
         train_htr.export_onnx_and_meta(model, tmp_path / f"{run}-s42", cer=1, wer=1, dataset_name="none", target_height=64,
                                        architecture=arch, version=version, granularity="line", v4_data=True)
         assert json.loads((tmp_path / f"{run}-s42" / "reader.json").read_text(encoding="utf-8"))["spaced_punctuation"] is False
-    items = [{"id": str(i), "split": "iam_val_a", "raw": f"line {i} .",
+    items = [{"id": str(i), "split": "iam_val_b", "raw": f"line {i} .",
               "image": htr_datasets._render_text_line(f"line {i}.", None, random.Random(i), 64)} for i in range(3)]
     asked = []
-    monkeypatch.setattr(score_reader, "load_items", lambda name: asked.append(name) or items)
-    monkeypatch.setattr(sys, "argv", ["ablate_v4.py", "compare", "--runs", str(tmp_path)])
+    monkeypatch.setattr(score_reader, "load_items", lambda name, fonts=None: asked.append(name) or items)
+    monkeypatch.setattr(sys, "argv", ["ablate_v4.py", "compare", "--runs", str(tmp_path), "--fonts-dir", str(tmp_path)])
     assert ablate_v4.main() == 0
-    assert asked == ["iam_val_a"]
+    assert asked == ["iam_val_b", "hard_ascii_val"]
     report = json.loads((tmp_path / "gate3.json").read_text(encoding="utf-8"))
+    assert set(report["hard_ascii_val_cer"]) == {"A-s42", "B-s42", "C-s42"}
     assert set(report["runs"]) == set("ABC") and set(report["gate3"]) == {"B", "C", "model", "final"}
 
 
@@ -184,7 +201,96 @@ def test_SC_014_18_notebook_is_valid_and_asks_for_the_numbers():
         ast.parse(source)
     assert all(c["outputs"] == [] for c in nb["cells"] if c["cell_type"] == "code")
     joined = "\n".join(code)
-    for part in ("CU_BEFORE_SMOKE = None", "CU_NOW = None", "CU_PER_HOUR = None", "ablate_v4.plan(", "ablate_v4.command(",
-                 "htr_v4/ablations", "runtime.unassign()", '"compare"'):
+    for part in ("release_on_error()", "budget.watch()", "fallback.start()", "CU_NOW = None", "CU_PER_HOUR = None", "ablate_v4.plan(", "ablate_v4.command(",
+                 "htr_v4/ablations", "runtime.unassign()", "budget.stop(", '"compare"'):
         assert part in joined
     assert "--split\", \"test" not in joined and "iam_test" not in joined
+
+
+class Clock:
+    now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def _budget(tmp_path, balance=50.0, **kw):
+    clock, released = Clock(), []
+    b = ablate_v4.Budget(tmp_path / "budget.json", balance=balance, cu_per_hour=2.0, clock=clock,
+                         release=lambda: released.append(1), **kw)
+    return b, clock, released
+
+
+def test_SC_014_18_units_add_up_across_sessions_and_stop_before_the_cap(tmp_path):
+    b, clock, released = _budget(tmp_path, idle_seconds=1e9)
+    clock.now = 3600
+    b.tick()
+    assert b.used == pytest.approx(2.0) and not released
+    b, _, _ = _budget(tmp_path, balance=49.0)  # the balance lags: keep our own higher count
+    assert b.used == pytest.approx(2.0)
+    b, clock, released = _budget(tmp_path, balance=45.0, idle_seconds=1e9)  # the balance fell further: use it
+    assert b.used == pytest.approx(5.0)
+    clock.now = 3.24 * 3600
+    b.tick()
+    assert not released
+    clock.now = 3.26 * 3600
+    b.tick()
+    b.tick()
+    assert released == [1] and b.used < ablate_v4.CAP
+    with pytest.raises(RuntimeError, match="used up"):
+        b.start([sys.executable, "-c", ""], tmp_path / "x.log")
+    assert "used up" in json.loads((tmp_path / "budget.json").read_text(encoding="utf-8"))["stopped"]
+    assert _budget(tmp_path, balance=38.0)[2] == [1]  # a new session cannot go on
+
+
+def test_SC_014_18_an_idle_gpu_is_released_but_a_busy_one_is_not(tmp_path):
+    b, clock, released = _budget(tmp_path)
+    process = b.start([sys.executable, "-c", "import time; time.sleep(60)"], tmp_path / "x.log")
+    clock.now = ablate_v4.IDLE_SECONDS + 60
+    b.tick()
+    assert not released
+    b.kill()
+    assert process.poll() is not None
+    clock.now += ablate_v4.IDLE_SECONDS - 60
+    b.tick()
+    assert not released
+    clock.now += 120
+    b.tick()
+    assert released == [1]
+
+
+def test_SC_014_18_a_stop_kills_the_run_and_always_releases(tmp_path, monkeypatch):
+    b, _, released = _budget(tmp_path)
+    process = b.start([sys.executable, "-c", "import time; time.sleep(60)"], tmp_path / "x.log")
+
+    def full(*_):
+        raise OSError("Drive is full")
+
+    monkeypatch.setattr(ablate_v4, "write_json", full)
+    with pytest.raises(OSError):
+        b.stop("test")
+    assert process.poll() is not None and released == [1]
+
+
+def test_SC_014_18_a_failed_command_shows_its_error(tmp_path):
+    b, _, _ = _budget(tmp_path)
+    with pytest.raises(RuntimeError, match="the reason"):
+        b.run([sys.executable, "-c", "raise SystemExit('the reason')"], tmp_path / "logs" / "x.log")
+    b.run([sys.executable, "-c", "print('fine')"], tmp_path / "logs" / "x.log")
+    assert "fine" in (tmp_path / "logs" / "x.log").read_text(encoding="utf-8")
+
+
+def test_SC_014_16_synthetic_lines_are_rendered_once(tmp_path, monkeypatch):
+    import htr_datasets
+    import train_htr
+
+    def lines(seed):
+        return htr_datasets.SyntheticHandwritingDataset(size=3, seed=seed, v4_text=True)
+
+    first = train_htr._render_once(lines(1), tmp_path)
+    monkeypatch.setattr(htr_datasets, "_render_text_line", None)  # rendering again would fail
+    again = train_htr._render_once(lines(1), tmp_path)
+    assert [r["text"] for r in again] == [r["text"] for r in first]
+    assert all(np.array_equal(a["image"], b["image"]) for a, b in zip(again, first, strict=True))
+    with pytest.raises(TypeError):
+        train_htr._render_once(lines(2), tmp_path)

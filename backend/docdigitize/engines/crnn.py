@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..config import settings
-from ..detok import split_punctuation
+from ..detok import lm_tokens
 from ..imaging import Prepared, crop_quad
 from ..model import Hypothesis, Line, Token
 from .base import Engine
@@ -129,7 +129,7 @@ class CRNNEngine(Engine):
             probs, self._chars, self._lm,
             alpha=self.kenlm_alpha, beta=self.kenlm_beta,
             beam_width=max(25, top_k, self.beam_width), top_k=max(25, top_k, self.beam_width),
-            split_words=lambda word: split_punctuation(word).split(),
+            split_words=lm_tokens,
         )[0]
         kept = [b for b in beams if b.text.strip()]
         norm = [(unicodedata.normalize("NFC", b.text.strip()), b.acoustic) for b in kept]

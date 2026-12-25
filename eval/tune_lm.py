@@ -22,7 +22,7 @@ from score_reader import CACHE, Reader, load_items  # noqa: E402
 from splits import require_tuning_items  # noqa: E402
 
 from docdigitize import metrics  # noqa: E402
-from docdigitize.detok import detokenize, split_punctuation  # noqa: E402
+from docdigitize.detok import detokenize, lm_tokens  # noqa: E402
 
 MAX_HARD_ASCII_CER_RISE = 0.0005
 
@@ -74,7 +74,7 @@ def _decode(setting: tuple[str, float, float]) -> list[str]:
 
     name, alpha, beta = setting
     return [ctc_lm_beam_search(p, _job["chars"], _job["lm"], alpha=alpha, beta=beta, top_k=1,
-                               split_words=lambda w: split_punctuation(w).split())[0][0].text.strip()
+                               split_words=lm_tokens)[0][0].text.strip()
             for p in _job["outputs"][name]]
 
 

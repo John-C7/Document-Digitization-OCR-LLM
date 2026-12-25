@@ -77,6 +77,9 @@ class ArpaModel:
                 raise ValueError(f'{self.path.name}: bad {n}-gram line {line[:80]!r}')
             if n == 1:
                 self.vocab.setdefault(words[0], len(self.vocab))
+            unknown = [w for w in words if w not in self.vocab]
+            if unknown:
+                raise ValueError(f'{self.path.name}: {unknown[0]!r} is in a {n}-gram but not in the 1-grams')
             key = tuple([self.vocab[w] for w in words])
             self.ngrams[key] = (float(parts[0]), float(parts[2]) if len(parts) > 2 else 0.0)
         if not finished or not self.vocab:
@@ -109,7 +112,7 @@ class ArpaModel:
 class LMBeam(NamedTuple):
     text: str
     acoustic: float  # length-normalized CTC log-probability, the scale of ctc_prefix_beam_search_top_k
-    fused: float     # acoustic total + alpha * ln P(words) + beta * words; only for ranking
+    fused: float     # acoustic total + alpha * ln P(tokens) + beta * words; only for ranking
 
 
 def ctc_lm_beam_search(
@@ -147,7 +150,9 @@ def ctc_lm_beam_search(
             gained, after = 0.0, state
             for token in split_words(word):
                 lp, after = lm.score(after, token)
-                gained += alpha * lp * _LN10 + beta
+                gained += alpha * lp * _LN10
+                if any(ch.isalnum() for ch in token):  # a bonus for punctuation would reward stray marks
+                    gained += beta
             word_cache[key] = (gained, after)
         gained, after = word_cache[key]
         return bonus + gained, after
@@ -207,8 +212,8 @@ def ctc_align(
 ) -> Optional[Tuple[float, List[Tuple[str, float, int, int]]]]:
     """Best CTC path that spells ``text``: ``(mean peak probability, word spans)``, the same shape and
     scale as ``ctc_best_path_with_spans``. None if the text cannot be written on this many timesteps."""
-    index = {c: i + 1 for i, c in enumerate(chars)}
-    if not text.strip() or any(c not in index for c in text):
+    index = {c: i + 1 for i, c in enumerate(chars[:predictions.shape[2] - 1])}
+    if len(predictions) == 0 or not text.strip() or any(c not in index for c in text):
         return None
     probs = _to_probs(predictions[:, batch_idx, :])
     with np.errstate(divide='ignore'):
