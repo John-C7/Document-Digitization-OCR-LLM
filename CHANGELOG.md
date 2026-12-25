@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 2, part 2: language model for the line reader (Spec 014) - 2026-12-26
+
+### Added
+- **CTC beam search with a word 3-gram model in plain Python** (`htr_pipeline/reader/lm.py`), off unless `CRNN_KENLM_PATH` or `kenlm_path` in `reader.json` names an ARPA file. Beams keep their own acoustic scores, so the cascade margin check also runs with a model, and a line the model changed goes to the full ensemble.
+- **`models/build_lm.py`** builds the model with numpy and drops training sentences that overlap evaluation transcripts. **`eval/tune_lm.py`** chooses the weights on validation data and applies Gate 1.
+
+### Changed
+- Word confidences of a line the model changed are computed for the chosen text. Before, they were empty.
+- A configured model that cannot be loaded is reported, and its readings are cached as made without one.
+
+### Removed
+- `ctc_kenlm_beam_search`, the untested path through `pyctcdecode`, which nothing installed.
+
 ## [Unreleased] - Phase 2, part 1: foundations (Spec 014) - 2026-12-25
 
 ### Fixed

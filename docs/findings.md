@@ -411,3 +411,8 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 - **Leakage claims were too strong.** The Hugging Face mirrors carry no writer IDs, so the check compared made-up ones. Image overlap was really checked; writer overlap was not. The Bentham split is best described as a random line split.
 - **Neutral: reading CRNN lines at the same time.** 40 IAM lines, v3 FP32, 8-core Windows laptop, two rounds: one at a time 97 ms per line; two lines with 2 threads each 87-92 ms; two lines with 4 threads or three with 2 threads 80-82 ms. A gain of up to about 17% on a machine doing nothing else does not justify more concurrency while other engines run. No change made.
 - **Not done yet:** v3's published 4.84% / 16.37% has not been reproduced with `eval/score_reader.py`, because the full IAM test split has not been downloaded here.
+
+## Phase 2, part 2: language model (Spec 014, 2026-12-26)
+
+- **No accuracy result yet.** The code is tested on small made-up models only. Gate 1 needs IAM validation, a text corpus and the handwriting fonts, none of which are downloaded here. The model stays off.
+- **Speed (40 IAM lines, v3 output, made-up model with 390,000 n-grams):** plain beam 10 takes 13 ms per line, plain beam 25 33 ms, fused beam 25 67 ms, on top of about 75-100 ms for the network. Loading that model took 0.8 s.

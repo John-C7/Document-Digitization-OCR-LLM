@@ -31,3 +31,37 @@ removes spaces, is idempotent, and leaves `&`, `+`, `=`, dashes, decimals, times
 - Code that chooses settings calls `require_tuning_items`, which refuses anything not marked as tuning data.
 - `score_reader.py` reports IAM's spaced text and joined punctuation separately.
 - Hard-ASCII has a separate validation set with another seed.
+
+## Part 2: a word language model for the line reader
+
+Off unless a model file is configured (`CRNN_KENLM_PATH`, or `kenlm_path` in `reader.json`). The reader and
+the builder are plain Python and numpy: `pyctcdecode` and `kenlm` are not needed, and an ARPA text file
+(also gzipped) from any tool can be used.
+
+### SC-014-05 Beams keep acoustic and fused scores apart (`htr_pipeline/reader/lm.py`)
+The fused score only decides the order. `alternatives`, `beam_margin` and its scale stay acoustic, so the
+cascade margin check runs with a language model too. When the model overrules the network, the margin is 0
+and the line goes to the full ensemble.
+
+### SC-014-06 Confidence belongs to the text that was chosen
+With a language model, line confidence is the acoustic score of the chosen text and word confidences and
+boxes come from aligning that text to the network output. A line the model changed never has an empty
+confidence, and the changed word is not reported with the confidence of the word it replaced.
+
+### SC-014-07 A missing model is reported, not hidden (`engines/crnn.py`)
+If the file is missing or is not a complete ARPA file, the reader gives exactly the plain beam result, says
+`active: false` with the reason, and caches the reading as one made without a language model.
+
+### SC-014-08 Punctuation is split for scoring only (`models/build_lm.py`)
+The builder and the decoder split words the same way (`word,` is scored as `word` `,`). The text that is
+returned is the text of the beam. Sentences that share eight words in a row with a held-out transcript are
+left out of the training text, and every context of a pruned model still sums to one.
+
+### SC-014-09 Numbers, codes and addresses are not punished for being unknown
+They are scored as the classes `<num>` and `<code>`, so the model has no preference between `1950` and
+`1958`. A model without these classes gets a fixed cost, not its unknown-word cost.
+
+### Gate 1 (`eval/tune_lm.py`)
+Weights are swept on validation half B and the Hard-ASCII validation set only. Fusion is worth turning on
+only if the 95% interval of the WER change on half B is entirely below zero, CER does not rise there, and
+Hard-ASCII CER rises by at most 0.05 points. Otherwise it stays off and the result goes in `docs/findings.md`.

@@ -16,7 +16,6 @@ from docdigitize.layout import group_lines
 from docdigitize.model import CoherenceEdit, ConsensusLine, Hypothesis, Token, Word
 from htr_pipeline import reader as htr_reader
 from htr_pipeline.reader.ctc import (
-    ctc_kenlm_beam_search,
     ctc_prefix_beam_search,
     ctc_prefix_beam_search_top_k,
 )
@@ -108,23 +107,6 @@ def test_prefix_beam_search_default_return_top_k_one_backwards_compat():
     # All-blank input returns ("", None).
     blank = _make_ctc_probs([[1.0, 0.0, 0.0, 0.0]])
     assert ctc_prefix_beam_search(blank, chars) == [("", None)]
-
-
-def test_ctc_kenlm_beam_search_falls_back_gracefully(tmp_path):
-    chars = ["H", "I"]
-    probs = _make_ctc_probs([
-        [0.05, 0.90, 0.05],
-        [0.05, 0.05, 0.90],
-    ])
-    expected = ctc_prefix_beam_search_top_k(probs, chars, beam_width=8, top_k=3)
-    # Missing path -> graceful fallback.
-    out_missing = ctc_kenlm_beam_search(
-        probs, chars, kenlm_path=tmp_path / "does_not_exist.arpa", beam_width=8, top_k=3
-    )
-    assert out_missing == expected
-    # Unset path -> graceful fallback.
-    out_none = ctc_kenlm_beam_search(probs, chars, kenlm_path=None, beam_width=8, top_k=3)
-    assert out_none == expected
 
 
 def test_crnn_prefix_beam_search_emits_alternatives_and_keeps_legacy_decoders():
@@ -640,7 +622,7 @@ def test_ctc_beam_scores_are_relative_to_primary_beam():
     assert by_text["morning"].ocr_score == pytest.approx(winner_ocr - 0.1, abs=1e-6)
 
 
-def test_crnn_kenlm_resolves_relative_path_and_emits_alternatives(tmp_path, monkeypatch):
+def test_crnn_kenlm_resolves_relative_path_and_emits_alternatives(tmp_path):
     import types
 
     model_dir = tmp_path / "models"
@@ -658,7 +640,7 @@ def test_crnn_kenlm_resolves_relative_path_and_emits_alternatives(tmp_path, monk
     eng._resolve_kenlm_meta(fake_reader)
     assert eng.kenlm_path == str(lm_file.resolve())
 
-    # With kenlm_path active and top_k_beams=1, alternatives are still emitted (effective top_k=5).
+    # With a language model loaded and top_k_beams=1, alternatives are still emitted (effective top_k=5).
     probs = _make_ctc_probs([
         [0.05, 0.60, 0.35],
         [0.95, 0.02, 0.03],
@@ -684,14 +666,13 @@ def test_crnn_kenlm_resolves_relative_path_and_emits_alternatives(tmp_path, monk
     eng._default_read = htr_reader.read
     eng._read_word = htr_reader.read
     eng.state = "ready"
-    monkeypatch.setattr(
-        "htr_pipeline.reader.ctc.ctc_kenlm_beam_search",
-        lambda *_a, **_kw: [[("A", 5.2), ("B", 4.9)]],
-    )
+    lm_file.write_text("\\1-grams:\n-1\tA\n-1\tB\n-3\t<unk>\n\\end\\\n", encoding="utf-8")
+    eng._load_language_model()
+    assert eng.language_model_summary()["active"]
     hyp = eng.read(prep, lines)[0]
     assert hyp.text == "A"
-    assert len(hyp.alternatives) == 2
-    assert hyp.alternatives[0] == ("A", 5.2)
+    assert [t for t, _ in hyp.alternatives[:2]] == ["A", "B"]
+    assert all(s < 0 for _, s in hyp.alternatives)
 
 
 def test_multiview_retry_checks_cancellation_between_engines(monkeypatch):

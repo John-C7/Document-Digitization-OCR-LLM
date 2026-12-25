@@ -35,7 +35,7 @@ class Hypothesis:
     ms: float = 0.0
     alternatives: list[tuple[str, float]] = field(default_factory=list)
     beam_margin: float | None = None
-    beam_margin_scale: str | None = None  # "acoustic" | "kenlm_fused" | None
+    beam_margin_scale: str | None = None  # "acoustic" (also with a language model) | None
 
 
 @dataclass

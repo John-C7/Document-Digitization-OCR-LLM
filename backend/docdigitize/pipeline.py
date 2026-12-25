@@ -331,9 +331,7 @@ def _engine_fingerprint(eng: object, name: str) -> tuple[str, str, dict[str, Any
         "granularity": getattr(eng, "granularity", None),
         "input_height": getattr(eng, "input_height", None),
         "top_k_beams": getattr(eng, "top_k_beams", None),
-        "kenlm_path": getattr(eng, "kenlm_path", None) or None,
-        "kenlm_alpha": getattr(eng, "kenlm_alpha", None),
-        "kenlm_beta": getattr(eng, "kenlm_beta", None),
+        "language_model": eng.language_model_summary() if hasattr(eng, "language_model_summary") else None,
     }
     return engine_key, model_hash, decode_opts
 

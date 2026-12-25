@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..config import settings
+from ..detok import split_punctuation
 from ..imaging import Prepared, crop_quad
 from ..model import Hypothesis, Line, Token
 from .base import Engine
@@ -102,6 +103,39 @@ class CRNNEngine(Engine):
         self._session = None
         self._chars: list[str] = []
         self._transform = None
+        self._lm = None
+        self.lm_error: str | None = None  # why a configured language model is not in use
+
+    def _load_language_model(self) -> None:
+        """Load the configured model, or fall back to the plain beam and record why (SC-014-07)."""
+        self._lm = None
+        self.lm_error = None
+        if not self.kenlm_path or self.decoder != "prefix_beam_search":
+            return
+        from htr_pipeline.reader.lm import ArpaModel
+
+        try:
+            self._lm = ArpaModel(self.kenlm_path)
+        except (OSError, ValueError, KeyError, IndexError) as ex:
+            self.lm_error = f"{type(ex).__name__}: {ex}"
+            log.warning("CRNN language model not loaded (%s); reading without it", self.lm_error)
+
+    def _lm_beams(self, probs: np.ndarray, top_k: int) -> tuple[list[tuple[str, float]], str, float | None]:
+        """Beams in the language model's order with their own acoustic scores, the raw winning text, and the
+        margin over every surviving beam: the acoustic runner-up may not be in the model's top ones."""
+        from htr_pipeline.reader.lm import ctc_lm_beam_search
+
+        beams = ctc_lm_beam_search(
+            probs, self._chars, self._lm,
+            alpha=self.kenlm_alpha, beta=self.kenlm_beta,
+            beam_width=max(25, top_k, self.beam_width), top_k=max(25, top_k, self.beam_width),
+            split_words=lambda word: split_punctuation(word).split(),
+        )[0]
+        kept = [b for b in beams if b.text.strip()]
+        norm = [(unicodedata.normalize("NFC", b.text.strip()), b.acoustic) for b in kept]
+        if not norm:
+            return [], "", None
+        return norm[:top_k], kept[0].text.strip(), self._acoustic_margin(norm)
 
     def _resolve_kenlm_meta(self, reader_mod) -> None:
         meta: dict = {}
@@ -218,6 +252,7 @@ class CRNNEngine(Engine):
                     self.model_hash = digest.hexdigest()
 
         self._resolve_kenlm_meta(reader_mod)
+        self._load_language_model()
 
         get_providers = getattr(self._session, "get_providers", None)
         if callable(get_providers):
@@ -278,7 +313,17 @@ class CRNNEngine(Engine):
             "symbols": list(self._chars),
             "model_hash": self.model_hash,
             "decoder": self.decoder,
+            "language_model": self.language_model_summary(),
             "providers": list(self.providers),
+        }
+
+    def language_model_summary(self) -> dict:
+        return {
+            "active": self._lm is not None,
+            "sha256": self._lm.sha256 if self._lm is not None else None,
+            "alpha": self.kenlm_alpha if self._lm is not None else None,
+            "beta": self.kenlm_beta if self._lm is not None else None,
+            "error": self.lm_error,
         }
 
     def _call_transform(self, img: np.ndarray) -> np.ndarray:
@@ -317,7 +362,6 @@ class CRNNEngine(Engine):
         if self._session is not None and self._transform is not None and self._read_word is self._default_read:
             from htr_pipeline.reader.ctc import (
                 ctc_best_path_with_conf,
-                ctc_kenlm_beam_search,
                 ctc_prefix_beam_search,
                 ctc_single_word_beam_search,
             )
@@ -331,30 +375,13 @@ class CRNNEngine(Engine):
                 text = ctc_single_word_beam_search(probs, self._chars, 25, self._tree)[0]
                 return unicodedata.normalize("NFC", text.strip()), None, []
             if self.decoder == "prefix_beam_search":
-                eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
-                if self.kenlm_path:
-                    beams = ctc_kenlm_beam_search(
-                        probs,
-                        self._chars,
-                        kenlm_path=self.kenlm_path,
-                        alpha=self.kenlm_alpha,
-                        beta=self.kenlm_beta,
-                        beam_width=max(25, eff_top_k),
-                        top_k=eff_top_k,
-                    )[0]
-                    norm_beams = [
-                        (unicodedata.normalize("NFC", t.strip()), float(s))
-                        for t, s in beams
-                        if t.strip()
-                    ]
+                eff_top_k = max(self.top_k_beams, 5) if self._lm is not None else self.top_k_beams
+                if self._lm is not None:
+                    norm_beams, _raw, _margin = self._lm_beams(probs, eff_top_k)
                     if not norm_beams:
                         return "", None, []
-                    top_text = norm_beams[0][0]
-                    # Do not coerce LM-fused KenLM scores (which can exceed 0 or differ in scale)
-                    # into acoustic confidence; use greedy acoustic peak confidence only if text matches.
-                    bp_text, bp_conf = ctc_best_path_with_conf(probs, self._chars)[0]
-                    top_conf = bp_conf if unicodedata.normalize("NFC", bp_text.strip()) == top_text else None
-                    return top_text, top_conf, norm_beams
+                    top_text, top_lp = norm_beams[0]
+                    return top_text, float(min(1.0, max(0.0, math.exp(top_lp)))), norm_beams
                 if self.top_k_beams > 1:
                     beams = ctc_prefix_beam_search(
                         probs,
@@ -446,6 +473,13 @@ class CRNNEngine(Engine):
                 return float(max(0.0, top1_score - alt_score))
         return None
 
+    @staticmethod
+    def _acoustic_margin(norm_beams: list[tuple[str, float]]) -> float | None:
+        """Gap between the chosen text and the best other text; 0 when the language model overruled it."""
+        chosen = " ".join(norm_beams[0][0].split())
+        others = [s for t, s in norm_beams[1:] if " ".join(t.split()) != chosen]
+        return max(0.0, norm_beams[0][1] - max(others)) if others else None
+
     def _infer_line_with_details(
         self,
         crop: np.ndarray,
@@ -491,7 +525,6 @@ class CRNNEngine(Engine):
         """Decode a single (T, 1, C) CTC output tensor into tokens, beam margin, and normalized alts."""
         from htr_pipeline.reader.ctc import (
             ctc_best_path_with_spans,
-            ctc_kenlm_beam_search,
             ctc_prefix_beam_search,
         )
 
@@ -547,38 +580,23 @@ class CRNNEngine(Engine):
             return text, line_conf, tokens, [], None, "acoustic"
 
         if self.decoder == "prefix_beam_search":
-            eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
-            if self.kenlm_path:
-                beams = ctc_kenlm_beam_search(
-                    probs,
-                    self._chars,
-                    kenlm_path=self.kenlm_path,
-                    alpha=self.kenlm_alpha,
-                    beta=self.kenlm_beta,
-                    beam_width=max(25, eff_top_k, self.beam_width),
-                    top_k=eff_top_k,
-                )[0]
-                norm_beams = [
-                    (unicodedata.normalize("NFC", t.strip()), float(s))
-                    for t, s in beams
-                    if t.strip()
-                ]
+            eff_top_k = max(self.top_k_beams, 5) if self._lm is not None else self.top_k_beams
+            if self._lm is not None:
+                from htr_pipeline.reader.lm import ctc_align
+
+                norm_beams, raw_text, margin = self._lm_beams(probs, eff_top_k)
                 if not norm_beams:
-                    return "", None, [], [], None, "kenlm_fused"
-                top_text = norm_beams[0][0]
-                margin = self._compute_beam_margin(norm_beams)
-                bp_text, bp_conf, bp_spans = ctc_best_path_with_spans(probs, self._chars)[0]
-                bp_norm = " ".join(unicodedata.normalize("NFC", bp_text.strip()).split())
-                top_norm = " ".join(top_text.split())
-                if bp_norm == top_norm and bp_spans:
-                    line_conf = bp_conf
-                    tokens = _spans_to_tokens(bp_spans)
-                else:
-                    line_conf = None
-                    tokens = _proportional_tokens(top_text, line_conf)
+                    return "", None, [], [], None, "acoustic"
+                top_text, top_lp = norm_beams[0]
+                line_conf = float(min(1.0, max(0.0, math.exp(top_lp))))
+                # Word confidences come from the chosen text, not from the greedy one it may have replaced.
+                aligned = ctc_align(probs, self._chars, raw_text)
+                tokens = _spans_to_tokens(aligned[1]) if aligned else _proportional_tokens(top_text, line_conf)
                 tokens = _maybe_detok_tokens(tokens)
-                detok_beams = _maybe_detok_beams(norm_beams)
-                return " ".join(t.text for t in tokens), line_conf, tokens, detok_beams, margin, "kenlm_fused"
+                return (
+                    " ".join(t.text for t in tokens), line_conf, tokens, _maybe_detok_beams(norm_beams),
+                    margin, "acoustic",
+                )
             if self.top_k_beams > 1:
                 beams = ctc_prefix_beam_search(
                     probs,
@@ -797,10 +815,10 @@ class CRNNEngine(Engine):
                             word_alts.append(alts)
             confs = [t.conf for t in tokens if t.conf is not None]
             hyp_conf = float(np.mean(confs)) if confs else None
-            eff_top_k = max(self.top_k_beams, 5) if self.kenlm_path else self.top_k_beams
+            eff_top_k = max(self.top_k_beams, 5) if self._lm is not None else self.top_k_beams
             alternatives = (
                 self._build_line_alternatives(tokens, word_alts, limit=eff_top_k)
-                if self.decoder == "prefix_beam_search" and (self.top_k_beams > 1 or bool(self.kenlm_path))
+                if self.decoder == "prefix_beam_search" and (self.top_k_beams > 1 or self._lm is not None)
                 else []
             )
             out.append(Hypothesis(self.name, " ".join(t.text for t in tokens), hyp_conf, tokens, alternatives=alternatives))
