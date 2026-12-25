@@ -41,10 +41,10 @@ def rates(counts: np.ndarray) -> tuple[float, float]:
     return c[0] / c[1], c[2] / c[3]
 
 
-def wer_change_interval(base: np.ndarray, new: np.ndarray, *, rounds: int = 10_000, seed: int = 14) -> tuple[float, float]:
-    """95% interval of the pooled WER change, resampling lines in pairs."""
+def change_interval(base: np.ndarray, new: np.ndarray, *, rounds: int = 10_000, seed: int = 14, column: int = 2) -> tuple[float, float]:
+    """95% interval of the pooled WER change (CER with ``column=0``), resampling lines in pairs."""
     pick = np.random.default_rng(seed).multinomial(len(base), np.full(len(base), 1 / len(base)), size=rounds)
-    change = (pick @ (new[:, 2] - base[:, 2])) / (pick @ base[:, 3])
+    change = (pick @ (new[:, column] - base[:, column])) / (pick @ base[:, column + 1])
     low, high = np.quantile(change, (0.025, 0.975))
     return float(low), float(high)
 
@@ -52,7 +52,7 @@ def wer_change_interval(base: np.ndarray, new: np.ndarray, *, rounds: int = 10_0
 def gate(iam_base: np.ndarray, iam_new: np.ndarray, hard_base: np.ndarray, hard_new: np.ndarray) -> dict:
     (cer0, wer0), (cer1, wer1) = rates(iam_base), rates(iam_new)
     hard0, hard1 = rates(hard_base)[0], rates(hard_new)[0]
-    low, high = wer_change_interval(iam_base, iam_new)
+    low, high = change_interval(iam_base, iam_new)
     return {
         "iam_val_b": {"cer": [cer0, cer1], "wer": [wer0, wer1], "wer_change_95": [low, high]},
         "hard_ascii_val": {"cer": [hard0, hard1]},

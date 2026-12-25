@@ -9,7 +9,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr libgl1
       - run: uv --directory backend sync --extra dev --python 3.12
       - run: uv --directory backend run ruff check docdigitize tests ../eval
-      - run: uv --directory backend run pytest   # fake engines; `-m models` stays manual
+      - run: uv --directory backend run --with "onnx>=1.17" python -m pytest   # fake engines; onnx for the export tests; `-m models` stays manual
       - run: scripts/check-scenarios.sh
   client:
     runs-on: ubuntu-latest

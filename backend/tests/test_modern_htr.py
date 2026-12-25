@@ -681,6 +681,7 @@ def test_reader_read_prefix_beam_search_and_target_height(monkeypatch):
 
 def test_crnn_input_height_forwarding_and_line_granularity(monkeypatch):
     import htr_pipeline.reader.ctc  # noqa: F401
+    from htr_pipeline.reader import run_model
 
     chars = list("helo wrd")
     c2i = {c: i + 1 for i, c in enumerate(chars)}
@@ -721,6 +722,7 @@ def test_crnn_input_height_forwarding_and_line_granularity(monkeypatch):
         },
         transform=transform_with_height,
         read=lambda img, dec, tree=None: "UNUSED",
+        run_model=run_model,
     )
     monkeypatch.setitem(sys.modules, "htr_pipeline.reader", fake_reader)
 

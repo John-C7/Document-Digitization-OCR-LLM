@@ -317,6 +317,11 @@ class CRNNEngine(Engine):
             "providers": list(self.providers),
         }
 
+    def _run(self, batch: np.ndarray) -> np.ndarray:
+        from htr_pipeline.reader import run_model
+
+        return run_model(self._session, batch)
+
     def language_model_summary(self) -> dict:
         return {
             "active": self._lm is not None,
@@ -367,7 +372,7 @@ class CRNNEngine(Engine):
             )
 
             img = self._call_transform(word)[None, None].astype(np.float32)
-            probs = self._session.run(None, {"input": img})[0]
+            probs = self._run(img)
             if self.decoder == "best_path":
                 text, conf = ctc_best_path_with_conf(probs, self._chars)[0]
                 return unicodedata.normalize("NFC", text.strip()), conf, []
@@ -494,7 +499,7 @@ class CRNNEngine(Engine):
 
         if self._session is not None and self._transform is not None and self._read_word is self._default_read:
             img = self._call_transform(crop)[None, None].astype(np.float32)
-            probs = self._session.run(None, {"input": img})[0]
+            probs = self._run(img)
             return self._decode_line_probs(probs, line_box)
 
         lx0, ly0, lx1, ly1 = line_box
@@ -676,7 +681,7 @@ class CRNNEngine(Engine):
 
         tree = prefix_tree if prefix_tree is not None else self._ensure_prefix_tree()
         img = self._call_transform(word)[None, None].astype(np.float32)
-        probs = self._session.run(None, {"input": img})[0]
+        probs = self._run(img)
         bp_text, bp_conf = ctc_best_path_with_conf(probs, self._chars)[0]
         bs_text = ctc_single_word_beam_search(probs, self._chars, 25, tree)[0]
         pbs_text, pbs_conf = ctc_prefix_beam_search(probs, self._chars, beam_width=self.beam_width)[0]
@@ -761,7 +766,7 @@ class CRNNEngine(Engine):
                     cancel_check()
                 chunk = same_shape[start : start + eff_batch]
                 batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
-                probs_batch = self._session.run(None, {"input": batch})[0]
+                probs_batch = self._run(batch)
                 for bi, (idx, line, _arr) in enumerate(chunk):
                     text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(
                         probs_batch[:, bi : bi + 1, :], line.box

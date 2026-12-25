@@ -92,12 +92,12 @@ class Reader:
 
     def probs(self, items: list[dict]) -> Iterator[np.ndarray]:
         """CTC output [T, 1, classes] per item."""
-        from htr_pipeline.reader import transform
+        from htr_pipeline.reader import run_model, transform
 
         for it in items:
             img = it["image"] if isinstance(it["image"], np.ndarray) else cv2.imread(str(it["image"]), cv2.IMREAD_GRAYSCALE)
             x = transform(img, target_height=self.height)[None, None].astype(np.float32)
-            yield self.session.run(None, {"input": x})[0]
+            yield run_model(self.session, x)
 
 
 def main() -> int:

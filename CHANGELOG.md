@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 2, parts 3 and 4: v4 model code and ablation runs (Spec 014) - 2026-12-26
+
+Not trained yet. The app still uses v3.
+
+### Added
+- **v4 line model** (`models/htr_v4.py`, `--arch masked_conformer_ctc`): a line reads the same alone and in a padded batch, and intermediate predictions are fed back into the encoder. Exported models have a second input, `key_padding_mask`; the app reads both kinds.
+- **Fixed dataset shares and steps per epoch** (`--dataset-shares`, `--steps-per-epoch`), and synthetic lines with dates, prices and codes.
+- **Four ablation runs** (`eval/ablate_v4.py`, `notebooks/ablate_htr_v4_l4_colab.ipynb`): same lines and steps, a plan that must fit 12 compute units, and Gate 3 decided by code.
+- CI installs `onnx` for the tests, so the export tests run there.
+
+### Changed
+- **Image augmentation follows `--seed`.** `--augment-v3` used an unseeded generator, so no two runs saw the same images.
+- v4 runs never read IAM test lines; their metadata scores are from validation half A.
+
 ## [Unreleased] - Phase 2, part 2: language model for the line reader (Spec 014) - 2026-12-26
 
 ### Added

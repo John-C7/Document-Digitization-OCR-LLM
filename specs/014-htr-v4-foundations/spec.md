@@ -65,3 +65,53 @@ They are scored as the classes `<num>` and `<code>`, so the model has no prefere
 Weights are swept on validation half B and the Hard-ASCII validation set only. Fusion is worth turning on
 only if the 95% interval of the WER change on half B is entirely below zero, CER does not rise there, and
 Hard-ASCII CER rises by at most 0.05 points. Otherwise it stays off and the result goes in `docs/findings.md`.
+
+## Part 3: v4 model and training code
+
+`models/htr_v4.py` holds the model and the sampler, `models/train_htr.py --arch masked_conformer_ctc` trains it.
+Nothing here has been trained: that needs a paid GPU and starts only after review (Gate 2).
+
+### SC-014-10 Padding does not change a line (`models/htr_v4.py`)
+Every normalisation is per position, squeeze-excite averages valid pixels, and the mask is applied before
+every convolution. A line read alone and in a padded batch differs by less than 1e-4, in PyTorch and in
+ONNX Runtime.
+
+### SC-014-11 The mask is part of the model's contract
+A model says that it takes a mask (`takes_padding_mask`); the trainer does not guess from layer names.
+Training v4 without a mask is an error.
+
+### SC-014-12 Self-conditioning is the same in training, evaluation and export
+The intermediate predictions are always computed and fed back. Asking for the auxiliary outputs does not
+change the main output.
+
+### SC-014-13 v4 trains as a line model with its own files
+Height 64, masked batches, `best_htr_v4.pt` and `last_htr_v4.pt`, labels joined by `join_label`, checkpoints
+chosen on half A of IAM validation. The trainer never reads a test line for v4.
+
+### SC-014-14 Dataset shares and epoch length are given, not implied
+`--dataset-shares` and `--steps-per-epoch` fix how many lines of each dataset an epoch has. The same seed
+gives the same order, also after a resume. A dataset without lines or without a share is an error. Synthetic
+lines for v4 use random streams that the Hard-ASCII sets cannot share.
+
+### SC-014-15 The app reads models with one and with two inputs
+v1 to v3 have one input. v4 has `input` and `key_padding_mask`, and `spaced_punctuation: false` in its
+metadata. `htr_pipeline.reader.run_model` handles both.
+
+## Part 4: short ablations
+
+`notebooks/ablate_htr_v4_l4_colab.ipynb` trains runs A to D on an L4 with a cap of 12 compute units; the logic is in
+`eval/ablate_v4.py`. Prepared and tested on tiny models, not yet run on a GPU.
+
+### SC-014-16 The runs differ only in the model (`models/train_htr.py`, `eval/ablate_v4.py`)
+A is v3's architecture trained with `--v4-data`; B is v4 with `--no-self-condition`; C is v4; D is v4 with
+`--stem convnext`. Lines, their order, their augmentation, the recipe and the number of steps are the same for
+one seed, also after a resume. Every variant ignores padding except A.
+
+### SC-014-17 Gate 3 is applied by code
+On half A of IAM validation, in joined punctuation: B stays unless the 95% interval of its CER change is wholly
+above zero. C, then D, stay only with at least 0.10 pp less CER and at most 15% more CPU time than the best kept
+so far. A gain within 0.05 pp of that limit asks for a second seed.
+
+### SC-014-18 The notebook cannot plan beyond its budget
+The steps per run follow from measured speed, the measured rate and the units already used, with 15% kept in
+reserve. If fewer than 3,000 steps per run fit, planning is refused. Training stops 20% over the forecast.

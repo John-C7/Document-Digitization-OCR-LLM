@@ -416,3 +416,8 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 
 - **No accuracy result yet.** The code is tested on small made-up models only. Gate 1 needs IAM validation, a text corpus and the handwriting fonts, none of which are downloaded here. The model stays off.
 - **Speed (40 IAM lines, v3 output, made-up model with 390,000 n-grams):** plain beam 10 takes 13 ms per line, plain beam 25 33 ms, fused beam 25 67 ms, on top of about 75-100 ms for the network. Loading that model took 0.8 s.
+
+## Phase 2, parts 3 and 4: v4 code and ablations (Spec 014, 2026-12-26)
+
+- **No accuracy result yet.** The v4 model, its training code and the ablation notebook are tested on tiny random models only. Whether v4 reads better than v3 is unknown until the GPU runs are done.
+- **v3's training runs cannot be repeated exactly.** `augment_handwriting_v3` drew from an unseeded generator, so `--seed` did not fix the images. Differences between v3's earlier runs include that noise.
