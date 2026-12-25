@@ -188,9 +188,7 @@ class PaddleEngine(Engine):
                     for w, region in zip(words_all[i], regions_all[i])
                     if w.strip()
                 ]
-                glued = glue_punctuation(raw_words)
-                joined = join_contractions([Token(w, float(score), box) for w, box in glued])
-                words = [(t.text, t.box) for t in joined]
+                words = glue_punctuation(raw_words)
             seg = {"box": quad_box(quad), "quad": quad.tolist(), "text": text.strip(),
                    "score": float(score), "words": words}
             if collapsed(seg):

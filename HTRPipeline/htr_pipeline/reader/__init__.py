@@ -16,7 +16,6 @@ from .ctc import (
     PrefixTree,
     ctc_best_path,
     ctc_best_path_with_spans as ctc_best_path_with_spans,
-    ctc_kenlm_beam_search,
     ctc_prefix_beam_search,
     ctc_prefix_beam_search_top_k,
     ctc_single_word_beam_search,
@@ -26,12 +25,12 @@ __all__ = [
     'PrefixTree',
     'ctc_best_path',
     'ctc_best_path_with_spans',
-    'ctc_kenlm_beam_search',
     'ctc_prefix_beam_search',
     'ctc_prefix_beam_search_top_k',
     'ctc_single_word_beam_search',
     'model_sha256',
     'read',
+    'run_model',
     'transform',
 ]
 
@@ -153,6 +152,24 @@ def transform(img: np.ndarray, target_height: int = 48) -> np.ndarray:
 
 
 
+def run_model(session, batch: np.ndarray, padding_mask: Optional[np.ndarray] = None) -> np.ndarray:
+    """CTC output (T, B, C) for a (B, 1, H, W) batch, for models with and without a padding mask input.
+
+    ``padding_mask`` is (B, W // 4), True on padding. Without it the whole width is taken as valid. A model
+    that has no mask input cannot ignore padding, so giving it one with padding is an error.
+    """
+    get_inputs = getattr(session, 'get_inputs', None)
+    names = [i.name for i in get_inputs()] if callable(get_inputs) else ['input']
+    feed = {'input': batch}
+    if 'key_padding_mask' in names:
+        if padding_mask is None:
+            padding_mask = np.zeros((batch.shape[0], batch.shape[3] // 4), dtype=bool)
+        feed['key_padding_mask'] = padding_mask
+    elif padding_mask is not None and padding_mask.any():
+        raise ValueError('this reader model cannot ignore padding')
+    return session.run(None, feed)[0]
+
+
 def read(
     img: np.ndarray,
     decoder: str,
@@ -173,14 +190,14 @@ def read(
 
     img = transform(img, target_height=resolved_height)
     img = img[None, None].astype(np.float32)
-    outputs = session.run(None, {'input': img})
+    output = run_model(session, img)
 
     if decoder == 'best_path':
-        text = ctc_best_path(outputs[0], chars)[0]
+        text = ctc_best_path(output, chars)[0]
     elif decoder == 'word_beam_search':
-        text = ctc_single_word_beam_search(outputs[0], chars, 25, prefix_tree)[0]
+        text = ctc_single_word_beam_search(output, chars, 25, prefix_tree)[0]
     elif decoder == 'prefix_beam_search':
-        text = ctc_prefix_beam_search(outputs[0], chars, beam_width=beam_width)[0][0]
+        text = ctc_prefix_beam_search(output, chars, beam_width=beam_width)[0][0]
     else:
         raise Exception(
             'Unknown decoder. Available: "best_path", "word_beam_search", and "prefix_beam_search".'

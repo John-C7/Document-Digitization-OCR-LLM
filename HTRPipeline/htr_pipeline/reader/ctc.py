@@ -1,14 +1,10 @@
-import logging
 import math
 from dataclasses import dataclass, field
-from functools import lru_cache
 from itertools import groupby
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
-log = logging.getLogger(__name__)
 _NEG_INF = float("-inf")
 
 
@@ -446,83 +442,3 @@ def ctc_best_path_with_spans(
         res.append((full_text, line_conf, word_spans))
 
     return res
-
-
-@lru_cache(maxsize=4)
-def _load_kenlm_decoder(model_path: str, chars: Tuple[str, ...], alpha: float, beta: float):
-    from pyctcdecode import build_ctcdecoder
-
-    labels = [''] + list(chars)
-    return build_ctcdecoder(labels, kenlm_model_path=model_path, alpha=alpha, beta=beta)
-
-
-def ctc_kenlm_beam_search(
-    predictions: np.ndarray,
-    chars: List[str],
-    *,
-    kenlm_path: Optional[Union[str, Path]] = None,
-    alpha: float = 0.5,
-    beta: float = 1.0,
-    beam_width: int = 25,
-    top_k: int = 5,
-    score_mode: str = "fused",
-) -> List[List[Tuple[str, float]]]:
-    """CTC shallow-fusion beam search using optional ``pyctcdecode`` + KenLM.
-
-    ``score_mode`` selects ``"fused"`` (normalized ``lm_score``) or ``"acoustic"``
-    (normalized ``logit_score``). Falls back gracefully to ``ctc_prefix_beam_search_top_k``
-    when ``kenlm_path`` is unset/missing or when ``pyctcdecode`` / ``kenlm`` is not installed.
-    """
-    resolved = Path(kenlm_path) if kenlm_path else None
-    if resolved is None or not resolved.is_file():
-        if kenlm_path:
-            log.warning("KenLM model path %s not found; falling back to prefix beam search", kenlm_path)
-        return ctc_prefix_beam_search_top_k(
-            predictions,
-            chars,
-            beam_width=beam_width,
-            top_k=top_k,
-        )
-    try:
-        import kenlm  # noqa: F401
-        decoder = _load_kenlm_decoder(str(resolved), tuple(chars), float(alpha), float(beta))
-    except Exception as ex:
-        log.warning("pyctcdecode/KenLM unavailable (%s: %s); falling back to prefix beam search",
-                    type(ex).__name__, ex)
-        return ctc_prefix_beam_search_top_k(
-            predictions,
-            chars,
-            beam_width=beam_width,
-            top_k=top_k,
-        )
-
-    arr = np.asarray(predictions, dtype=np.float64)
-    if arr.ndim != 3:
-        raise ValueError(f"Expected 3D (T, B, C) predictions, got shape {arr.shape}")
-    eff_beam = max(1, int(beam_width))
-    eff_top_k = max(1, int(top_k))
-    results: List[List[Tuple[str, float]]] = []
-    try:
-        for batch_idx in range(arr.shape[1]):
-            log_probs = _to_log_probs(arr[:, batch_idx, :])
-            beams = decoder.decode_beams(log_probs, beam_width=eff_beam)
-            scored = [
-                (
-                    b.text,
-                    float(b.logit_score if score_mode == "acoustic" else b.lm_score) / max(1, len(b.text)),
-                )
-                for b in beams[:eff_top_k]
-            ]
-            if not scored:
-                scored = [('', 0.0)]
-            results.append(scored)
-        return results
-    except Exception as ex:
-        log.warning("KenLM beam decoding failed (%s: %s); falling back to prefix beam search",
-                    type(ex).__name__, ex)
-        return ctc_prefix_beam_search_top_k(
-            predictions,
-            chars,
-            beam_width=beam_width,
-            top_k=top_k,
-        )

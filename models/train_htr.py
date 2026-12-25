@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import inspect
 import json
 import math
 import os
+import pickle
 import random
 import re
 import time
@@ -46,6 +48,9 @@ MODEL_VERSION: str = "2.0"
 V3_TARGET_HEIGHT: int = 64
 V3_MODEL_ARCHITECTURE: str = "conformer_ctc"
 V3_MODEL_VERSION: str = "3.0"
+
+V4_MODEL_ARCHITECTURE: str = "masked_conformer_ctc"
+LINE_ARCHITECTURES: tuple[str, ...] = (V3_MODEL_ARCHITECTURE, V4_MODEL_ARCHITECTURE)
 
 _IAM_FORM_RE = re.compile(r"^([a-zA-Z]\d{2}-\d{3}[a-zA-Z]?)")
 
@@ -382,6 +387,14 @@ def _import_htr_datasets():
     return mod
 
 
+def _import_htr_v4():
+    try:
+        from models import htr_v4 as mod
+    except ImportError:
+        import htr_v4 as mod
+    return mod
+
+
 def _fallback_min_ctc_steps(text: str) -> int:
     """Minimum CTC timesteps needed to emit `text` (accounting for repeated consecutive labels)."""
     encoded = encode_text(text)
@@ -432,6 +445,15 @@ def _torch_load_checkpoint(path: Path, map_location: Any) -> Any:
     if "weights_only" in inspect.signature(torch.load).parameters:
         return torch.load(path, map_location=map_location, weights_only=False)
     return torch.load(path, map_location=map_location)
+
+
+def _save_checkpoint(state: dict[str, Any], path: Path) -> None:
+    """Write to a temporary file first, so an interrupted save never leaves half a checkpoint."""
+    import torch
+
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)
 
 
 def build_model_classes():
@@ -942,6 +964,9 @@ def build_v3_model_classes():
                 When return_aux=True, returns (logits, aux_logits).
         """
 
+        takes_padding_mask = True
+        has_aux_output = True
+
         def __init__(
             self,
             num_classes: int = NUM_CLASSES,
@@ -1082,6 +1107,11 @@ def _get_v3_model_classes():
     return classes[7], classes[8]
 
 
+def _get_v4_model_classes():
+    """Return (MaskedConformerHTR, MaskedConformerForONNX) classes."""
+    return _import_htr_v4().build_v4_model_classes(build_v3_model_classes())
+
+
 class _EMA:
     """Exponential moving average of model weights with warmup-scaled decay."""
 
@@ -1202,7 +1232,10 @@ def _make_torch_dataset(
     target_height: int = TARGET_HEIGHT,
     augment_v3: bool = False,
     word_crop_prob: float = 0.0,
+    seed: int | None = None,
 ):
+    """With ``seed``, a line's augmentation depends only on the seed, ``dataset.epoch`` and the line, so runs
+    with different models, and a resumed run, see the same images."""
     from torch.utils.data import Dataset
 
     aug_v3_fn: Any = None
@@ -1220,24 +1253,24 @@ def _make_torch_dataset(
                     print(f"Warning: augment_handwriting_v3 unavailable ({exc}); falling back to augment_handwriting.")
 
     class HTRLineDataset(Dataset):
+        epoch = 0
+
         def __len__(self) -> int:
             return len(records)
 
         def __getitem__(self, idx: int):
             rec = records[idx]
             arr, text = _extract_record_image_and_text(rec, source=source)
+            rng: Any = random if seed is None else random.Random(f"{seed}|{self.epoch}|{idx}")
 
-            if train and word_crop_prob > 0.0 and random.random() < word_crop_prob:
-                if word_crop_fn is not None:
-                    arr, text = word_crop_fn(arr, text)
-                else:
-                    arr, text = _random_word_crop(arr, text, random.Random())
+            if train and word_crop_prob > 0.0 and rng.random() < word_crop_prob:
+                arr, text = (word_crop_fn or _random_word_crop)(arr, text, rng)
 
             if train and augment:
                 if aug_v3_fn is not None:
-                    arr = aug_v3_fn(arr)
+                    arr = aug_v3_fn(arr, rng)
                 else:
-                    arr = augment_handwriting(arr)
+                    arr = augment_handwriting(arr, rng)
             tensor_np = aspect_preserving_resize(arr, target_height=target_height, padding=DEFAULT_PADDING)
             label = encode_text(text)
             return tensor_np, label, text
@@ -1321,7 +1354,7 @@ def _unpack_batch(batch):
 def _forward_model(model: Any, images: Any, key_padding_mask: Any = None, *, return_aux: bool = False):
     """Invoke v2 or v3 model seamlessly, passing key_padding_mask/return_aux only when supported."""
     raw = getattr(model, "_orig_mod", model)
-    if hasattr(raw, "blocks") and hasattr(raw, "interctc_head"):
+    if getattr(raw, "takes_padding_mask", False):
         return model(images, key_padding_mask=key_padding_mask, return_aux=return_aux)
     return model(images)
 
@@ -1414,6 +1447,7 @@ def export_onnx_and_meta(
     version: str = MODEL_VERSION,
     temperature: float | None = None,
     granularity: str | None = None,
+    v4_data: bool = False,
 ) -> dict[str, Any]:
     """Export FP32 ONNX (+ optional INT8 dynamic quantization) and HTRPipeline `reader.json`."""
     import torch
@@ -1421,22 +1455,36 @@ def export_onnx_and_meta(
     core_cpu = copy.deepcopy(getattr(model, "_orig_mod", model)).cpu().eval()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if architecture == V3_MODEL_ARCHITECTURE:
-        _, onnx_cls = _get_v3_model_classes()
+    masked = architecture == V4_MODEL_ARCHITECTURE
+    v4_data = v4_data or masked
+    if architecture in LINE_ARCHITECTURES:
+        _, onnx_cls = _get_v4_model_classes() if masked else _get_v3_model_classes()
         wrapped = onnx_cls(core_cpu, temperature=1.0 if temperature is None else float(temperature)).eval()
     else:
         _, onnx_cls = _get_model_classes()
         wrapped = onnx_cls(core_cpu).eval()
 
     onnx_path = output_dir / "reader.onnx"
-    dummy = torch.randn(1, 1, int(target_height), 256, dtype=torch.float32)
+
+    def example(shape: tuple[int, ...]) -> tuple[Any, ...]:
+        """Random input; a masked model also gets a mask whose last line is a quarter padding."""
+        x = torch.randn(*shape, dtype=torch.float32)
+        if not masked:
+            return (x,)
+        steps = shape[3] // 4
+        mask = torch.zeros(shape[0], steps, dtype=torch.bool)
+        mask[-1, steps - steps // 4:] = True
+        return x, mask
+
+    input_names = ["input", "key_padding_mask"] if masked else ["input"]
 
     onnx_export_kwargs: dict[str, Any] = {
-        "input_names": ["input"],
+        "input_names": input_names,
         "output_names": ["output"],
         "dynamic_axes": {
             "input": {0: "batch", 3: "width"},
             "output": {0: "time", 1: "batch"},
+            **({"key_padding_mask": {0: "batch", 1: "time"}} if masked else {}),
         },
         "opset_version": 17,
     }
@@ -1445,7 +1493,7 @@ def export_onnx_and_meta(
 
     torch.onnx.export(
         wrapped,
-        dummy,
+        example((2 if masked else 1, 1, int(target_height), 256)),
         str(onnx_path),
         **onnx_export_kwargs,
     )
@@ -1466,10 +1514,10 @@ def export_onnx_and_meta(
         sess = ort_mod.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
         max_diff = 0.0
         for shape in test_shapes:
-            test_in = torch.randn(*shape, dtype=torch.float32)
+            test_in = example(shape)
             with torch.no_grad():
-                pt_out = wrapped(test_in).numpy()
-            ort_out = sess.run(None, {"input": test_in.numpy()})[0]
+                pt_out = wrapped(*test_in).numpy()
+            ort_out = sess.run(None, {n: v.numpy() for n, v in zip(input_names, test_in, strict=True)})[0]
             diff = float(np.max(np.abs(pt_out - ort_out)))
             max_diff = max(max_diff, diff)
             if diff > 1e-3:
@@ -1503,6 +1551,9 @@ def export_onnx_and_meta(
         meta["temperature"] = float(max(0.5, min(3.0, temperature)))
     if granularity is not None:
         meta["granularity"] = str(granularity)
+    if v4_data:
+        meta["spaced_punctuation"] = False  # labels were joined by htr_datasets.join_label
+        meta["metrics_split"] = "iam_validation_a"
     if max_diff is not None:
         meta["onnx_max_abs_diff"] = max_diff
     if int8_path is not None:
@@ -1517,7 +1568,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Modern Hybrid CNN+Transformer-CTC or Conformer-CTC HTR model.")
     parser.add_argument(
         "--arch",
-        choices=(MODEL_ARCHITECTURE, V3_MODEL_ARCHITECTURE),
+        choices=(MODEL_ARCHITECTURE, *LINE_ARCHITECTURES),
         default=MODEL_ARCHITECTURE,
         help="Model architecture (default keeps v2 hybrid_cnn_transformer_ctc).",
     )
@@ -1537,6 +1588,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--synthetic-count", type=int, default=0, help="Number of synthetic line images to add to train.")
     parser.add_argument("--fonts-dir", type=Path, default=None, help="Directory of handwriting fonts for synthetic generation.")
+    parser.add_argument("--synthetic-cache", type=Path, default=None,
+                        help="Keep rendered synthetic lines here (a local disk), so later runs do not render them again.")
     parser.add_argument("--word-crop-prob", type=float, default=0.0, help="Probability of random word-span cropping in train.")
     parser.add_argument("--data-dir", type=Path, default=Path("iam_dataset"))
     parser.add_argument("--output-dir", type=Path, default=Path("output_htr_v2"))
@@ -1554,7 +1607,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--drop-path", type=float, default=0.15, help="Max stochastic depth rate for Conformer blocks.")
-    parser.add_argument("--interctc-weight", type=float, default=0.3, help="Weight for midpoint InterCTC auxiliary loss.")
+    parser.add_argument("--interctc-weight", type=float, default=None, help="Weight of each auxiliary CTC loss (default 0.3 for one; 0.2 for each of v4's two).")
     parser.add_argument("--conv-kernel-size", type=int, default=15, help="Depthwise conv kernel size in Conformer blocks.")
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--nhead", type=int, default=8)
@@ -1579,13 +1632,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--init-weights", type=Path, default=None, help="Load model/EMA weights only (no optimizer/scheduler).")
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint .pt path to resume.")
     parser.add_argument("--export-only", action="store_true", help="Only export checkpoint to ONNX.")
-    return parser.parse_args(argv)
+    parser.add_argument("--dataset-shares", type=str, default="", help="Share of training lines per dataset, e.g. iam=0.5,bentham=0.4,synthetic=0.1 (required for v4).")
+    parser.add_argument("--steps-per-epoch", type=int, default=0, help="Batches per epoch with --dataset-shares.")
+    parser.add_argument("--v4-data", action="store_true", help="Train another line model on v4's data: joined labels, v4 synthetic text, validation half A, no test lines. Always on for v4.")
+    parser.add_argument("--no-self-condition", action="store_true", help="v4 without feeding intermediate predictions back (ablation).")
+    parser.add_argument("--stem", choices=("resnet", "convnext"), default="resnet", help="v4 image stem.")
+    args = parser.parse_args(argv)
+    is_v4 = args.arch == V4_MODEL_ARCHITECTURE
+    if args.interctc_weight is None:
+        args.interctc_weight = _import_htr_v4().V4_AUX_WEIGHT if is_v4 and not args.no_self_condition else 0.3
+    if not is_v4 and (args.no_self_condition or args.stem != "resnet"):
+        parser.error("--no-self-condition and --stem are options of the v4 model")
+    args.v4_data = args.v4_data or is_v4
+    if bool(args.dataset_shares) != (args.steps_per_epoch > 0):
+        parser.error("--dataset-shares and --steps-per-epoch go together")
+    if args.v4_data and args.arch not in LINE_ARCHITECTURES:
+        parser.error("--v4-data needs a line model")
+    if args.v4_data and not args.export_only:
+        if not args.dataset_shares or not args.datasets.strip():
+            parser.error("training on v4 data needs --datasets, --dataset-shares and --steps-per-epoch")
+        if args.target_height not in (None, V3_TARGET_HEIGHT):
+            parser.error(f"v4 reads lines at height {V3_TARGET_HEIGHT} only")
+    return args
 
 
 def _resolve_target_height(args: argparse.Namespace) -> int:
     if args.target_height is not None:
         return int(args.target_height)
-    return V3_TARGET_HEIGHT if args.arch == V3_MODEL_ARCHITECTURE else TARGET_HEIGHT
+    return V3_TARGET_HEIGHT if args.arch in LINE_ARCHITECTURES else TARGET_HEIGHT
 
 
 def _cap_samples(records: Any, max_samples: int) -> Any:
@@ -1664,6 +1738,24 @@ def _filter_ctc_feasible(records: Any, source: str, target_height: int) -> list[
     return kept
 
 
+def _render_once(synth_ds: Any, folder: Path | None) -> list[Any]:
+    """All synthetic lines. With ``folder`` they are kept on disk, so runs with the same settings render them once."""
+    if folder is None:
+        return [synth_ds[i] for i in range(len(synth_ds))]
+    settings = {k: v for k, v in vars(synth_ds).items() if k not in ("fonts", "fonts_dir")}
+    fonts = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in synth_ds.fonts]
+    key = hashlib.sha256(json.dumps([settings, fonts], sort_keys=True).encode()).hexdigest()[:16]
+    file = Path(folder) / f"synthetic-{key}.pkl"
+    if file.is_file():
+        return pickle.loads(file.read_bytes())  # written by this function on this machine
+    records = [synth_ds[i] for i in range(len(synth_ds))]
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file.with_suffix(".tmp")
+    tmp.write_bytes(pickle.dumps(records, protocol=pickle.HIGHEST_PROTOCOL))
+    os.replace(tmp, file)
+    return records
+
+
 def _load_multi_datasets(
     dataset_names: Sequence[str],
     *,
@@ -1671,8 +1763,14 @@ def _load_multi_datasets(
     fonts_dir: Path | None = None,
     target_height: int = V3_TARGET_HEIGHT,
     seed: int = 42,
+    v4: bool = False,
+    synthetic_cache: Path | None = None,
 ):
-    """Load multiple datasets (and optional synthetic samples) lazily via `htr_datasets.py`."""
+    """Load multiple datasets (and optional synthetic samples) lazily via `htr_datasets.py`.
+
+    For v4, labels are joined the way they are written, only half A of IAM validation is used for
+    validation, and no test line is returned.
+    """
     ds_mod = _import_htr_datasets()
     names = [n.strip().lower() for n in dataset_names if n.strip()]
     loaders = {
@@ -1697,6 +1795,9 @@ def _load_multi_datasets(
         else:
             tr, va, te = loader(seed=seed)
         tr_l, va_l, te_l = list(tr), list(va), list(te)
+        if v4:
+            va_l, te_l = (ds_mod.iam_validation_a(va_l) if name == "iam" else []), []
+            tr_l, va_l = ([{**r, "text": ds_mod.join_label(r["text"])} for r in part] for part in (tr_l, va_l))
         counts[name] = len(tr_l)
         print(f"Loaded dataset '{name}': train={len(tr_l)}, val={len(va_l)}, test={len(te_l)}")
         train_list.extend(tr_l)
@@ -1714,14 +1815,15 @@ def _load_multi_datasets(
                 seed=seed,
                 target_height=target_height,
                 augment=False,
+                **({"v4_text": True} if v4 else {}),
             )
-            synth_records = [synth_ds[i] for i in range(len(synth_ds))]
+            synth_records = _render_once(synth_ds, synthetic_cache)
             counts["synthetic"] = len(synth_records)
             print(f"Added {len(synth_records)} synthetic training samples.")
             train_list.extend(synth_records)
 
     weight_fn = getattr(ds_mod, "compute_dataset_sampling_weights", None)
-    if weight_fn is not None and counts:
+    if weight_fn is not None and counts and not v4:
         print(f"Recommended dataset sampling weights (alpha=0.5): {weight_fn(counts, alpha=0.5)}")
 
     return train_list, val_list, test_list
@@ -1791,6 +1893,22 @@ def _evaluate(model: Any, loader: Any, criterion: Any, device: Any, *, use_amp: 
 
 def _build_model_from_args(args: argparse.Namespace, target_height: int) -> tuple[Any, str, str]:
     """Instantiate either v2 ModernHTRModel or v3 ConformerHTRModel based on CLI args."""
+    if args.arch == V4_MODEL_ARCHITECTURE:
+        model_cls, _ = _get_v4_model_classes()
+        model = model_cls(
+            num_classes=NUM_CLASSES,
+            d_model=args.d_model,
+            nhead=args.nhead,
+            num_layers=args.num_layers,
+            dim_feedforward=args.dim_feedforward,
+            conv_kernel_size=args.conv_kernel_size,
+            dropout=args.dropout,
+            drop_path=args.drop_path,
+            self_condition=not args.no_self_condition,
+            stem=args.stem,
+        )
+        return model, V4_MODEL_ARCHITECTURE, _import_htr_v4().V4_VERSION
+
     if args.arch == V3_MODEL_ARCHITECTURE:
         model_cls, _ = _get_v3_model_classes()
         model = model_cls(
@@ -1830,7 +1948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.grad_accum < 1:
         raise ValueError(f"--grad-accum must be >= 1, got {args.grad_accum}")
     target_height = _resolve_target_height(args)
-    is_v3 = args.arch == V3_MODEL_ARCHITECTURE
+    is_line = args.arch in LINE_ARCHITECTURES
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1878,7 +1996,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             architecture=arch_name,
             version=arch_version,
             temperature=export_temp,
-            granularity="line" if is_v3 else None,
+            granularity="line" if is_line else None,
+            v4_data=args.v4_data,
         )
         print(f"Exported ONNX and metadata to {args.output_dir}: {meta}")
         return 0
@@ -1891,6 +2010,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             fonts_dir=args.fonts_dir,
             target_height=target_height,
             seed=args.seed,
+            v4=args.v4_data,
+            synthetic_cache=args.synthetic_cache,
         )
         data_source = "multi"
     elif args.dataset == "huggingface":
@@ -1905,7 +2026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     val_raw = _cap_samples(val_raw, args.max_samples)
     test_raw = _cap_samples(test_raw, args.max_samples)
 
-    if is_v3 or args.datasets.strip():
+    if is_line or args.datasets.strip():
         train_raw = _filter_ctc_feasible(train_raw, data_source, target_height)
         val_raw = _filter_ctc_feasible(val_raw, data_source, target_height)
         test_raw = _filter_ctc_feasible(test_raw, data_source, target_height)
@@ -1919,6 +2040,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_height=target_height,
         augment_v3=args.augment_v3,
         word_crop_prob=args.word_crop_prob,
+        seed=args.seed if args.v4_data else None,
     )
     val_ds = _make_torch_dataset(
         val_raw,
@@ -1935,12 +2057,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_height=target_height,
     )
 
-    collate_fn = functools.partial(_collate_ctc_v3, target_height=target_height) if is_v3 else _collate_ctc
+    collate_fn = functools.partial(_collate_ctc_v3, target_height=target_height) if is_line else _collate_ctc
     pin = device.type == "cuda"
-    train_sampler: BucketBatchSampler | None = None
-    if args.bucket_batching:
+    train_sampler: Any = None
+    if args.bucket_batching or args.dataset_shares:
         widths = [_estimate_record_width(rec, data_source, target_height) for rec in train_raw]
-        train_sampler = BucketBatchSampler(widths=widths, batch_size=args.batch_size, seed=args.seed)
+        if args.dataset_shares:
+            v4_mod = _import_htr_v4()
+            train_sampler = v4_mod.ShareBatchSampler(
+                [str(rec.get("dataset", "")) for rec in train_raw], widths, v4_mod.parse_shares(args.dataset_shares),
+                batch_size=args.batch_size, steps=args.steps_per_epoch, seed=args.seed,
+            )
+            print(f"Lines per epoch: {train_sampler.counts} in {len(train_sampler)} batches")
+        else:
+            train_sampler = BucketBatchSampler(widths=widths, batch_size=args.batch_size, seed=args.seed)
         train_loader = DataLoader(
             train_ds,
             batch_sampler=train_sampler,
@@ -2015,7 +2145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     best_wer = float("inf")
     bad_epochs = 0
     history: list[dict[str, float]] = []
-    ckpt_prefix = "htr_v3" if is_v3 else "htr_v2"
+    ckpt_prefix = {V3_MODEL_ARCHITECTURE: "htr_v3", V4_MODEL_ARCHITECTURE: "htr_v4"}.get(args.arch, "htr_v2")
     ckpt_path = args.output_dir / f"best_{ckpt_prefix}.pt"
     last_ckpt_path = args.output_dir / f"last_{ckpt_prefix}.pt"
 
@@ -2028,16 +2158,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if ckpt.get("scaler_state_dict"):  # empty when no scaler is used
+            scaler.load_state_dict(ckpt["scaler_state_dict"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_cer = float(ckpt.get("best_cer", float("inf")))
         best_wer = float(ckpt.get("best_wer", float("inf")))
+        bad_epochs = int(ckpt.get("bad_epochs", 0))
+        if ckpt_path.is_file():  # older `last` files were saved before their best score was updated
+            on_disk = _torch_load_checkpoint(ckpt_path, map_location="cpu")
+            if float(on_disk.get("best_cer", float("inf"))) < best_cer:
+                best_cer, best_wer = float(on_disk["best_cer"]), float(on_disk.get("best_wer", float("inf")))
         history = list(ckpt.get("history", []))
         print(f"Resumed from {args.resume} at epoch {start_epoch} (best_cer={best_cer:.4f})")
 
-    for epoch in range(start_epoch, args.epochs):
+    # A run resumed after it had already stopped early goes straight to calibration and export.
+    epochs = range(start_epoch, args.epochs) if bad_epochs < args.patience else range(0)
+    for epoch in epochs:
         t0 = time.perf_counter()
+        if args.v4_data:  # dropout and SpecAugment are then the same after a resume
+            torch.manual_seed(args.seed * 1000 + epoch)
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
+        train_ds.epoch = epoch  # workers start anew every epoch and copy it
         active_model.train()
         optimizer.zero_grad(set_to_none=True)
         train_loss = 0.0
@@ -2050,17 +2192,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_lengths = target_lengths.to(device, non_blocking=True)
             kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                out = _forward_model(active_model, images, key_padding_mask=kpm, return_aux=is_v3)
-            if is_v3 and isinstance(out, tuple):
-                logits, aux_logits = out
+                out = _forward_model(active_model, images, key_padding_mask=kpm, return_aux=is_line)
+            if isinstance(out, tuple):
+                logits, aux = out
+                aux_list = aux if isinstance(aux, list) else [aux]
                 log_probs = logits.float().log_softmax(dim=-1)
                 main_loss = criterion(log_probs, targets, input_lengths, target_lengths)
-                if args.interctc_weight > 0.0 and aux_logits is not None:
-                    aux_log_probs = aux_logits.float().log_softmax(dim=-1)
-                    aux_loss = criterion(aux_log_probs, targets, input_lengths, target_lengths)
-                    loss = main_loss + float(args.interctc_weight) * aux_loss
-                else:
-                    loss = main_loss
+                loss = main_loss
+                if args.interctc_weight > 0.0:
+                    for aux_logits in aux_list:
+                        aux_log_probs = aux_logits.float().log_softmax(dim=-1)
+                        aux_loss = criterion(aux_log_probs, targets, input_lengths, target_lengths)
+                        loss = loss + float(args.interctc_weight) * aux_loss
             else:
                 logits = out
                 log_probs = logits.float().log_softmax(dim=-1)
@@ -2083,6 +2226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ema.update(model)
 
         avg_train_loss = train_loss / max(1, n_batches)
+        train_seconds = time.perf_counter() - t0
         val_loss, val_cer, val_wer = _evaluate(
             ema.shadow, val_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype
         )
@@ -2100,10 +2244,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             "val_loss": val_loss,
             "val_cer": val_cer,
             "val_wer": val_wer,
+            "train_seconds": round(train_seconds, 2),
+            "val_seconds": round(elapsed - train_seconds, 2),
         }
         history.append(row)
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
+        improved = val_cer < best_cer
+        if improved:
+            best_cer, best_wer, bad_epochs = val_cer, val_wer, 0
+        else:
+            bad_epochs += 1
         state = {
             "epoch": epoch,
             "arch": arch_name,
@@ -2115,25 +2266,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             "ema_step": ema._step,
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
             "best_cer": best_cer,
             "best_wer": best_wer,
+            "bad_epochs": bad_epochs,
             "history": history,
         }
-        torch.save(state, last_ckpt_path)
+        # Best first: if the run dies between the two, `last` still holds the previous epoch and the
+        # epoch is repeated. The other way round, `last` would claim a best score no file has.
+        if improved:
+            _save_checkpoint(state, ckpt_path)
+        _save_checkpoint(state, last_ckpt_path)
+        if bad_epochs >= args.patience:
+            print(f"Early stopping after {args.patience} epochs without val_cer improvement.")
+            break
 
-        if val_cer < best_cer:
-            best_cer = val_cer
-            best_wer = val_wer
-            bad_epochs = 0
-            state["best_cer"] = best_cer
-            state["best_wer"] = best_wer
-            torch.save(state, ckpt_path)
-        else:
-            bad_epochs += 1
-            if bad_epochs >= args.patience:
-                print(f"Early stopping after {args.patience} epochs without val_cer improvement.")
-                break
-
+    best_ckpt: dict[str, Any] | None = None
     if ckpt_path.is_file():
         best_ckpt = _torch_load_checkpoint(ckpt_path, map_location=device)
         ema.shadow.load_state_dict(best_ckpt["ema_state_dict"])
@@ -2144,11 +2292,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema.shadow, val_loader, device, use_amp=use_amp, amp_dtype=amp_dtype
         )
         print(f"Calibrated softmax temperature on val set: T={calibrated_temp:.4f}")
+        if best_ckpt is not None:  # so that --export-only bakes in the same temperature
+            best_ckpt["temperature"] = calibrated_temp
+            _save_checkpoint(best_ckpt, ckpt_path)
 
-    test_loss, test_cer, test_wer = _evaluate(
-        ema.shadow, test_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype
-    )
-    print(f"Held-out TEST -> loss={test_loss:.4f} | CER={test_cer:.4f} | WER={test_wer:.4f}")
+    if args.v4_data:  # runs are compared on validation; test lines are read once, by eval/score_reader.py
+        test_cer, test_wer = best_cer, best_wer
+        print(f"Best on IAM validation A -> CER={best_cer:.4f} | WER={best_wer:.4f} (test lines not read)")
+    else:
+        test_loss, test_cer, test_wer = _evaluate(
+            ema.shadow, test_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype
+        )
+        print(f"Held-out TEST -> loss={test_loss:.4f} | CER={test_cer:.4f} | WER={test_wer:.4f}")
     meta = export_onnx_and_meta(
         ema.shadow,
         args.output_dir,
@@ -2160,7 +2315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         architecture=arch_name,
         version=arch_version,
         temperature=calibrated_temp,
-        granularity="line" if is_v3 else None,
+        granularity="line" if is_line else None,
+        v4_data=args.v4_data,
     )
     if args.run_name:
         meta["run_name"] = args.run_name

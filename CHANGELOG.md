@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Phase 2, parts 3 and 4: v4 model code and ablation runs (Spec 014) - 2026-12-26
+
+Not trained yet. The app still uses v3.
+
+### Added
+- **v4 line model** (`models/htr_v4.py`, `--arch masked_conformer_ctc`): a line reads the same alone and in a padded batch, and intermediate predictions are fed back into the encoder. Exported models have a second input, `key_padding_mask`; the app reads both kinds.
+- **Fixed dataset shares and steps per epoch** (`--dataset-shares`, `--steps-per-epoch`), and synthetic lines with dates, prices and codes.
+- **Four ablation runs** (`eval/ablate_v4.py`, `notebooks/ablate_htr_v4_l4_colab.ipynb`): same lines and steps, a plan that must fit 12 compute units, one count of units that releases the GPU at the cap, after a failure or when idle, and Gate 3 decided by code.
+- CI installs `onnx` for the tests, so the export tests run there.
+
+### Changed
+- **Image augmentation follows `--seed`.** `--augment-v3` used an unseeded generator, so no two runs saw the same images.
+- v4 runs never read IAM test lines; their metadata scores are from validation half A.
+- Gate 3 is decided on validation half B, because half A already chose the checkpoints.
+- A resumed v4 run ends with the same weights as an uninterrupted one. Synthetic lines are rendered once per machine (`--synthetic-cache`).
+- Language model: no word bonus for punctuation marks; `don't` and `don ' t` are scored the same.
+
+## [Unreleased] - Phase 2, part 2: language model for the line reader (Spec 014) - 2026-12-26
+
+### Added
+- **CTC beam search with a word 3-gram model in plain Python** (`htr_pipeline/reader/lm.py`), off unless `CRNN_KENLM_PATH` or `kenlm_path` in `reader.json` names an ARPA file. Beams keep their own acoustic scores, so the cascade margin check also runs with a model, and a line the model changed goes to the full ensemble.
+- **`models/build_lm.py`** builds the model with numpy and drops training sentences that overlap evaluation transcripts. **`eval/tune_lm.py`** chooses the weights on validation data and applies Gate 1.
+
+### Changed
+- Word confidences of a line the model changed are computed for the chosen text. Before, they were empty.
+- A configured model that cannot be loaded is reported, and its readings are cached as made without one.
+
+### Removed
+- `ctc_kenlm_beam_search`, the untested path through `pyctcdecode`, which nothing installed.
+
+## [Unreleased] - Phase 2, part 1: foundations (Spec 014) - 2026-12-25
+
+### Fixed
+- **Resuming training could overwrite the best checkpoint.** `last_*.pt` was saved before its best score was updated. The best score, patience and fitted temperature are now saved, and `--export-only` uses the temperature.
+- **The leakage check no longer passes data it cannot check.** Records without a real writer ID give `writer_check: "unverifiable"` and `ok: None`.
+- **Settings are no longer tuned on IAM test lines.** The ROVER weight search uses IAM validation half B (`make iam-val`) and refuses test rows. The committed `eval/RESULTS.md` predates this.
+
+### Changed
+- **One detokenizer** (`backend/docdigitize/detok.py`) replaces the two separate implementations in the engines and the evaluation. It is also available for training labels (`htr_datasets.join_label`).
+
+### Added
+- `eval/splits.py`, `eval/score_reader.py`: fixed validation halves, and reader scores in IAM's spaced text and in joined punctuation.
+
 ## [Unreleased] - Phase 1 review fixes - 2026-12-24
 
 ### Fixed

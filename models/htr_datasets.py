@@ -20,10 +20,12 @@ Normalized record schema produced by all loaders and generators::
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import random
 import re
 import string
+import sys
 import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
@@ -490,20 +492,22 @@ def _normalize_hf_split(
         record_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"{dataset_name}_{split_name}_{idx:06d}"
 
         writer_raw = _first_present(row, _WRITER_KEYS)
+        made_up = f"{dataset_name}_{split_name}_{idx:06d}"
         if writer_raw is not None and str(writer_raw).strip():
             writer_id = str(writer_raw).strip()
         elif use_iam_regex and raw_id is not None:
             name = Path(str(raw_id).strip()).stem
             match = _IAM_FORM_RE.match(name)
-            writer_id = match.group(1) if match else f"{dataset_name}_{split_name}_{idx:06d}"
+            writer_id = match.group(1) if match else made_up
         elif raw_id is not None and str(raw_id).strip():
-            writer_id = _extract_writer_id({"id": str(raw_id).strip()}, fallback=f"{dataset_name}_{split_name}_{idx:06d}")
+            writer_id = _extract_writer_id({"id": str(raw_id).strip()}, fallback=made_up)
         else:
-            writer_id = f"{dataset_name}_{split_name}_{idx:06d}"
+            writer_id = made_up
 
         records.append({
             "id": record_id,
             "writer_id": writer_id,
+            "writer_id_known": writer_id != made_up,
             "text": text,
             "dataset": dataset_name,
             "is_word_crop": False,
@@ -921,6 +925,29 @@ def _sample_hard_ascii_string(r: random.Random) -> str:
     return f"{word} {picked} {r.randint(0, 999)}"
 
 
+def _sample_document_string(r: random.Random) -> str:
+    """Short pieces of everyday forms, letters and receipts: money, dates, times, quantities, codes."""
+    words = _COMMON_WORDS
+    amount = f"{r.choice(('$', '$', 'USD ', 'EUR ', 'GBP ', ''))}{r.choice((r.randint(1, 99), r.randint(100, 9999))):,}.{r.randint(0, 99):02d}"
+    day, month, year = r.randint(1, 31), r.randint(1, 12), r.randint(1950, 2035)
+    name = r.choice(("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                     "October", "November", "December"))
+    suffix = "th" if 10 <= day % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    date = r.choice((f"{day} {name} {year}", f"{name} {day}, {year}", f"{day}{suffix} {name[:3]} {year}",
+                     f"{day}/{month}/{year % 100:02d}", f"{month:02d}-{day:02d}-{year}"))
+    clock = r.choice((f"{r.randint(1, 12)}:{r.randint(0, 59):02d} {r.choice(('am', 'pm'))}",
+                      f"{r.randint(0, 23):02d}:{r.randint(0, 59):02d}"))
+    code = "".join(r.choice("ABCDEFGHJKLMNPRSTUVWXYZ") for _ in range(r.randint(1, 3))) + f"{r.choice(('', '-'))}{r.randint(10, 99999)}"
+    a, b = r.choice(words), r.choice(words)
+    return r.choice((
+        f"{r.randint(1, 24)} x {a} @ {amount}", f"{a.capitalize()} {b} {amount}", f"Total {amount}",
+        f"Received {amount} on {date}.", f"Dated {date}", date, f"{a.capitalize()} at {clock}, {date}",
+        f"No. {code}", f"{a.capitalize()} no. {code}: {r.randint(1, 500)} {b}", f"Room {r.randint(1, 999)}, {clock}",
+        f"{r.randint(1, 999)} {a.capitalize()} Street, {r.randint(10000, 99999)}", f"{r.randint(1, 100)}% of {amount}",
+        f"\"{a.capitalize()} {b},\" he said.", f"It's {r.randint(2, 90)} {a}s, isn't it?",
+    ))
+
+
 def _render_text_line(
     text: str,
     font_path: Path | None,
@@ -999,7 +1026,10 @@ class SyntheticHandwritingDataset:
         target_height: int = 64,
         hard_ascii_ratio: float = 0.35,
         augment: bool = False,
+        v4_text: bool = False,
     ) -> None:
+        """``v4_text`` adds everyday document text and draws from random streams that no benchmark seed can
+        reach. Without it the samples are exactly those v3 was trained on."""
         if size < 0:
             raise ValueError("size must be >= 0")
         if target_height < 8:
@@ -1010,6 +1040,7 @@ class SyntheticHandwritingDataset:
         self.target_height = int(target_height)
         self.hard_ascii_ratio = float(min(1.0, max(0.0, hard_ascii_ratio)))
         self.augment = bool(augment)
+        self.v4_text = bool(v4_text)
         self.fonts: list[Path] = _discover_fonts(self.fonts_dir)
 
     def __len__(self) -> int:
@@ -1021,7 +1052,7 @@ class SyntheticHandwritingDataset:
         if idx < 0 or idx >= self.size:
             raise IndexError(f"index {idx} out of range for size {self.size}")
 
-        r = random.Random(self.seed + idx)
+        r = random.Random(f"htr-v4|{self.seed}|{idx}" if self.v4_text else self.seed + idx)
         if self.fonts:
             font_path: Path | None = r.choice(self.fonts)
             font_name = font_path.stem
@@ -1032,6 +1063,8 @@ class SyntheticHandwritingDataset:
         if r.random() < self.hard_ascii_ratio:
             text = _sample_hard_ascii_string(r)
             is_word_crop = False
+        elif self.v4_text and r.random() < 0.5:
+            text, is_word_crop = _sample_document_string(r), False
         else:
             text, is_word_crop = _sample_english_line(r)
 
@@ -1088,6 +1121,26 @@ def generate_hard_ascii_benchmark(
 # ---------------------------------------------------------------------------
 # Data Hygiene & Anti-Leakage Utilities
 # ---------------------------------------------------------------------------
+
+
+def iam_validation_a(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The half of IAM validation that may choose checkpoints (SC-014-04). Needs the row number in the ID."""
+    split = Path(__file__).resolve().parents[1] / "eval" / "iam_validation_split.json"
+    rows = set(json.loads(split.read_text(encoding="utf-8"))["a"])
+    numbered = [(re.fullmatch(r"iam_val(?:idation)?_(\d{6})", str(r["id"])), r) for r in records]
+    if any(m is None for m, _ in numbered):
+        raise ValueError("IAM validation records without a row number cannot be split into halves")
+    return [r for m, r in numbered if int(m.group(1)) in rows]
+
+
+def join_label(text: str) -> str:
+    """Spaced dataset text as it is written on the page, by the app's own rules (SC-014-03)."""
+    backend = str(Path(__file__).resolve().parents[1] / "backend")
+    if backend not in sys.path:
+        sys.path.append(backend)
+    from docdigitize.detok import detokenize
+
+    return detokenize(text)
 
 
 def audit_typography(
@@ -1184,6 +1237,12 @@ def _record_image_sha256(record: dict[str, Any]) -> str | None:
     return None
 
 
+def _writer_known(rec: dict[str, Any]) -> bool:
+    """False when the record has no writer ID or one made up from its row number."""
+    wid = str(rec.get("writer_id") or "").strip()
+    return bool(rec.get("writer_id_known", True)) and bool(wid) and wid.lower() not in _INVALID_WRITER_IDS
+
+
 def _collect_valid_writers(records: Sequence[dict[str, Any]]) -> set[str]:
     writers: set[str] = set()
     for rec in records:
@@ -1216,7 +1275,14 @@ def verify_zero_leakage(
     """Verify zero writer-ID and (optionally) zero image SHA-256 leakage across splits.
 
     Raises ``ValueError`` if any real writer ID or image hash appears in more than one split.
+    ``writer_check`` is "passed" only if every record names its writer. Otherwise it is "unverifiable"
+    and ``ok`` is None: no overlap was found, but none could have been seen either (SC-014-02).
     """
+    unknown = {
+        name: sum(1 for r in recs if not _writer_known(r))
+        for name, recs in (("train", train_records), ("val", val_records), ("test", test_records))
+    }
+    writers_known = not any(unknown.values())
     train_w = _collect_valid_writers(train_records)
     val_w = _collect_valid_writers(val_records)
     test_w = _collect_valid_writers(test_records)
@@ -1270,8 +1336,12 @@ def verify_zero_leakage(
                 parts.append(f"val/test ({len(h_val_test)}): {h_val_test[:3]}")
             raise ValueError("Image SHA-256 leakage detected across splits: " + "; ".join(parts))
 
+    if not writers_known:
+        print(f"[htr_datasets] Warning: writer overlap cannot be checked, records without a writer ID: {unknown}")
     return {
-        "ok": True,
+        "ok": True if writers_known else None,
+        "writer_check": "passed" if writers_known else "unverifiable",
+        "unknown_writers": unknown,
         "counts": {
             "train": len(train_records),
             "val": len(val_records),
@@ -1303,6 +1373,7 @@ __all__ = [
     "compute_dataset_sampling_weights",
     "generate_hard_ascii_benchmark",
     "is_ctc_feasible",
+    "join_label",
     "load_bentham_hf",
     "load_gnhk_hf",
     "load_iam_hf",

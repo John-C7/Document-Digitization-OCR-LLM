@@ -3,7 +3,7 @@ SHELL := /bin/bash
 UV := uv --directory backend
 PORT ?= 8000
 
-.PHONY: help install models api web build serve test test-models lint eval eval-fresh iam teaser check clean
+.PHONY: help install models api web build serve test test-models lint eval eval-fresh iam iam-val teaser check clean
 
 help:  ## this list
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-12s %s\n", $$1, $$2}'
@@ -41,6 +41,9 @@ lint:  ## ruff + eslint + tsc
 
 iam:  ## fetch the 100-line IAM test subset into eval/data (never committed)
 	$(UV) run python ../eval/fetch_iam_lines.py --n 100
+
+iam-val:  ## fetch the 976 IAM validation lines, the only ones settings are tuned on (never committed)
+	$(UV) run python ../eval/fetch_iam_lines.py --split validation
 
 eval:  ## reproduce eval/RESULTS.md and the project page numbers (uses the OCR cache)
 	$(UV) run python ../eval/run_eval.py
