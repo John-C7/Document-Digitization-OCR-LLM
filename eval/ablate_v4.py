@@ -52,6 +52,7 @@ MIN_STEPS = 3000  # 1,500 updates; below this the runs are too short to rank mod
 SAFETY = 0.85  # share of the remaining budget that is planned
 CAP = 12.0  # compute units for everything: setup, smoke test, all runs of all seeds, Gate 3
 RESERVE = 0.5  # units kept back for copying results to Drive and releasing the GPU
+GATE3_CU = 0.5  # units kept for Gate 3 and a reconnect after the training runs
 IDLE_SECONDS = 20 * 60
 
 MIN_CER_GAIN = 0.0010
@@ -80,7 +81,7 @@ def plan(smoke: dict[str, dict], *, cu_per_hour: float, cu_used: float, cap: flo
         raise ValueError(f"need smoke timings for {sorted(RUNS)}, got {sorted(smoke)}")
     if cu_per_hour <= 0 or cu_used < 0:
         raise ValueError("cu_per_hour must be positive and cu_used not negative")
-    seconds = max(0.0, cap - cu_used) * SAFETY / cu_per_hour * 3600
+    seconds = max(0.0, cap - RESERVE - GATE3_CU - cu_used) * SAFETY / cu_per_hour * 3600
     fixed = sum(t["overhead_seconds"] + EPOCHS * t["val_seconds"] for t in smoke.values())
     per_step = sum(t["step_seconds"] for t in smoke.values())
     steps = int((seconds - fixed) / per_step // EPOCHS)
@@ -130,6 +131,8 @@ class Budget:
 
     def tick(self) -> None:
         with self._lock:
+            if self.stopped:
+                return
             now = self._clock()
             self.used += (now - self._last) * self.cu_per_hour / 3600
             self._last = now
@@ -137,10 +140,10 @@ class Budget:
                 self._active = now
             reason = ("the budget is used up" if self.left <= 0
                       else "nothing has run for a while" if now - self._active > self.idle_seconds else "")
+            if not reason:
+                write_json(self.file, {"first_balance": self.first_balance, "used": self.used})
         if reason:
             self.stop(reason)
-            return
-        write_json(self.file, {"first_balance": self.first_balance, "used": self.used})
 
     def stop(self, reason: str) -> None:
         """Kill the running command, record why, and release the GPU. Only the first call does anything."""
@@ -151,7 +154,8 @@ class Budget:
         print(f"Releasing the GPU: {reason}", flush=True)
         self.kill()
         try:
-            write_json(self.file, {"first_balance": self.first_balance, "used": self.used, "stopped": reason})
+            with self._lock:
+                write_json(self.file, {"first_balance": self.first_balance, "used": self.used, "stopped": reason})
         finally:  # a full Drive must not keep the GPU
             self._release()
 

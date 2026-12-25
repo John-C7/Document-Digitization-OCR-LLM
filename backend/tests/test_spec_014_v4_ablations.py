@@ -187,6 +187,8 @@ def test_SC_014_18_steps_fit_the_budget():
     plan = ablate_v4.plan(smoke, cu_per_hour=2.0, cu_used=1.0)
     assert 1.0 + plan["cu_forecast"] * 1.15 <= 12.0
     assert plan["steps_per_epoch"] * plan["epochs"] >= ablate_v4.MIN_STEPS
+    late = ablate_v4.plan(smoke, cu_per_hour=2.0, cu_used=5.0)
+    assert 5.0 + late["cu_forecast"] + ablate_v4.GATE3_CU <= ablate_v4.CAP - ablate_v4.RESERVE  # Gate 3 still fits before the stop
     with pytest.raises(ValueError, match="fewer than"):
         ablate_v4.plan(smoke, cu_per_hour=2.0, cu_used=11.0)
     with pytest.raises(ValueError, match="smoke"):
@@ -204,6 +206,8 @@ def test_SC_014_18_notebook_is_valid_and_asks_for_the_numbers():
     for part in ("release_on_error()", "budget.watch()", "fallback.start()", "CU_NOW = None", "CU_PER_HOUR = None", "ablate_v4.plan(", "ablate_v4.command(",
                  "htr_v4/ablations", "runtime.unassign()", "budget.stop(", '"compare"'):
         assert part in joined
+    setup = code[0]
+    assert setup.index("fallback.cancel()") < setup.index("fallback.start()") < setup.index("assert ")  # any failure releases the GPU
     assert "--split\", \"test" not in joined and "iam_test" not in joined
 
 
