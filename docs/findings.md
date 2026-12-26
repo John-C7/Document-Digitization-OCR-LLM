@@ -439,6 +439,14 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 | ConvNeXt stem | 2.82 | - |
 | ConvNeXt stem, GroupNorm in stem and convolution | 2.83 | - |
 
+- **The learning gate passes with the fix.** `eval/learning_gate.py`, 400 steps, validation loss (CER) after them. Its lines differ from the table above, so compare within one table only. It shows how fast small models learn, not how well they read handwriting.
+
+| Small model | Seed 1 | Seed 2 |
+|---|---:|---:|
+| v3 | 2.61 (83.4%) | 2.52 (82.1%) |
+| v4 with the fix | 1.65 (49.3%) | 2.00 (62.7%) |
+| Control: 4.0's stem normalisation | 2.88 (84.3%) | 2.88 (83.8%) |
+
 - **The ConvNeXt stem has a second fault, not found yet.** It is left out of the repeat.
 - **100 steps are too few to see the problem:** the broken model and v3 were then nearly level (3.37 against 3.30). `eval/learning_gate.py` therefore trains for 400 steps and must catch the old normalisation, or its result does not count.
 - **Gate 3 had a hole.** It kept C at 73% CER because it compared C with the collapsed B. C and D now go if B goes.
