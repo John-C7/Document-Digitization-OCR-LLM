@@ -185,7 +185,7 @@ Section 21 classifications for audited items:
 - **Evaluation results (T4 Colab benchmark, 2026-12-23):** Measured directly from `/content/drive/MyDrive/OCR-LLM-Models/htr_v2/benchmark_report.json` on 250 held-out `Teklia/IAM-line` test lines (`htr_v2_bundle.zip`, 22.99 MB), plus full-split `--export-only` verification (`cer=0.0815`, `wer=0.2990`, `onnx_max_abs_diff=1.49e-06` across dynamic widths 256/512/384):
   - `legacy_htr_crnn_fp32` (v1, 42 uppercase symbols): 26.02 MB | 106.76 ms/line CPU | CER **46.62%** | WER **99.84%** | case-folded CER **46.62%**
   - `hybrid_cnn_transformer_fp32` (v2 T4, 95 ASCII): 19.54 MB | 68.91 ms/line CPU | CER **10.53%** | WER **36.12%** | case-folded CER **10.20%** (4.4× lower CER and 1.55× faster CPU than legacy v1)
-  - `hybrid_cnn_transformer_int8` (v2 T4 dynamic INT8): 5.82 MB | 364.05 ms/line CPU | CER **10.55%** | WER **35.83%** | case-folded CER **10.21%** (**finding:** dynamic INT8 is 3.3× smaller on disk but 5.3× slower on generic CPU; FP32 `reader.onnx` is recommended for CPU deployment)
+  - `hybrid_cnn_transformer_int8` (v2 T4 dynamic INT8): 5.82 MB | 364.05 ms/line CPU | CER **10.55%** | WER **35.83%** | case-folded CER **10.21%** (**finding:** dynamic INT8 is 3.3× smaller on disk but 5.3× slower on generic CPU; FP32 `reader.onnx` is recommended for CPU deployment) (Corrected on 2026-12-26: that export also converted the convolutions; see "INT8 without convolutions" below.)
   - `trocr_base_handwritten` (zero-shot pretrained, CUDA): 226.29 ms/line | CER **4.94%** | WER **12.72%** | case-folded CER **4.68%**
   - Local `make eval` integration numbers remain pending until after the A100 v3 run completes.
 
@@ -235,7 +235,7 @@ Exact measured values populated directly from `benchmark_report_v3.json` (Colab 
 Key takeaways:
 - **Multi-dataset curriculum (`v3-multi-stage1` → `v3-multi-stage2`) drove almost the entire gain:** IAM-only `conformer_ctc` (12.90% IAM CER) showed slight overfitting/scale hunger compared to v2 T4, whereas Stage 1 multi-dataset pretraining (85,345 lines: IAM + Bentham + RIMES + 60k synthetic) followed by Stage 2 real English fine-tuning (`v3-multi-stage2`) cut IAM CER **2.4×** (11.61% → **4.88%**), Bentham CER **11.1×** (32.96% → **2.96%**), and Hard-ASCII CER **318×** (57.31% → **0.18%**).
 - **60 MB CPU Conformer-CTC beat 334M GPU TrOCR on CER across all three suites** (IAM 4.84% vs 5.24%, Bentham 2.95% vs 3.88%, Hard-ASCII 0.18% vs 28.27%) and beat TrOCR on Bentham WER (10.64% vs 11.32%).
-- **FP32 beats INT8 on CPU latency:** `v3-stage2-int8` matches FP32 accuracy (`16.10 MB`, 3.75× smaller) but is **~2× slower on CPU** (120.76 ms vs 61.48 ms greedy on IAM). FP32 `reader.onnx` is recommended for local CPU deployment.
+- **FP32 beats INT8 on CPU latency** (corrected on 2026-12-26: only because the convolutions were converted too, see "INT8 without convolutions" below)**:** `v3-stage2-int8` matches FP32 accuracy (`16.10 MB`, 3.75× smaller) but is **~2× slower on CPU** (120.76 ms vs 61.48 ms greedy on IAM). FP32 `reader.onnx` is recommended for local CPU deployment.
 - **Stage 1 & Stage 2 checkpoints verified:** `stage1_pretrain/best_htr_v3.pt` (228.1 MB, all 25/25 epochs, `val_cer=0.0325`, held-out 4,777-line test `CER=0.0416`, `WER=0.1481`, `T=1.3101`) initialized Stage 2 (`v3-multi-stage2`, all 40/40 epochs, `val_cer=0.0287`, `val_wer=0.1104`, `T=1.2111`, held-out 3,999-line test `CER=0.0405`, `WER=0.1411`).
 - **v2 T4 reference (250-line IAM subset from `htr_v2/benchmark_report.json`):** legacy v1 CRNN 46.62% / 99.84% (106.76 ms CPU), v2 T4 FP32 10.53% / 36.12% (68.91 ms CPU), zero-shot `trocr_base_handwritten` 4.94% / 12.72% (226.29 ms CUDA).
 
@@ -451,3 +451,17 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 - **100 steps are too few to see the problem:** the broken model and v3 were then nearly level (3.37 against 3.30). `eval/learning_gate.py` therefore trains for 400 steps and must catch the old normalisation, or its result does not count.
 - **Gate 3 had a hole.** It kept C at 73% CER because it compared C with the collapsed B. C and D now go if B goes.
 - **v3's training runs cannot be repeated exactly.** `augment_handwriting_v3` drew from an unseeded generator, so `--seed` did not fix the images. Differences between v3's earlier runs include that noise.
+
+## INT8 without convolutions, and CPU threads (Spec 014, 2026-12-26)
+
+v3 (`sha256:1cdc7229`), greedy decoding, joined punctuation, all 976 IAM validation lines (halves A and B). Windows laptop CPU, 8 logical cores.
+
+| Model | CER, half A | CER, half B | Size |
+|---|---:|---:|---:|
+| FP32 | 2.67% | 3.34% | 60.4 MB |
+| INT8, matrix products only | 2.71% | 3.37% | 23.2 MB |
+
+- **The accuracy cost is small and may be zero.** 95% interval of the CER change: -0.01 to +0.08 pp (A), -0.01 to +0.07 pp (B). 94% to 95% of the lines read exactly the same.
+- **It is faster, unlike the old INT8 export.** The three models in turn on 24 lines, median per line, with other programs running: FP32 157 ms, INT8 106 ms, the old export with integer convolutions 667 ms. In an earlier, calmer run on the same lines FP32 took 79 ms and INT8 64 ms.
+- **Negative result: limiting ONNX Runtime's threads is not worth a setting.** With two FP32 readers at once, 2 threads each took 143 ms per line (143 to 168) and the default 159 ms (148 to 161). Alone, 2 threads were slower (105 against 79 ms). Not tested next to the other OCR engines.
+- **Not changed:** the app's default reader. The test set was not used here.

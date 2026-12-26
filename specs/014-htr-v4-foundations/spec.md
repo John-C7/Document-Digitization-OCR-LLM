@@ -133,3 +133,6 @@ B and C train with the first plan's seed, epochs and steps per epoch, so that ru
 is copied, not trained again. A run is stopped and the GPU released if validation CER is above 65% after epoch 3 (A had 51%).
 C starts only if Gate 3 keeps B. Each run starts only if its forecast, Gate 3 and the reserve fit in what is left of 6 units.
 There is one seed: if C is too close to call, it is not kept and the notebook says so. A run whose export was interrupted is not judged.
+
+### SC-014-21 The INT8 export is faster than FP32 on a CPU (`models/train_htr.py`)
+`--quantize` converts the matrix products only. Convolutions stay in floating point, because their integer versions are slower.
