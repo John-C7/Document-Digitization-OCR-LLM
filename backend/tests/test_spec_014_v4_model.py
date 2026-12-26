@@ -51,6 +51,25 @@ def test_SC_014_10_padding_does_not_change_a_line():
             assert float((alone[:, 0] - batch[: w // 4, i]).abs().max()) < 1e-4
 
 
+def test_SC_014_10_group_norm_matches_torch_and_sees_valid_pixels_only():
+    torch, _, model = _model()
+    norm = model.stem.norm
+    norms = [type(m).__name__ for m in model.stem.modules() if "Norm" in type(m).__name__]
+    assert norms == ["MaskedGroupNorm2d"] * 10  # one, and three in each of the three blocks
+    reference = torch.nn.GroupNorm(8, 32)
+    x = torch.randn(2, 32, 8, 20) * 3 + 5
+    assert torch.allclose(norm(x, torch.ones(2, 1, 1, 20)), reference(x), atol=1e-5)
+    valid = torch.ones(2, 1, 1, 20)
+    valid[0, ..., 12:] = 0
+    junk = x.clone()
+    junk[0, ..., 12:] = 1e4
+    out = norm(junk, valid)
+    assert torch.allclose(out[0, ..., :12], reference(x[:1, ..., :12])[0], atol=1e-5)
+    assert not out[0, ..., 12:].any()
+    # squares of these values overflow in half precision
+    assert torch.allclose(norm((x * 100).half(), torch.ones(2, 1, 1, 20)), reference(x * 100), atol=1e-2)
+
+
 def test_SC_014_10_and_15_exported_model_ignores_padding_and_has_two_inputs(tmp_path):
     pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")

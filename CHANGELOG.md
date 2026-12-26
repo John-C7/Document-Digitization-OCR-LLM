@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - v4 learns again (Spec 014) - 2026-12-26
+
+The first GPU runs of v4 failed (73% to 86% CER against 11.8% for v3's architecture); see `docs/findings.md`. The app still uses v3.
+
+### Fixed
+- **v4's ResNet stem uses GroupNorm over valid pixels** instead of a per-pixel LayerNorm. Lines still read the same alone and in a batch. v4 checkpoints from before (4.0) no longer load.
+- Gate 3 no longer keeps a variant for being better than a collapsed one.
+
+### Added
+- **Learning gate** (`eval/learning_gate.py`): v4 must learn as fast as v3 on the CPU before a GPU is used.
+- The ablation notebook repeats runs B and C only, reuses run A, stops a run that is not learning, and is capped at 6 compute units.
+
 ## [Unreleased] - Phase 2, parts 3 and 4: v4 model code and ablation runs (Spec 014) - 2026-12-26
 
 Not trained yet. The app still uses v3.

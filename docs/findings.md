@@ -419,5 +419,27 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 
 ## Phase 2, parts 3 and 4: v4 code and ablations (Spec 014, 2026-12-26)
 
-- **No accuracy result yet.** The v4 model, its training code and the ablation notebook are tested on tiny random models only. Whether v4 reads better than v3 is unknown until the GPU runs are done.
+- **Negative result: v4 did not learn.** One seed (42), 8 epochs of 1,029 steps on an L4, 8.67 compute units. IAM validation half B, greedy decoding, joined punctuation:
+
+| Run | CER | WER | Hard-ASCII validation CER | CPU ms per line |
+|---|---:|---:|---:|---:|
+| A: v3 architecture on v4's data | 11.82% | 41.56% | 9.39% | 79.1 |
+| B: A + padding-safe layers | 82.72% | 100.62% | 97.54% | 90.9 |
+| C: B + self-conditioning | 73.45% | 101.27% | 84.34% | 82.6 |
+| D: C + ConvNeXt stem | 86.48% | 100.73% | 100.00% | 76.3 |
+
+- **Main cause: a per-pixel LayerNorm in the ResNet stem.** Small models on the CPU (400 steps on rendered words, validation loss after them; lower is better) learn as slowly as run B with it and as fast as v3 with a GroupNorm over valid pixels. The full collapse at real size was not reproduced, so only a new GPU run can confirm the fix.
+
+| Small model | Loss, seed 1 | Loss, seed 2 |
+|---|---:|---:|
+| v3 | 2.29 | 2.50 |
+| v4 as in run B | 2.85 | 2.77 |
+| v4 with GroupNorm in the stem | 2.07 | 2.31 |
+| v4 with GroupNorm in the Conformer convolution only | 2.79 | - |
+| ConvNeXt stem | 2.82 | - |
+| ConvNeXt stem, GroupNorm in stem and convolution | 2.83 | - |
+
+- **The ConvNeXt stem has a second fault, not found yet.** It is left out of the repeat.
+- **100 steps are too few to see the problem:** the broken model and v3 were then nearly level (3.37 against 3.30). `eval/learning_gate.py` therefore trains for 400 steps and must catch the old normalisation, or its result does not count.
+- **Gate 3 had a hole.** It kept C at 73% CER because it compared C with the collapsed B. C and D now go if B goes.
 - **v3's training runs cannot be repeated exactly.** `augment_handwriting_v3` drew from an unseeded generator, so `--seed` did not fix the images. Differences between v3's earlier runs include that noise.
