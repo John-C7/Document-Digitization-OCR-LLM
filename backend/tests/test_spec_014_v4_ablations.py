@@ -384,7 +384,7 @@ def test_SC_014_20_an_interrupted_export_is_not_judged(tmp_path):
 def test_SC_014_20_the_notebook_repeats_b_then_c():
     nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     joined = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
-    assert "CAP = 6" in joined and "ablate_v4.reuse(" in joined
+    assert "CAP = 11" in joined and "ablate_v4.reuse(" in joined
     assert "ablate_v4.plan(" not in joined and 'FIRST_DIR / "plan.json"' in joined
     assert "needs_second_seed" in joined
     assert joined.index('train("B")') < joined.index('["B"]["keep"]') < joined.index('train("C")')

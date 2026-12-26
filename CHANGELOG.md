@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - v4 main run and ROVER check (Spec 014) - 2026-12-26
+
+### Added
+- **Main v4 training run** (`notebooks/train_htr_v4_main_l4_colab.ipynb`, `eval/main_v4.py`): two stages, capped at 35 compute units, and a fixed rule for whether v4 may replace v3. Not run yet.
+- ROVER measured on 488 validation lines (`docs/findings.md`): 0.18 points less CER than v3 alone. The defaults stay; two ideas for better voting did not hold up.
+
+### Changed
+- The ablation notebook's cap is 11 units instead of 6, so that run C fits.
+
 ## [Unreleased] - Faster INT8 export (Spec 014) - 2026-12-26
 
 ### Fixed

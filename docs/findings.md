@@ -465,3 +465,30 @@ v3 (`sha256:1cdc7229`), greedy decoding, joined punctuation, all 976 IAM validat
 - **It is faster, unlike the old INT8 export.** The three models in turn on 24 lines, median per line, with other programs running: FP32 157 ms, INT8 106 ms, the old export with integer convolutions 667 ms. In an earlier, calmer run on the same lines FP32 took 79 ms and INT8 64 ms.
 - **Negative result: limiting ONNX Runtime's threads is not worth a setting.** With two FP32 readers at once, 2 threads each took 143 ms per line (143 to 168) and the default 159 ms (148 to 161). Alone, 2 threads were slower (105 against 79 ms). Not tested next to the other OCR engines.
 - **Not changed:** the app's default reader. The test set was not used here.
+
+## ROVER on 488 validation lines (2026-12-26)
+
+Half B of IAM validation, read by all four engines with the v3 reader. Changes are in percentage points with 95%
+bootstrap intervals over blocks of 8 neighbouring rows. The IAM test set was not used.
+
+| All 488 lines | CER | WER |
+|---|---:|---:|
+| CRNN v3 alone | 3.52% | 14.75% |
+| PP-OCRv6 alone | 7.56% | 27.89% |
+| Tesseract alone | 34.72% | 75.80% |
+| EasyOCR alone | 40.11% | 97.23% |
+| **ROVER, defaults** | **3.34%** | **13.89%** |
+
+- **ROVER beats v3 alone, by a little:** CER -0.18 [-0.29, -0.07], WER -0.86 [-1.33, -0.39].
+- **The default weights stay.** 192 combinations of engine weights and dictionary bonus, each with and without beam
+  corroboration, were compared on 240 of the lines. The current weights and dictionary bonus were the best, with corroboration on.
+- **Negative: beam corroboration (`bonus=1.8, delta=0.15`) was not confirmed.** It gained 0.13 on the 240 lines used to
+  choose, but only 0.03 [-0.12, +0.07] on the other 248 (13 lines better, 11 worse). It stays off.
+- **Negative: mixing characters inside a word** when neither CRNN nor PP-OCRv6 has a dictionary word changed at most 9 of
+  1,865 words on the 240 lines (CER -0.05 [-0.10, 0.00]). Not built, and not tried on the other 248.
+
+- **"CRNN v3 alone" means v3 inside the app.** Given the whole line image instead, the same model scores 3.35% (3.34% greedy), about as
+  good as ROVER. The difference is line detection: on 13 of the 488 images it found a second line, often a mark at the edge, and
+  those 13 account for all of the extra errors. These are pictures of single lines, so it says little about whole pages.
+
+What is left to gain from voting is small; a better line reader matters more.

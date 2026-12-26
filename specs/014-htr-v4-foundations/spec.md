@@ -102,7 +102,7 @@ metadata. `htr_pipeline.reader.run_model` handles both.
 
 `notebooks/ablate_htr_v4_l4_colab.ipynb` trains runs A to D on an L4 with a cap of 12 compute units; the logic is in
 `eval/ablate_v4.py`. Runs A to D were trained on 2026-12-26; B, C and D collapsed (`docs/findings.md`). The notebook now
-repeats B and C with the corrected stem, under a cap of 6 units (SC-014-20).
+repeats B and C with the corrected stem, under a cap of 11 units (SC-014-20).
 
 ### SC-014-16 The runs differ only in the model (`models/train_htr.py`, `eval/ablate_v4.py`)
 A is v3's architecture trained with `--v4-data`; B is v4 with `--no-self-condition`; C is v4; D is v4 with
@@ -131,8 +131,23 @@ Fewer than 400 steps are refused: at 100 steps the control still looks like v3.
 ### SC-014-20 The repeat reuses run A and stops early
 B and C train with the first plan's seed, epochs and steps per epoch, so that run A stays comparable; its exported model
 is copied, not trained again. A run is stopped and the GPU released if validation CER is above 65% after epoch 3 (A had 51%).
-C starts only if Gate 3 keeps B. Each run starts only if its forecast, Gate 3 and the reserve fit in what is left of 6 units.
+C starts only if Gate 3 keeps B. Each run starts only if its forecast, Gate 3 and the reserve fit in what is left of 11 units (6 at first, which left no room for C).
 There is one seed: if C is too close to call, it is not kept and the notebook says so. A run whose export was interrupted is not judged.
 
 ### SC-014-21 The INT8 export is faster than FP32 on a CPU (`models/train_htr.py`)
 `--quantize` converts the matrix products only. Convolutions stay in floating point, because their integer versions are slower.
+
+## Part 5: the main run
+
+`notebooks/train_htr_v4_main_l4_colab.ipynb` trains the model Gate 3 kept, at full length; the logic is in `eval/main_v4.py`.
+
+### SC-014-22 The main run has two stages and a cap (`eval/main_v4.py`)
+Stage 1: 25 epochs of 2,000 steps on IAM, Bentham, RIMES and 60,000 rendered lines. Stage 2: 20 epochs of 1,000 steps on English
+lines only, from stage 1's best checkpoint; without that checkpoint it does not start. An interrupted stage continues from its own last epoch.
+A stage starts only if the forecast for everything still to do fits in what is left of 35 units.
+
+### SC-014-23 v4 replaces v3 only if it is clearly better (`eval/main_v4.py`)
+On half B of IAM validation, greedy, joined punctuation, all three must hold: the 95% interval of the CER change is wholly below zero,
+CPU time per line rises by at most 25%, and Hard-ASCII validation CER rises by at most 0.5 pp. The interval resamples
+blocks of 8 neighbouring rows. v3 chose its checkpoint on both halves, which favours v3 slightly, and trained on 2.9 million lines against v4's
+2.2 million: a "no" does not show that v4 is worse at equal training. The test sets are read once, after this decision.
