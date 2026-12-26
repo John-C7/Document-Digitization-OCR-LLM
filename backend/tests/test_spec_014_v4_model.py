@@ -70,6 +70,19 @@ def test_SC_014_10_group_norm_matches_torch_and_sees_valid_pixels_only():
     assert torch.allclose(norm((x * 100).half(), torch.ones(2, 1, 1, 20)), reference(x * 100), atol=1e-2)
 
 
+def test_SC_014_21_int8_export_keeps_convolutions_in_float(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    _, train_htr, model = _model()
+    meta = train_htr.export_onnx_and_meta(
+        model, tmp_path, cer=0.5, wer=0.5, dataset_name="none", target_height=64,
+        architecture=train_htr.V4_MODEL_ARCHITECTURE, version="4.1", granularity="line", quantize=True,
+    )
+    assert meta["int8_model"] == "reader_int8.onnx"
+    ops = {n.op_type for n in onnx.load(str(tmp_path / "reader_int8.onnx")).graph.node}
+    assert "MatMulInteger" in ops and "Conv" in ops and "ConvInteger" not in ops
+
+
 def test_SC_014_10_and_15_exported_model_ignores_padding_and_has_two_inputs(tmp_path):
     pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")

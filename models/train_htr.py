@@ -1531,7 +1531,9 @@ def export_onnx_and_meta(
             from onnxruntime.quantization import QuantType, quantize_dynamic
 
             q_out = output_dir / "reader_int8.onnx"
-            quantize_dynamic(str(onnx_path), str(q_out), weight_type=QuantType.QInt8)
+            # ONNX Runtime's integer convolutions are slower than its float ones on a CPU (SC-014-21)
+            quantize_dynamic(str(onnx_path), str(q_out), weight_type=QuantType.QInt8, per_channel=True,
+                             op_types_to_quantize=["MatMul", "Gemm"])
             int8_path = str(q_out)
         except Exception as exc:
             print(f"Warning: INT8 quantization skipped: {exc}")
