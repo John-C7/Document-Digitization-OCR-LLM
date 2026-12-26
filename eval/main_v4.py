@@ -79,9 +79,10 @@ def decide(cer_change_95: tuple[float, float], cpu_change: float, hard_ascii_cha
 
 def compare(old: Path, new: Path, fonts_dir: Path) -> dict:
     """Greedy decoding, joined punctuation; the two readers take turns, so other load on the machine hits both."""
+    from score_reader import Reader, load_items
+
     from docdigitize.detok import detokenize
     from htr_pipeline.reader.ctc import ctc_best_path
-    from score_reader import Reader, load_items
 
     readers = {"old": Reader(old), "new": Reader(new)}
     report: dict = {"decoder": "greedy", "view": "joined", "sha256": {n: r.sha for n, r in readers.items()}}
