@@ -185,7 +185,7 @@ Section 21 classifications for audited items:
 - **Evaluation results (T4 Colab benchmark, 2026-12-23):** Measured directly from `/content/drive/MyDrive/OCR-LLM-Models/htr_v2/benchmark_report.json` on 250 held-out `Teklia/IAM-line` test lines (`htr_v2_bundle.zip`, 22.99 MB), plus full-split `--export-only` verification (`cer=0.0815`, `wer=0.2990`, `onnx_max_abs_diff=1.49e-06` across dynamic widths 256/512/384):
   - `legacy_htr_crnn_fp32` (v1, 42 uppercase symbols): 26.02 MB | 106.76 ms/line CPU | CER **46.62%** | WER **99.84%** | case-folded CER **46.62%**
   - `hybrid_cnn_transformer_fp32` (v2 T4, 95 ASCII): 19.54 MB | 68.91 ms/line CPU | CER **10.53%** | WER **36.12%** | case-folded CER **10.20%** (4.4× lower CER and 1.55× faster CPU than legacy v1)
-  - `hybrid_cnn_transformer_int8` (v2 T4 dynamic INT8): 5.82 MB | 364.05 ms/line CPU | CER **10.55%** | WER **35.83%** | case-folded CER **10.21%** (**finding:** dynamic INT8 is 3.3× smaller on disk but 5.3× slower on generic CPU; FP32 `reader.onnx` is recommended for CPU deployment)
+  - `hybrid_cnn_transformer_int8` (v2 T4 dynamic INT8): 5.82 MB | 364.05 ms/line CPU | CER **10.55%** | WER **35.83%** | case-folded CER **10.21%** (**finding:** dynamic INT8 is 3.3× smaller on disk but 5.3× slower on generic CPU; FP32 `reader.onnx` is recommended for CPU deployment) (Corrected on 2026-12-26: that export also converted the convolutions; see "INT8 without convolutions" below.)
   - `trocr_base_handwritten` (zero-shot pretrained, CUDA): 226.29 ms/line | CER **4.94%** | WER **12.72%** | case-folded CER **4.68%**
   - Local `make eval` integration numbers remain pending until after the A100 v3 run completes.
 

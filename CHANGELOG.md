@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - Faster INT8 export (Spec 014) - 2026-12-26
 
 ### Fixed
-- **`--quantize` exports an INT8 reader that is faster than FP32 on a CPU, not slower.** Convolutions stay in floating point. Validation CER rises by 0.03 to 0.04 points; see `docs/findings.md`. The default reader is unchanged.
+- **`--quantize` exports an INT8 reader that is faster than FP32 on a CPU, not slower.** Convolutions stay in floating point. Validation CER rises by 0.03 to 0.04 points and the file is larger than before (v3: 23 MB instead of 16); see `docs/findings.md`. The default reader is unchanged.
 
 ## [Unreleased] - v4 learns again (Spec 014) - 2026-12-26
 
