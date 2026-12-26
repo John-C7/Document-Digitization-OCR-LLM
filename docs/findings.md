@@ -487,4 +487,8 @@ bootstrap intervals over blocks of 8 neighbouring rows. The IAM test set was not
 - **Negative: mixing characters inside a word** when neither CRNN nor PP-OCRv6 has a dictionary word changed at most 9 of
   1,865 words on the 240 lines (CER -0.05 [-0.10, 0.00]). Not built, and not tried on the other 248.
 
+- **"CRNN v3 alone" means v3 inside the app.** Given the whole line image instead, the same model scores 3.35% (3.34% greedy), about as
+  good as ROVER. The difference is line detection: on 13 of the 488 images it found a second line, often a mark at the edge, and
+  those 13 account for all of the extra errors. These are pictures of single lines, so it says little about whole pages.
+
 What is left to gain from voting is small; a better line reader matters more.
