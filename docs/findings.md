@@ -447,6 +447,21 @@ Per-sample detector selection (`FAST_DETECTOR=auto`, quality-gated chain `single
 | v4 with the fix | 1.65 (49.3%) | 2.00 (62.7%) |
 | Control: 4.0's stem normalisation | 2.88 (84.3%) | 2.88 (83.8%) |
 
+- **The GPU repeat confirms the fix.** Run B with the GroupNorm, same seed, steps and scoring as above, A's reader timed again beside it. CER change against A: -6.79 points [-7.28, -6.31]. Gate 3 keeps B.
+
+| Run | CER | WER | Hard-ASCII validation CER | CPU ms per line |
+|---|---:|---:|---:|---:|
+| A: v3 architecture on v4's data | 11.82% | 41.56% | 9.39% | 75.0 |
+| B with the fix | 5.03% | 21.75% | 0.66% | 66.1 |
+
+- **B is not better than the shipped v3** (3.34% on the same lines), which trained for much longer. B is one seed, and takes twice as long per training step as A (0.55 s against 0.28 s).
+- **Self-conditioning does not help (run C), so the main run trains B.** Same seed, steps and scoring as B; all three readers were timed again together. CER change against B: +1.55 points [+1.24, +1.85], and 22% more CPU time. C was behind B after every epoch. One seed and 8 epochs: this does not show what self-conditioning does in a longer run.
+
+| Run | CER | WER | Hard-ASCII validation CER | CPU ms per line |
+|---|---:|---:|---:|---:|
+| B with the fix | 5.03% | 21.75% | 0.66% | 69.4 |
+| C: B + self-conditioning | 6.58% | 26.86% | 1.68% | 85.0 |
+
 - **The ConvNeXt stem has a second fault, not found yet.** It is left out of the repeat.
 - **100 steps are too few to see the problem:** the broken model and v3 were then nearly level (3.37 against 3.30). `eval/learning_gate.py` therefore trains for 400 steps and must catch the old normalisation, or its result does not count.
 - **Gate 3 had a hole.** It kept C at 73% CER because it compared C with the collapsed B. C and D now go if B goes.
