@@ -25,7 +25,7 @@ def test_SC_014_22_stage_commands(tmp_path):
         return train_htr.parse_args(main_v4.command(stage, model, tmp_path, tmp_path / "fonts", **kw)[2:])
 
     one = args("stage1")
-    assert (one.epochs, one.steps_per_epoch, one.lr, one.synthetic_count, one.init_weights, one.resume) == (20, 2000, 1e-3, 60000, None, None)
+    assert (one.epochs, one.steps_per_epoch, one.lr, one.synthetic_count, one.init_weights, one.resume) == (25, 2000, 1e-3, 60000, None, None)
     assert one.v4_data and not one.no_self_condition and args("stage1", "B").no_self_condition
     with pytest.raises(FileNotFoundError, match="stage 2 needs"):
         args("stage2")
@@ -48,9 +48,9 @@ def test_SC_014_22_stage_commands(tmp_path):
 def test_SC_014_22_the_forecast_counts_what_is_left():
     smoke = {s: {"step_seconds": 0.56, "val_seconds": 4.0, "overhead_seconds": 400.0} for s in main_v4.STAGES}
     full = main_v4.remaining_units(smoke, {}, cu_per_hour=2.73)
-    assert full == pytest.approx((800 + 40 * 4 + 60_000 * 0.56) / 3600 * 2.73)
+    assert full == pytest.approx((800 + 45 * 4 + 70_000 * 0.56) / 3600 * 2.73)
     assert full < main_v4.CAP - ablate_v4.RESERVE
-    assert main_v4.remaining_units(smoke, {"stage1": 20, "stage2": 10}, cu_per_hour=2.73) < full / 4
+    assert main_v4.remaining_units(smoke, {"stage1": 25, "stage2": 10}, cu_per_hour=2.73) < full / 4
 
 
 def test_SC_014_22_notebook():
@@ -76,6 +76,14 @@ def test_SC_014_23_v4_must_be_clearly_better():
     assert not main_v4.decide((-0.012, -0.002), 0.10, 0.006)["replace_v3"]
 
 
+def test_SC_014_23_the_interval_resamples_blocks_of_rows():
+    import numpy as np
+
+    counts = np.arange(40, dtype=float).reshape(10, 4)
+    blocks = main_v4.by_block([f"iam_validation_{i:04d}" for i in range(4, 14)], counts)
+    assert np.array_equal(blocks, [counts[:4].sum(axis=0), counts[4:].sum(axis=0)])
+
+
 def test_SC_014_23_compare_reads_both_sets(tmp_path, monkeypatch):
     import numpy as np
     import score_reader
@@ -97,7 +105,7 @@ def test_SC_014_23_compare_reads_both_sets(tmp_path, monkeypatch):
 
     seen = []
     monkeypatch.setattr(score_reader, "Reader", Fake)
-    monkeypatch.setattr(score_reader, "load_items", lambda name, fonts=None: seen.append(name) or [{"raw": "abcd efgh", "image": np.zeros(1)}] * 12)
+    monkeypatch.setattr(score_reader, "load_items", lambda name, fonts=None: seen.append(name) or [{"id": f"x_{i:04d}", "raw": "abcd efgh", "image": np.zeros(1)} for i in range(24)])
     monkeypatch.setattr(ctc, "ctc_best_path", lambda p, chars: (p, 1.0))
     report = main_v4.compare(tmp_path / "old", tmp_path / "new", tmp_path)
     assert seen == ["iam_val_b", "hard_ascii_val"]

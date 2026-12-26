@@ -142,10 +142,12 @@ There is one seed: if C is too close to call, it is not kept and the notebook sa
 `notebooks/train_htr_v4_main_l4_colab.ipynb` trains the model Gate 3 kept, at full length; the logic is in `eval/main_v4.py`.
 
 ### SC-014-22 The main run has two stages and a cap (`eval/main_v4.py`)
-Stage 1: 20 epochs of 2,000 steps on IAM, Bentham, RIMES and 60,000 rendered lines. Stage 2: 20 epochs of 1,000 steps on English
+Stage 1: 25 epochs of 2,000 steps on IAM, Bentham, RIMES and 60,000 rendered lines. Stage 2: 20 epochs of 1,000 steps on English
 lines only, from stage 1's best checkpoint; without that checkpoint it does not start. An interrupted stage continues from its own last epoch.
 A stage starts only if the forecast for everything still to do fits in what is left of 35 units.
 
 ### SC-014-23 v4 replaces v3 only if it is clearly better (`eval/main_v4.py`)
 On half B of IAM validation, greedy, joined punctuation, all three must hold: the 95% interval of the CER change is wholly below zero,
-CPU time per line rises by at most 25%, and Hard-ASCII validation CER rises by at most 0.5 pp. The test sets are read once, after this decision.
+CPU time per line rises by at most 25%, and Hard-ASCII validation CER rises by at most 0.5 pp. The interval resamples
+blocks of 8 neighbouring rows. v3 chose its checkpoint on both halves, which favours v3 slightly, and trained on 2.9 million lines against v4's
+2.2 million: a "no" does not show that v4 is worse at equal training. The test sets are read once, after this decision.

@@ -15,11 +15,12 @@ from pathlib import Path
 
 import ablate_v4
 import numpy as np
+from splits import BLOCK
 from tune_lm import change_interval, edit_counts, rates
 
 CAP = 35.0  # compute units for the whole run: setup, smoke test and both stages, over all sessions
 STAGES = {
-    "stage1": {"epochs": 20, "steps_per_epoch": 2000, "options": {
+    "stage1": {"epochs": 25, "steps_per_epoch": 2000, "options": {
         "--datasets": "iam,bentham,rimes", "--dataset-shares": "iam=0.30,bentham=0.25,rimes=0.15,synthetic=0.30",
         "--synthetic-count": "60000", "--lr": "1e-3"}},
     "stage2": {"epochs": 20, "steps_per_epoch": 1000, "options": {
@@ -70,6 +71,15 @@ def epochs_done(folder: Path) -> int:
         return 0
 
 
+def by_block(ids: list[str], counts: np.ndarray) -> np.ndarray:
+    """Sum the counts of neighbouring rows, which are often one writer's, so that the interval resamples whole blocks."""
+    blocks: dict[int, np.ndarray] = {}
+    for item, row in zip(ids, counts, strict=True):
+        block = int(item[-4:]) // BLOCK
+        blocks[block] = blocks.get(block, 0) + row
+    return np.array(list(blocks.values()))
+
+
 def decide(cer_change_95: tuple[float, float], cpu_change: float, hard_ascii_change: float) -> dict:
     """v4 replaces v3 only if all three hold."""
     checks = {"cer_clearly_lower": bool(cer_change_95[1] < 0), "fast_enough": bool(cpu_change <= MAX_CPU_RISE),
@@ -87,6 +97,7 @@ def compare(old: Path, new: Path, fonts_dir: Path) -> dict:
     readers = {"old": Reader(old), "new": Reader(new)}
     report: dict = {"decoder": "greedy", "view": "joined", "sha256": {n: r.sha for n, r in readers.items()}}
     counts: dict[str, dict] = {}
+    ids: dict[str, list[str]] = {}
     speed: dict[str, dict] = {}
     for name in ("iam_val_b", "hard_ascii_val"):
         items = load_items(name, fonts_dir)
@@ -99,12 +110,13 @@ def compare(old: Path, new: Path, fonts_dir: Path) -> dict:
                 probs = next(iter(readers[n].probs([item])))
                 times[n].append(time.perf_counter() - t0)
                 texts[n].append(detokenize(ctc_best_path(probs, readers[n].chars)[0].strip()))
+        ids[name] = [it["id"] for it in items]
         counts[name] = {n: edit_counts([it["raw"] for it in items], texts[n]) for n in readers}
         speed[name] = {n: float(np.median(times[n])) for n in readers}
         report[name] = {n: {"cer": round(rates(counts[name][n])[0], 5), "wer": round(rates(counts[name][n])[1], 5),
                             "ms_per_line": round(speed[name][n] * 1000, 1)} for n in readers}
     ms, h = speed["iam_val_b"], counts["hard_ascii_val"]
-    interval = change_interval(counts["iam_val_b"]["old"], counts["iam_val_b"]["new"], column=0)
+    interval = change_interval(*(by_block(ids["iam_val_b"], counts["iam_val_b"][n]) for n in ("old", "new")), column=0)
     report["cer_change_95"] = [round(float(v), 5) for v in interval]
     report["decision"] = decide(interval, ms["new"] / ms["old"] - 1,
                                 rates(h["new"])[0] - rates(h["old"])[0])
