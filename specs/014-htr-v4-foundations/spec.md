@@ -70,11 +70,11 @@ Hard-ASCII CER rises by at most 0.05 points. Otherwise it stays off and the resu
 ## Part 3: v4 model and training code
 
 `models/htr_v4.py` holds the model and the sampler, `models/train_htr.py --arch masked_conformer_ctc` trains it.
-Nothing here has been trained: that needs a paid GPU and starts only after review (Gate 2).
+GPU training needs review first (Gate 2) and, since runs B to D collapsed, a passed learning gate (SC-014-19).
 
 ### SC-014-10 Padding does not change a line (`models/htr_v4.py`)
-Every normalisation is per position, squeeze-excite averages valid pixels, and the mask is applied before
-every convolution. A line read alone and in a padded batch differs by less than 1e-4, in PyTorch and in
+Every normalisation sees one position or valid positions only, squeeze-excite averages valid pixels, and the mask
+is applied before every convolution. The ResNet stem uses GroupNorm over valid pixels, as v3 does over all pixels. A line read alone and in a padded batch differs by less than 1e-4, in PyTorch and in
 ONNX Runtime.
 
 ### SC-014-11 The mask is part of the model's contract
@@ -101,7 +101,8 @@ metadata. `htr_pipeline.reader.run_model` handles both.
 ## Part 4: short ablations
 
 `notebooks/ablate_htr_v4_l4_colab.ipynb` trains runs A to D on an L4 with a cap of 12 compute units; the logic is in
-`eval/ablate_v4.py`. Prepared and tested on tiny models, not yet run on a GPU.
+`eval/ablate_v4.py`. Runs A to D were trained on 2026-12-26; B, C and D collapsed (`docs/findings.md`). The notebook now
+repeats B and C with the corrected stem, under a cap of 6 units (SC-014-20).
 
 ### SC-014-16 The runs differ only in the model (`models/train_htr.py`, `eval/ablate_v4.py`)
 A is v3's architecture trained with `--v4-data`; B is v4 with `--no-self-condition`; C is v4; D is v4 with
@@ -110,7 +111,7 @@ one seed, also after a resume. Every variant ignores padding except A.
 
 ### SC-014-17 Gate 3 is applied by code
 On half B of IAM validation (half A already chose the checkpoints), in joined punctuation: B stays unless the 95% interval of its CER change is wholly
-above zero. C, then D, stay only with at least 0.10 pp less CER and at most 15% more CPU time than the best kept
+above zero. If B goes, so do C and D, which contain it. Otherwise C, then D, stay only with at least 0.10 pp less CER and at most 15% more CPU time than the best kept
 so far. A gain within 0.05 pp of that limit asks for a second seed.
 
 ### SC-014-18 The notebook cannot plan beyond its budget
@@ -119,3 +120,16 @@ reserve. If fewer than 3,000 steps per run fit, planning is refused. One count o
 smoke test, every seed, Gate 3 and idle time, also across sessions; it is never lower than the drop in Colab's
 balance. The running command is killed and the GPU released when 0.5 unit is left, after a failed cell, and after
 20 minutes without a running command. A second seed is refused if its forecast does not fit in what is left.
+The repeat (SC-014-20) takes its steps from the first plan instead and has one seed.
+
+### SC-014-19 v4 must learn as fast as v3 before GPU time is spent (`eval/learning_gate.py`)
+v3, v4 and a control are trained on the same rendered lines on the CPU, for 400 steps and two seeds. The control is v4 with
+the stem normalisation of version 4.0, which collapsed. v4 passes if, for every seed, its validation loss is at most 0.15 above v3's.
+The gate counts only if the control fails it for every seed; otherwise it proves nothing and the script says so.
+Fewer than 400 steps are refused: at 100 steps the control still looks like v3.
+
+### SC-014-20 The repeat reuses run A and stops early
+B and C train with the first plan's seed, epochs and steps per epoch, so that run A stays comparable; its exported model
+is copied, not trained again. A run is stopped and the GPU released if validation CER is above 65% after epoch 3 (A had 51%).
+C starts only if Gate 3 keeps B. Each run starts only if its forecast, Gate 3 and the reserve fit in what is left of 6 units.
+There is one seed: if C is too close to call, it is not kept and the notebook says so. A run whose export was interrupted is not judged.

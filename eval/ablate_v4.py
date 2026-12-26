@@ -11,6 +11,7 @@ C also changes the auxiliary CTC loss, which belongs to self-conditioning: two o
 weighted 0.3. B against C measures both together.
 
 Runs with one seed get the same lines in the same order with the same augmentation, for the same number of steps.
+The first set (2026-12-26) had a faulty stem in B, C and D. Its repeat reuses run A and trains B, then C (SC-014-20).
 Checkpoints are chosen on half A of IAM validation, so Gate 3 is decided on half B. Short runs give a direction, not a proof.
 """
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -92,6 +94,45 @@ def plan(smoke: dict[str, dict], *, cu_per_hour: float, cu_used: float, cap: flo
     return {"epochs": EPOCHS, "steps_per_epoch": steps, "hours": round(hours, 2),
             "cu_forecast": round(hours * cu_per_hour, 2), "cu_cap": cap, "cu_used_before": cu_used,
             "cu_per_hour": cu_per_hour}
+
+
+STOP_EPOCH, STOP_CER = 3, 0.65  # run A had 51% validation CER after epoch 3, the collapsed runs 76% to 90%
+
+
+def failing(history: list[dict]) -> str:
+    """Why a run is not worth finishing, or an empty string."""
+    for row in history:
+        if row["epoch"] == STOP_EPOCH and not row["val_cer"] <= STOP_CER:  # also true for nan
+            return f"validation CER is {row['val_cer']:.1%} after epoch {STOP_EPOCH}, above {STOP_CER:.0%}: the model is not learning"
+    return ""
+
+
+def failing_run(folder: Path) -> str:
+    try:
+        return failing(json.loads((folder / "history.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError):  # not there yet, or being written
+        return ""
+
+
+def forecast(timing: dict, plan: dict, *, cu_per_hour: float) -> float:
+    """Units for one run with the steps of an earlier plan."""
+    seconds = timing["overhead_seconds"] + plan["epochs"] * (timing["val_seconds"] + plan["steps_per_epoch"] * timing["step_seconds"])
+    return seconds / 3600 * cu_per_hour
+
+
+def fits(cu: float, *, left: float) -> bool:
+    return cu + GATE3_CU <= left
+
+
+def reuse(source: Path, target: Path) -> None:
+    """Copy a finished run's exported model, so that later runs can be compared with it."""
+    names = ("reader.onnx", "history.json", "reader.json")  # reader.json last: it marks a finished run
+    missing = [n for n in names if not (source / n).is_file()]
+    if missing:
+        raise FileNotFoundError(f"{source} has no {', '.join(missing)}")
+    target.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copyfile(source / name, target / name)
 
 
 def write_json(path: Path, value) -> None:
@@ -189,10 +230,14 @@ class Budget:
                 process.kill()
             process.wait()
 
-    def run(self, command: list[str], log: Path) -> None:
-        """Run to the end; an error shows the end of the log."""
+    def run(self, command: list[str], log: Path, check: Callable[[], str] | None = None, every: float = 10.0) -> None:
+        """Run to the end; an error shows the end of the log. The command is killed once ``check`` gives a reason."""
         process = self.start(command, log)
         try:
+            while check is not None and process.poll() is None:
+                if reason := check():
+                    raise RuntimeError(reason)
+                time.sleep(every)
             code = process.wait()
         finally:
             self.kill()
@@ -220,19 +265,25 @@ def gate3(runs: dict[str, dict]) -> dict:
     # B is a correctness fix, so it stays unless the harm is clear.
     out["B"] = {**b, "keep": bool(b["cer_change_95"][0] <= 0), "needs_second_seed": False}
     best = "B"
-    for run in ("C", "D"):  # D contains C, so it is measured against the best kept so far
+    for run in ("C", "D"):  # both contain B, so they go if it goes; D contains C, so it is measured against the best so far
         if run not in runs:
             continue
         r = _change(runs[best], runs[run])
         gain = -r["cer_change"]
         fast = r["cpu_change"] <= MAX_CPU_RISE
-        close = bool(fast and abs(gain - MIN_CER_GAIN) <= CLOSE and len(r["seeds"]) < 2)
-        out[run] = {**r, "against": best, "keep": bool(fast and gain >= MIN_CER_GAIN and not close), "needs_second_seed": close}
+        close = bool(out["B"]["keep"] and fast and abs(gain - MIN_CER_GAIN) <= CLOSE and len(r["seeds"]) < 2)
+        out[run] = {**r, "against": best, "needs_second_seed": close,
+                    "keep": bool(out["B"]["keep"] and fast and gain >= MIN_CER_GAIN and not close)}
         if out[run]["keep"]:
             best = run
     out["model"] = best if out["B"]["keep"] else None
     out["final"] = not any(out[r]["needs_second_seed"] for r in ("C", "D") if r in out)
     return out
+
+
+def finished(folder: Path) -> list[Path]:
+    """Folders of exported runs. reader.json is written last, so an interrupted export is left out."""
+    return [d for d in sorted(folder.glob("[A-D]-s*")) if (d / "reader.json").is_file()]
 
 
 def read_runs(folder: Path) -> dict[str, dict]:
@@ -242,7 +293,7 @@ def read_runs(folder: Path) -> dict[str, dict]:
     from htr_pipeline.reader.ctc import ctc_best_path
 
     items = load_items("iam_val_b")
-    readers = {d.name: Reader(d) for d in sorted(folder.glob("[A-D]-s*")) if (d / "reader.onnx").is_file()}
+    readers = {d.name: Reader(d) for d in finished(folder)}
     for reader in readers.values():  # the first calls allocate memory and are slower
         list(reader.probs(items[:5]))
     texts: dict[str, list[str]] = {name: [] for name in readers}
@@ -273,11 +324,10 @@ def hard_ascii_cer(folder: Path, fonts_dir: Path) -> dict[str, float]:
 
     items = load_items("hard_ascii_val", fonts_dir)
     out = {}
-    for d in sorted(folder.glob("[A-D]-s*")):
-        if (d / "reader.onnx").is_file():
-            reader = Reader(d)
-            texts = [ctc_best_path(p, reader.chars)[0].strip() for p in reader.probs(items)]
-            out[d.name] = round(rates(edit_counts([it["raw"] for it in items], texts))[0], 5)
+    for d in finished(folder):
+        reader = Reader(d)
+        texts = [ctc_best_path(p, reader.chars)[0].strip() for p in reader.probs(items)]
+        out[d.name] = round(rates(edit_counts([it["raw"] for it in items], texts))[0], 5)
     return out
 
 
@@ -288,7 +338,7 @@ def main() -> int:
     ap.add_argument("--fonts-dir", type=Path, help="also report CER on the Hard-ASCII validation set")
     args = ap.parse_args()
     runs = read_runs(args.runs)
-    missing = {"A", "B", "C"} - set(runs)
+    missing = {"A", "B"} - set(runs)
     if missing:
         raise SystemExit(f"no exported model for run {sorted(missing)} in {args.runs}")
     result = gate3(runs)

@@ -13,7 +13,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 V4_ARCHITECTURE = "masked_conformer_ctc"
-V4_VERSION = "4.0"
+V4_VERSION = "4.1"  # 4.0 had a per-pixel LayerNorm in the ResNet stem and did not learn
 V4_TARGET_HEIGHT = 64
 V4_AUX_WEIGHT = 0.2  # for each of the two self-conditioning outputs
 STEMS = ("resnet", "convnext")
@@ -38,6 +38,33 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
 
+    class MaskedGroupNorm2d(nn.Module):
+        """GroupNorm of (B, C, H, W) whose mean and variance come from valid columns only.
+
+        Unlike ``ChannelNorm`` it keeps how strong a pixel is compared with the rest of the line. In the ResNet
+        stem that decides whether the model learns (SC-014-19).
+        """
+
+        def __init__(self, channels: int, groups: int = 8, eps: float = 1e-5) -> None:
+            super().__init__()
+            if channels % groups:
+                raise ValueError(f"{channels} channels do not divide into {groups} groups")
+            self.groups, self.eps = groups, eps
+            self.weight = nn.Parameter(torch.ones(1, channels, 1, 1))
+            self.bias = nn.Parameter(torch.zeros(1, channels, 1, 1))
+
+        def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+            channels, height, per_group = x.shape[1], x.shape[2], x.shape[1] // self.groups
+            x, valid = x.float(), valid.float()  # sums over a line do not fit in half precision
+            count = (valid.sum(dim=(1, 2, 3)) * height * per_group).clamp(min=1.0).view(-1, 1, 1)
+
+            def group_mean(values: torch.Tensor) -> torch.Tensor:
+                total = values.sum(dim=(2, 3)).reshape(-1, self.groups, per_group).sum(dim=2, keepdim=True)
+                return (total / count).expand(-1, -1, per_group).reshape(-1, channels, 1, 1)
+
+            centred = (x - group_mean(x * valid)) * valid
+            return (centred / torch.sqrt(group_mean(centred * centred) + self.eps) * self.weight + self.bias) * valid
+
     class MaskedSE(nn.Module):
         """Squeeze-and-excitation averaged over valid pixels."""
 
@@ -53,28 +80,29 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
     class MaskedResBlock(nn.Module):
         def __init__(self, in_ch: int, out_ch: int, dropout2d: float) -> None:
             super().__init__()
-            self.conv1 = nn.Conv2d(in_ch, out_ch, 3, padding=1)
-            self.norm1 = ChannelNorm(out_ch)
-            self.conv2 = nn.Conv2d(out_ch, out_ch, 3, padding=1)
-            self.norm2 = ChannelNorm(out_ch)
+            self.conv1 = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+            self.norm1 = MaskedGroupNorm2d(out_ch)
+            self.conv2 = nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False)
+            self.norm2 = MaskedGroupNorm2d(out_ch)
             self.se = MaskedSE(out_ch)
-            self.skip = nn.Conv2d(in_ch, out_ch, 1)
+            self.skip = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+            self.norm_skip = MaskedGroupNorm2d(out_ch)
             self.act = nn.GELU()
             self.drop = nn.Dropout2d(dropout2d)
 
         def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
             x = x * valid
-            out = self.drop(self.act(self.norm1(self.conv1(x)))) * valid
-            out = self.se(self.norm2(self.conv2(out)), valid)
-            return self.act(out + self.skip(x)) * valid
+            out = self.drop(self.act(self.norm1(self.conv1(x), valid)))
+            out = self.se(self.norm2(self.conv2(out), valid), valid)
+            return self.act(out + self.norm_skip(self.skip(x), valid)) * valid
 
     class MaskedStem(nn.Module):
         """(B, 1, 64, W) to (B, 128, 4, W / 4)."""
 
         def __init__(self, dropout2d: float) -> None:
             super().__init__()
-            self.conv = nn.Conv2d(1, 32, 3, padding=1)
-            self.norm = ChannelNorm(32)
+            self.conv = nn.Conv2d(1, 32, 3, padding=1, bias=False)
+            self.norm = MaskedGroupNorm2d(32)
             self.act = nn.GELU()
             self.blocks = nn.ModuleList(
                 [MaskedResBlock(a, b, dropout2d) for a, b in ((32, 64), (64, 96), (96, 128))]
@@ -90,7 +118,7 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
 
         def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
             full, half = self._widen(valid, 4), self._widen(valid, 2)
-            x = self.pool(self.act(self.norm(self.conv(x * full))) * full)
+            x = self.pool(self.act(self.norm(self.conv(x * full), full)))
             x = self.pool(self.blocks[0](x, half))
             x = self.pool_height(self.blocks[1](x, valid))
             return self.pool_height(self.blocks[2](x, valid))

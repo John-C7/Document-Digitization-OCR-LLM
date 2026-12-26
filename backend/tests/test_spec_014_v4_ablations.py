@@ -146,6 +146,10 @@ def test_SC_014_17_gate_keeps_what_helps():
 
     harmed = ablate_v4.gate3({**runs, "B": _run(1300)})
     assert not harmed["B"]["keep"] and harmed["model"] is None
+    assert not harmed["C"]["keep"] and not harmed["D"]["keep"]  # better than a collapsed B is not good
+    assert harmed["final"]
+    alone = ablate_v4.gate3({"A": _run(1000), "B": _run(1001)})
+    assert alone["B"]["keep"] and alone["model"] == "B" and "C" not in alone
 
 
 def test_SC_014_17_a_close_result_needs_a_second_seed():
@@ -203,8 +207,8 @@ def test_SC_014_18_notebook_is_valid_and_asks_for_the_numbers():
         ast.parse(source)
     assert all(c["outputs"] == [] for c in nb["cells"] if c["cell_type"] == "code")
     joined = "\n".join(code)
-    for part in ("release_on_error()", "budget.watch()", "fallback.start()", "CU_NOW = None", "CU_PER_HOUR = None", "ablate_v4.plan(", "ablate_v4.command(",
-                 "htr_v4/ablations", "runtime.unassign()", "budget.stop(", '"compare"'):
+    for part in ("release_on_error()", "budget.watch()", "fallback.start()", "CU_NOW = None", "CU_PER_HOUR = None", "ablate_v4.forecast(", "ablate_v4.command(",
+                 "htr_v4/ablations", "runtime.unassign()", "budget.stop(", '"compare"', "cap=CAP", "ablate_v4.failing"):
         assert part in joined
     setup = code[0]
     assert setup.index("fallback.cancel()") < setup.index("fallback.start()") < setup.index("assert ")  # any failure releases the GPU
@@ -298,3 +302,89 @@ def test_SC_014_16_synthetic_lines_are_rendered_once(tmp_path, monkeypatch):
     assert all(np.array_equal(a["image"], b["image"]) for a, b in zip(again, first, strict=True))
     with pytest.raises(TypeError):
         train_htr._render_once(lines(2), tmp_path)
+
+
+def test_SC_014_19_the_gate_counts_only_if_the_control_fails():
+    import learning_gate
+
+    v3, good, bad = {1: 2.29, 2: 2.50}, {1: 2.07, 2: 2.31}, {1: 2.85, 2: 2.77}
+    assert learning_gate.verdict({"v3": v3, "v4": good, "control": bad}) == "pass"
+    assert learning_gate.verdict({"v3": v3, "v4": bad, "control": bad}) == "fail"
+    assert learning_gate.verdict({"v3": v3, "v4": {1: 2.07, 2: 2.70}, "control": bad}) == "fail"  # every seed counts
+    assert learning_gate.verdict({"v3": v3, "v4": good, "control": {1: 2.85, 2: 2.55}}) == "invalid"
+    assert learning_gate.verdict({"v3": v3, "v4": {1: float("nan"), 2: 2.3}, "control": bad}) == "fail"
+    with pytest.raises(SystemExit):
+        learning_gate.parse_args(["--fonts-dir", ".", "--steps", "100"])
+
+
+def test_SC_014_19_the_control_has_the_old_normalisation(tmp_path):
+    torch = pytest.importorskip("torch")
+    import learning_gate
+
+    small = {"d_model": 32, "nhead": 4, "num_layers": 1, "dim_feedforward": 64, "dropout": 0.0, "drop_path": 0.0}
+    norms = {name: {type(m).__name__ for m in learning_gate.build(name, small).stem.modules()} for name in ("v4", "control")}
+    assert "MaskedGroupNorm2d" in norms["v4"] and "MaskedGroupNorm2d" not in norms["control"]
+    stem = learning_gate.build("control", small).stem  # as in 4.0: no norm on the shortcut, convolutions with a bias
+    assert all(isinstance(b.norm_skip.norm, torch.nn.Identity) and b.skip.bias is not None for b in stem.blocks)
+    lines = learning_gate.lines([None], 6)
+    assert [t for _, _, t in lines] == [t for _, _, t in learning_gate.lines([None], 6)]
+    before = torch.get_num_threads()
+    log = learning_gate.train("control", 1, 2, lines[:4], lines[4:], small, batch=2)
+    torch.set_num_threads(before)
+    assert log[-1]["step"] == 2 and log[-1]["val_loss"] > 0
+
+
+def test_SC_014_20_a_collapsing_run_is_stopped(tmp_path):
+    def history(*cers):
+        return [{"epoch": i, "val_cer": c} for i, c in enumerate(cers, start=1)]
+
+    assert not ablate_v4.failing(history(1.0, 0.9))  # too early to say
+    assert not ablate_v4.failing(history(0.794, 0.650, 0.509))  # run A
+    for collapsed in ((1.0, 0.9006, 0.8983), (0.9995, 0.7875, 0.7555, 0.60), (1.0, 0.93, float("nan"))):
+        assert "epoch 3" in ablate_v4.failing(history(*collapsed))
+
+    b, _, released = _budget(tmp_path)
+    with pytest.raises(RuntimeError, match="too high"):
+        b.run([sys.executable, "-c", "import time; time.sleep(60)"], tmp_path / "x.log", check=lambda: "too high", every=0.05)
+    assert b._process.poll() is not None and not released  # the notebook's error handler releases the GPU
+    b.run([sys.executable, "-c", "print(1)"], tmp_path / "x.log", check=lambda: "", every=0.05)
+
+
+def test_SC_014_20_the_steps_are_fixed_and_a_run_must_fit():
+    timing = {"step_seconds": 0.29, "val_seconds": 8.0, "overhead_seconds": 200.0}
+    first = {"epochs": 8, "steps_per_epoch": 1029}
+    cu = ablate_v4.forecast(timing, first, cu_per_hour=2.73)
+    assert cu == pytest.approx((200 + 8 * (8 + 1029 * 0.29)) / 3600 * 2.73)
+    assert ablate_v4.fits(cu, left=cu + ablate_v4.GATE3_CU)
+    assert not ablate_v4.fits(cu, left=cu + ablate_v4.GATE3_CU - 0.01)
+
+
+def test_SC_014_20_run_a_is_copied_whole_or_not_at_all(tmp_path):
+    source, target = tmp_path / "old", tmp_path / "new" / "A-s42"
+    source.mkdir()
+    (source / "reader.onnx").write_bytes(b"model")
+    with pytest.raises(FileNotFoundError):
+        ablate_v4.reuse(source, target)
+    assert not target.exists()
+    for name in ("reader.json", "history.json"):
+        (source / name).write_text("{}", encoding="utf-8")
+    ablate_v4.reuse(source, target)
+    ablate_v4.reuse(source, target)
+    assert sorted(p.name for p in target.iterdir()) == ["history.json", "reader.json", "reader.onnx"]
+
+
+def test_SC_014_20_an_interrupted_export_is_not_judged(tmp_path):
+    for name, files in (("B-s42", ("reader.onnx", "reader.json")), ("C-s42", ("reader.onnx",)), ("D-s42", ())):
+        (tmp_path / name).mkdir()
+        for file in files:
+            (tmp_path / name / file).write_bytes(b"")
+    assert [d.name for d in ablate_v4.finished(tmp_path)] == ["B-s42"]
+
+
+def test_SC_014_20_the_notebook_repeats_b_then_c():
+    nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    joined = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+    assert "CAP = 6" in joined and "ablate_v4.reuse(" in joined
+    assert "ablate_v4.plan(" not in joined and 'FIRST_DIR / "plan.json"' in joined
+    assert "needs_second_seed" in joined
+    assert joined.index('train("B")') < joined.index('["B"]["keep"]') < joined.index('train("C")')
