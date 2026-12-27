@@ -507,3 +507,40 @@ bootstrap intervals over blocks of 8 neighbouring rows. The IAM test set was not
   those 13 account for all of the extra errors. These are pictures of single lines, so it says little about whole pages.
 
 What is left to gain from voting is small; a better line reader matters more.
+
+## HTR v4.1 (`masked_conformer_ctc`) main run and local CPU benchmark (2026-12-27)
+
+- **Ablation Gate 3 (`iam_val_b`, greedy, joined punctuation):** Model B (`5.031%` CER / `21.750%` WER / `69.4 ms/line`, Hard-ASCII val `0.655%`) beat Model A (`11.822%` / `41.561%` / `78.8 ms/line`, Hard-ASCII val `9.389%`) by `−6.791 pp` CER (`95% CI: [−7.275, −6.313]`) and beat Model C (`6.578%` / `26.864%` / `85.0 ms/line`, Hard-ASCII val `1.684%`). Selected Model B.
+- **Main training run (`v4-main-B-stage2`, Colab L4, `31.17 CU` used, `budget.json: "all cells finished"`):**
+  - Stage 1 (25/25 epochs): best `val_cer` **`2.684%`** (epoch 23), best `val_wer` **`12.005%`** (epoch 25).
+  - Stage 2 (20/20 epochs, `iam_validation_a`, greedy): best `val_cer` **`2.659%`** (epochs 14 & 17), best `val_wer` **`11.740%`** (epoch 14).
+  - Exported artifacts: `reader.onnx` (`57.76 MiB`), `reader_int8.onnx` (`17.11 MiB`, `3.4×` smaller), `reader.json` (`spaced_punctuation: false`, `temperature: 1.3866`).
+
+### Local CPU benchmark (Windows AMD64, `onnxruntime 1.20.0`, IAM held-out subset `n = 100`, `4,332` chars / `796` words)
+
+| Model | Size | Decoder | CER | WER | CER norm | WER norm | CPU fwd / total (mean) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| HTR v3 FP32 (`conformer_ctc`) | 57.63 MB | greedy | 7.36% | 41.21% | 4.55% | 18.22% | 84.11 / 85.57 ms |
+| **HTR v4.1 FP32 (`masked_conformer_ctc`)** | 57.76 MB | greedy | **4.25%** | **18.97%** | **3.22%** | **12.27%** | 110.86 / 112.20 ms |
+| **HTR v4.1 INT8 (`masked_conformer_ctc`)** | **17.11 MB** | greedy | **4.25%** | **18.97%** | **3.22%** | **12.27%** | **85.01 / 86.18 ms** |
+| HTR v3 FP32 | 57.63 MB | beam10 | 7.36% | 41.21% | 4.52% | 18.35% | 96.62 ms total |
+| HTR v4.1 FP32 | 57.76 MB | beam10 | 4.27% | **18.97%** | 3.20% | 12.27% | 123.59 ms total |
+| **HTR v4.1 INT8** | **17.11 MB** | beam10 | **4.25%** | 19.10% | **3.15%** | **12.14%** | **97.04 ms total** |
+
+Paired bootstrap deltas (1,000 resamples, seed 0, negative = better):
+- `v4 FP32 − v3 FP32` (greedy): CER **`−3.14 pp [−3.83, −2.48]`**, WER **`−22.32 pp [−26.67, −17.87]`**, CER norm **`−1.34 pp [−1.82, −0.87]`**, WER norm **`−5.99 pp [−8.13, −3.89]`**.
+- `v4 INT8 − v4 FP32` (greedy): CER `−0.001 pp [−0.114, +0.097]`, WER **`0.00 pp [0.00, 0.00]`** (virtually lossless quantization at `3.4×` smaller size and `~26 ms/line` faster than FP32).
+
+### Phase 1 ROVER (`V3_DEFAULT_WEIGHTS = {"paddle": 0.5, "crnn": 0.9}`) with HTR v4.1 INT8 (IAM `n = 100`)
+
+Measured against cached `eval/cache/iam` engine hypotheses (`paddle` alone `8.98%` CER / `34.42%` WER). `V3_DEFAULT_WEIGHTS` was already optimal on dev-50 and was **not** re-tuned on held-out data.
+
+| Split | HTR v4.1 INT8 alone CER / WER (norm) | ROVER (`0.5 / 0.9`) CER / WER (norm) |
+|---|---:|---:|
+| IAM dev-50 | 2.82% / 14.21% (2.26% / 10.08%) | **2.78% / 14.46% (2.12% / 9.82%)** |
+| IAM held-out-50 | 5.76% / 23.80% (4.27% / 14.59%) | **5.62% / 22.78% (4.07% / 13.26%)** |
+| **IAM ALL-100** | 4.25% / 18.97% (3.22% / 12.27%) | **4.16% / 18.59% (3.05% / 11.50%)** |
+
+*(Legacy `DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.59}` regressed to `7.06%` CER / `25.75%` WER because Paddle outweighed v4; Phase 1's `V3_DEFAULT_WEIGHTS` fixes that for line-level models.)*
+
+- **Caveats / not run locally:** Full IAM test (`2,915` lines) and Bentham test (`1,084` lines) require Hugging Face datasets not cached offline here, and Windows had no handwriting fonts installed locally for `generate_hard_ascii_benchmark` (causing PIL's tiny default bitmap fallback: `v3: 95.25%` vs `v4: 86.11%` CER, `−9.13 pp` greedy). Tracked `models/reader.json` stays v1 uppercase for fresh clones (`scripts/download_models.py`).
