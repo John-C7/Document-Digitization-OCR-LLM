@@ -57,8 +57,7 @@ The gains do not add up, and most start from a weaker model than ours. The secon
 - Slanted copies are not used by themselves (no clear gain). With the dictionary they reached 2.66%, for five passes of the reader.
 
 ### SC-015-04 Pilot rules
-- Arms, one change each: v4 recipe; + SC-015-01 data; + text-context head; then one of 96-pixel input or Look-Again, chosen from the
-  laptop results.
+- Arms, one change each: v4 recipe; + SC-015-01 data; + text-context head; + 96-pixel input.
 - Every arm gets the same number of training lines and the same fine-tuning on real lines, because pre-training only shows its value after it.
 - Each arm trains 6 epochs, and at least 5, before a decision on accuracy. Earlier stops are only for faults: NaN, a
   loss that does not fall, or blank output.
@@ -97,9 +96,9 @@ engines and missing confidences are tested, and real scans are checked before ei
 ## Part 3: after the pilots
 
 ### SC-015-08 Later ideas, each with its own stop rule
-- Look-Again: one shared Conformer block runs several times and re-reads the 16-row image features near its own column. Claim to test: at equal
-  CPU time, a query made from the state beats the same loop fed 1D features, and the advantage goes when the query ignores the state. It needs
-  the arms plain, loop, loop + 1D, 2D with a fixed query and 2D with a state query. It enters the pilots only if the laptop tests show a gain.
+- Look-Again (one shared block runs several times and looks at the 16-row image features again): not in the pilots. The laptop tests showed no
+  gain (`docs/findings.md`). If the owner still wants it tried on real handwriting: 4 normal blocks and 2 loops against 8 plain blocks (about
+  equal CPU time), with the connection open from the start, both for 6 epochs. More arms only if it wins.
 - Paired training (CR-CTC, arXiv 2410.05101): dropped for now. In short laptop runs it lost to the same compute spent on more lines.
 - A small head that proposes edits to the reader's text: dropped below a 5% relative gain, or if it changes more than
   about 1% of correct words.
@@ -124,4 +123,8 @@ Several seeds, equal-compute and equal-parameter baselines, a paired bootstrap b
 time per line, and IAM test scored once at the end. Dataset licences are the owner's decision.
 
 ## Lessons from v4
-OPEN: filled in when the v4 run ends. So far: thirteen epochs of stage 2 kept half A between 2.66% and 2.80% CER, against v3's 2.67%.
+- The run finished normally: 25 + 20 epochs for 31.2 units.
+- Best CER on validation half A, which also picks the checkpoint: 2.66%. v3 has 2.67% on the same lines. Stage 1 alone reached 2.68%.
+- In stage 2, CER stayed between 2.66% and 2.80% for all 20 epochs while training loss fell from 0.33 to 0.22. More epochs of the same data
+  would probably not help.
+- OPEN: the comparison with v3 on validation half B, CPU time and Hard-ASCII. That comparison decides whether v4 ships.

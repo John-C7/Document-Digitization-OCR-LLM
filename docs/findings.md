@@ -571,3 +571,25 @@ chosen on one half of the lines and scored on the other.
   and the true word is in the list for 454. A tenth of the lines hold 38% of the errors.
 - **Limits:** this is the reader alone, not the whole app. Voting already uses a dictionary, so the gain inside the app may be smaller. The
   plain-words rule was added after seeing the first result, and half B has been used before. Rare names can be changed into common words.
+
+## Look-Again and paired training in small laptop tests (Spec 015, 2026-12-27)
+
+Tiny models (1.5 to 2.1M parameters), 400 steps from a shared trained start, scored on 500 lines rendered by script. No real handwriting, so
+this cannot prove or rule out a gain for the full model. Mean CER over seeds 1 to 3 (two seeds for paired training and its baseline):
+
+| | CER | Training compute |
+|---|---:|---:|
+| Plain, 5 blocks | 5.25% | 1.03 |
+| Loop, fed 1D features again | 5.84% | 1.02 |
+| Loop, looks at the image with a fixed query | 5.65% | 1.23 |
+| Loop, looks at the image with a query from its state (Look-Again) | 5.83% | 1.23 |
+| Paired training (CR-CTC) | 4.95% | 2 copies of 12 lines |
+| Same compute spent on 24 lines | 2.49% | |
+
+- **Negative: Look-Again showed no gain.** It was level with the 1D loop (+0.01 points on average, spread 0.19) and behind the plain model in all 5
+  comparisons, which are not independent. The plain model has more parameters; against one of equal size there was no clear difference.
+- **The first design hardly tested the idea:** the re-read connection starts closed and stayed almost closed. Starting it open did not help.
+- **An early lead for Look-Again was not real evidence:** one seed, trained from scratch. The setup was changed after seeing it, and the lead went.
+- **Negative: paired training lost to equal compute** on both seeds. The runs were short, and the paper's gains come from long training.
+- **CPU time at full size:** Look-Again with 4 normal blocks and 2 loops takes 1.20 times as long as 6 plain blocks, and with 4 loops 1.35 times.
+  A fair full-size opponent is a plain model with 8 blocks.
