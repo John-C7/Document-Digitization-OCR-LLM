@@ -540,3 +540,34 @@ blocks of 8 rows. Four finalists, named beforehand, were scored once on the othe
 - **Limits:** half B has been used for earlier choices, and the damaged lines are made from the same images. The held-back clean lines
   were also scored once in the earlier ROVER work. The constants belong to the v3 reader and must be fitted again for another one.
 
+
+## What the synthetic training lines contain (Spec 015, 2026-12-27)
+
+The v4 training mix draws its "English" synthetic lines as 3 to 8 random words from a list of 90. In 60,000 generated lines (35% codes, the rest
+half document templates, half word lists) there are 1,618 different words. Only 30% of the 3,576 words in validation half B are among them.
+The lines are drawn in 18 fonts. They teach dates, prices and codes, but almost no vocabulary, spelling or word order. Whether better
+synthetic lines help is not known yet; Spec 015 tests it first.
+
+## A dictionary check on the reader's own alternatives (Spec 015, 2026-12-27)
+
+v3 reader alone on the 488 lines of validation half B. The 20 best readings of a line are scored by the reader. Each plain word that is not in
+an English word list (197,000 words, from Tesseract's English data) then costs a fixed penalty, and the best total wins. The penalty was
+chosen on one half of the lines and scored on the other.
+
+| | CER | WER | Change in CER [95% interval] |
+|---|---:|---:|---:|
+| Reader as it is | 3.34% | 14.27% | |
+| Read again in five slanted copies, no dictionary | 3.27% | 13.97% | -0.07 [-0.19, +0.05] |
+| Dictionary, one reading, every run of letters | 2.82% | 11.55% | -0.52 [-0.63, -0.40] |
+| **Dictionary, one reading, plain words only** | **2.87%** | 11.76% | **-0.47 [-0.58, -0.36]** |
+| Dictionary, candidates and scores from five slanted copies | 2.66% | 11.12% | -0.68 [-0.82, -0.52] |
+
+- **"Plain words only" is the version to build.** It leaves codes, capitals and words touching digits alone. 104 lines got better and 20 worse.
+  On 104 code, price and date lines, CER stayed at 0.53%; penalising every run of letters raised it to between 0.65% and 1.01%.
+  Damaged lines went from 5.69% to about 5.1% (179 lines) and print from 2.72% to about 2.3% (92 lines).
+- **Cost:** a median of 47 ms per line on a busy laptop, in Python. Five copies also need five passes of the reader.
+- **Negative: reading again in slanted copies does not help by itself**, on all lines or only on the least sure ones.
+- **Room left:** the best of the 20 readings, if it could always be found, has 1.75% CER. Of 485 wrong words, 290 are not English words,
+  and the true word is in the list for 454. A tenth of the lines hold 38% of the errors.
+- **Limits:** this is the reader alone, not the whole app. Voting already uses a dictionary, so the gain inside the app may be smaller. The
+  plain-words rule was added after seeing the first result, and half B has been used before. Rare names can be changed into common words.
