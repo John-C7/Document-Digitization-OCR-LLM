@@ -507,3 +507,36 @@ bootstrap intervals over blocks of 8 neighbouring rows. The IAM test set was not
   those 13 account for all of the extra errors. These are pictures of single lines, so it says little about whole pages.
 
 What is left to gain from voting is small; a better line reader matters more.
+
+## Adaptive ROVER: four designs (Spec 015, 2026-12-27)
+
+Mixed validation lines, v3 reader: clean (488 lines of half B), damaged (366 of them blurred, noisy, faded or low resolution),
+print (196 rendered lines) and codes (200 rendered codes, prices and dates in handwriting-like fonts). Damaged, print and codes are made by
+script, so they show robustness, not accuracy on real scans. Designs were fitted and chosen on 616 lines by cross-validation over
+blocks of 8 rows. Four finalists, named beforehand, were scored once on the other 634. "Mean" is the plain mean of the four groups.
+
+| CER on the 634 held-back lines | Mean | Clean | Damaged | Print | Codes | Voting ms per line |
+|---|---:|---:|---:|---:|---:|---:|
+| ROVER, defaults | 3.18% | 3.30% | 6.05% | 2.07% | 1.32% | not timed |
+| Word-level trust, CRNN + PP-OCRv6 | 2.63% | 3.05% | 5.52% | 1.49% | 0.46% | 2.3 |
+| Word-level trust, four engines | 2.50% | 3.02% | 5.79% | 0.73% | 0.46% | 4.3 |
+| Reader-checked, CRNN + PP-OCRv6 | 2.59% | 3.01% | 5.19% | 1.63% | 0.53% | 23.4 |
+| **Reader-checked, plus Tesseract** | **2.33%** | 2.99% | 5.22% | 0.53% | 0.59% | 47.6 |
+
+- **All four beat the default.** Mean change: -0.55 [-0.84, -0.33], -0.68 [-0.99, -0.42], -0.59 [-0.87, -0.34] and
+  -0.85 [-1.14, -0.60], in the order of the table. No group got worse. On clean lines alone, the two reader-checked intervals just include zero
+  (-0.29 [-0.55, +0.01] and -0.31 [-0.60, +0.02]).
+- **Between finalists:** reader-checked voting with Tesseract beats two-engine word-level trust (mean -0.30 [-0.47, -0.13], mostly on print). Its
+  lead over the four-engine version is not clear (-0.17 [-0.37, +0.03]), nor is that of the two-engine reader-checked version (-0.04 [-0.16, +0.09]).
+- **Word-level trust** scores each candidate word with a small logistic model: which engines wrote it, their confidence, how well each
+  engine agrees with the others on the rest of the line, dictionary and digits. Today's choice stays unless another is clearly ahead.
+- **Reader-checked voting** also asks the CTC reader how likely each candidate word is, given the image. Without that term, the gain on
+  codes was lost (tuning lines). A small gate gives printed lines to Tesseract. Tesseract's own reading time is not in the table.
+- **Negative: one weight per engine for the whole line** (from image cues, confidence and agreement) fixed print but made codes worse:
+  mean 2.81% against 3.11% on the tuning lines, codes 1.72% against 1.12%.
+- **Negative: learning reliability from agreement alone** (EM in the style of Dawid-Skene, per line) gave no gain: 3.12% with two engines, 3.16% with three.
+  The per-page version was planned but no result was reported.
+- **`adaptive_weights` does nothing with v3's default weights:** CRNN is already above its cap, and the other two weights it changes are zero.
+- **Limits:** half B has been used for earlier choices, and the damaged lines are made from the same images. The held-back clean lines
+  were also scored once in the earlier ROVER work. The constants belong to the v3 reader and must be fitted again for another one.
+
