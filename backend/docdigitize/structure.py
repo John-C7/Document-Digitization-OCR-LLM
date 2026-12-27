@@ -10,7 +10,7 @@ import copy
 import math
 import statistics
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from .model import Box, Line
 
@@ -911,7 +911,7 @@ def apply_reading_order_override(
         raise ValueError(f"Missing region IDs in reading order override: {missing}")
 
     old_index_by_id = {entry.region_id: entry.index for entry in structure.reading_order}
-    timestamp = datetime.now(timezone.utc).isoformat()
+    timestamp = datetime.now(UTC).isoformat()
 
     new_regions: list[Region] = []
     new_reading_order: list[ReadingOrderEntry] = []
