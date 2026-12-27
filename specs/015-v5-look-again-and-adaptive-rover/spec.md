@@ -7,7 +7,7 @@ Status: draft (no code, no GPU use; sections marked OPEN wait for a measurement)
 v4 changed the network and is level with v3 so far. Published results point the same way: for a reader of this size, what it has seen
 matters more than its layers. Our synthetic training lines are a weak spot that costs nothing to see: English lines are random draws from
 90 words in 18 fonts, and only 30% of the words in validation half B occur anywhere in 60,000 of them. v5 therefore puts data and
-language first. The Look-Again design becomes an optional pilot.
+language first. The Look-Again design is no longer a planned pilot.
 
 ROVER has its own limit: its engine weights are fixed, although the best engine for clean handwriting is not the best one for a printed
 or damaged line.
