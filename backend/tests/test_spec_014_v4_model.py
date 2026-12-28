@@ -284,3 +284,165 @@ def test_SC_014_15_the_reader_handles_one_and_two_inputs():
     assert new.feed["key_padding_mask"] is mask
     with pytest.raises(ValueError, match="padding"):
         run_model(old, x, mask)
+
+
+def test_SC_014_24_cpu_auto_prefers_int8_with_safe_fallbacks(tmp_path, monkeypatch):
+    from htr_pipeline import reader as reader_mod
+
+    fp32 = tmp_path / "reader.onnx"
+    int8 = tmp_path / "reader_int8.onnx"
+    meta_path = tmp_path / "reader.json"
+    fp32.write_bytes(b"fp32-weights")
+    int8.write_bytes(b"int8-weights")
+    meta_path.write_text(
+        json.dumps({"chars": ["a", "b"], "int8_model": "reader_int8.onnx", "architecture": "masked_conformer_ctc"}),
+        encoding="utf-8",
+    )
+
+    loaded: list[tuple[str, list[str]]] = []
+
+    class FakeSession:
+        def __init__(self, path, providers):
+            loaded.append((path, list(providers)))
+            self._providers = list(providers)
+
+        def get_providers(self):
+            return self._providers
+
+    monkeypatch.setenv("HTR_MODELS_DIR", str(tmp_path))
+    monkeypatch.delenv("DOCDIGITIZE_READER_PRECISION", raising=False)
+    monkeypatch.setattr(reader_mod.ort, "InferenceSession", FakeSession)
+    reader_mod._load_bundle_for_providers.cache_clear()
+
+    # CPU + auto -> INT8
+    meta_cpu = reader_mod._load_model_meta(use_gpu=False)
+    assert Path(loaded[-1][0]) == int8
+    assert meta_cpu["loaded_model_file"] == "reader_int8.onnx"
+    assert reader_mod.model_sha256(use_gpu=False) == reader_mod.model_sha256(int8)
+
+    # DOCDIGITIZE_READER_PRECISION=fp32 -> FP32
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "fp32")
+    reader_mod._load_bundle_for_providers.cache_clear()
+    meta_fp32 = reader_mod._load_model_meta(use_gpu=False)
+    assert Path(loaded[-1][0]) == fp32
+    assert meta_fp32["loaded_model_file"] == "reader.onnx"
+    assert reader_mod.model_sha256(use_gpu=False) == reader_mod.model_sha256(fp32)
+
+    # Invalid precision falls back to auto (INT8 on CPU)
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "bf16")
+    reader_mod._load_bundle_for_providers.cache_clear()
+    assert reader_mod._load_model_meta(use_gpu=False)["loaded_model_file"] == "reader_int8.onnx"
+
+    # GPU + auto -> FP32; GPU + int8 -> INT8
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "auto")
+    reader_mod._load_bundle_for_providers.cache_clear()
+    _, meta_gpu_auto = reader_mod._load_bundle_for_providers(("CUDAExecutionProvider", "CPUExecutionProvider"))
+    assert meta_gpu_auto["loaded_model_file"] == "reader.onnx"
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "int8")
+    _, meta_gpu_int8 = reader_mod._load_bundle_for_providers(("CUDAExecutionProvider", "CPUExecutionProvider"))
+    assert meta_gpu_int8["loaded_model_file"] == "reader_int8.onnx"
+
+    # Missing int8 file falls back to FP32
+    int8.unlink()
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "auto")
+    reader_mod._load_bundle_for_providers.cache_clear()
+    assert reader_mod._load_model_meta(use_gpu=False)["loaded_model_file"] == "reader.onnx"
+
+    # Path traversal in int8_model is ignored
+    escape = tmp_path.parent / "evil_int8.onnx"
+    escape.write_bytes(b"evil")
+    try:
+        meta_path.write_text(
+            json.dumps({"chars": ["a", "b"], "int8_model": "../evil_int8.onnx"}),
+            encoding="utf-8",
+        )
+        reader_mod._load_bundle_for_providers.cache_clear()
+        assert reader_mod._load_model_meta(use_gpu=False)["loaded_model_file"] == "reader.onnx"
+    finally:
+        escape.unlink(missing_ok=True)
+        reader_mod._load_bundle_for_providers.cache_clear()
+
+
+def test_SC_014_24_crnn_engine_reports_loaded_int8_model(tmp_path, monkeypatch):
+    from docdigitize.engines.crnn import CRNNEngine
+    from htr_pipeline import reader as reader_mod
+
+    (tmp_path / "reader.onnx").write_bytes(b"fp32-weights")
+    int8 = tmp_path / "reader_int8.onnx"
+    int8.write_bytes(b"int8-weights")
+    (tmp_path / "reader.json").write_text(
+        json.dumps({"chars": ["a", "b", " "], "int8_model": "reader_int8.onnx",
+                    "architecture": "masked_conformer_ctc", "version": "4.1", "granularity": "line"}),
+        encoding="utf-8",
+    )
+
+    class FakeSession:
+        def __init__(self, path, providers):
+            self._path = path
+            self._providers = list(providers)
+
+        def get_providers(self):
+            return self._providers
+
+    monkeypatch.setenv("HTR_MODELS_DIR", str(tmp_path))
+    monkeypatch.delenv("DOCDIGITIZE_READER_PRECISION", raising=False)
+    monkeypatch.setattr(reader_mod.ort, "InferenceSession", FakeSession)
+    reader_mod._load_bundle_for_providers.cache_clear()
+    try:
+        engine = CRNNEngine(use_gpu=False)
+        engine._load()
+        assert engine.model.startswith("reader_int8.onnx (")
+        assert engine.vocab_summary()["model_file"] == "reader_int8.onnx"
+        assert engine.model_hash == reader_mod.model_sha256(int8)
+    finally:
+        reader_mod._load_bundle_for_providers.cache_clear()
+
+
+def test_SC_014_24_score_reader_uses_sibling_int8_by_default_and_respects_precision(tmp_path, monkeypatch):
+    eval_dir = str(REPO / "eval")
+    if eval_dir not in sys.path:
+        sys.path.insert(0, eval_dir)
+    import onnxruntime as ort
+    import score_reader
+
+    model_dir = tmp_path / "model_a"
+    other_dir = tmp_path / "model_b"
+    model_dir.mkdir()
+    other_dir.mkdir()
+    fp32 = model_dir / "reader.onnx"
+    int8 = model_dir / "reader_int8.onnx"
+    fp32.write_bytes(b"fp32-a")
+    int8.write_bytes(b"int8-a")
+    (model_dir / "reader.json").write_text(
+        json.dumps({"chars": ["a", "b", " "], "int8_model": "reader_int8.onnx", "version": "4.1"}),
+        encoding="utf-8",
+    )
+    other_int8 = other_dir / "reader_int8.onnx"
+    other_int8.write_bytes(b"int8-b")
+
+    loaded: list[str] = []
+
+    class FakeSession:
+        def __init__(self, path, providers):
+            loaded.append(path)
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+    monkeypatch.setenv("HTR_MODELS_DIR", str(other_dir))
+    monkeypatch.delenv("DOCDIGITIZE_READER_PRECISION", raising=False)
+
+    # Default / auto picks sibling reader_int8.onnx
+    assert score_reader.Reader(model_dir).path == int8
+    assert Path(loaded[-1]) == int8
+
+    # Explicit precision="fp32" and env DOCDIGITIZE_READER_PRECISION=fp32 pick reader.onnx
+    assert score_reader.Reader(model_dir, precision="fp32").path == fp32
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "fp32")
+    assert score_reader.Reader(model_dir).path == fp32
+    # Explicit precision overrides env var
+    assert score_reader.Reader(model_dir, precision="int8").path == int8
+
+    # Missing sibling reader_int8.onnx falls back to reader.onnx even when HTR_MODELS_DIR has one
+    int8.unlink()
+    monkeypatch.delenv("DOCDIGITIZE_READER_PRECISION", raising=False)
+    assert score_reader.Reader(model_dir).path == fp32
+    assert score_reader.Reader(model_dir, precision="int8").path == fp32

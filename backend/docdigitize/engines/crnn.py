@@ -230,8 +230,16 @@ class CRNNEngine(Engine):
         else:
             self.temperature = None
 
+        loaded_file = str(self._meta.get("loaded_model_file") or "reader.onnx")
         sha_fn = getattr(reader_mod, "model_sha256", None)
-        self.model_hash = sha_fn() if callable(sha_fn) else None
+        if callable(sha_fn):
+            try:
+                sha_params = inspect.signature(sha_fn).parameters
+            except (TypeError, ValueError):
+                sha_params = {}
+            self.model_hash = sha_fn(use_gpu=self.use_gpu) if "use_gpu" in sha_params else sha_fn()
+        else:
+            self.model_hash = None
         if not self.model_hash:
             model_path_fn = getattr(reader_mod, "model_path", None)
             if callable(model_path_fn):
@@ -239,7 +247,7 @@ class CRNNEngine(Engine):
 
                 digest = hashlib.sha256()
                 hashed_any = False
-                for fname in ("reader.onnx", "reader.json"):
+                for fname in (loaded_file, "reader.json"):
                     try:
                         fpath = Path(model_path_fn(fname))
                         if fpath.is_file():
@@ -270,11 +278,11 @@ class CRNNEngine(Engine):
         case_tag = "mixed-case" if self.case_aware else "upper-only"
         if self.model_hash:
             self.model = (
-                f"reader.onnx ({self.architecture}, {symbol_count} symbols, {case_tag}, "
+                f"{loaded_file} ({self.architecture}, {symbol_count} symbols, {case_tag}, "
                 f"sha256:{self.model_hash[:8]})"
             )
         else:
-            self.model = f"reader.onnx ({self.architecture}, {symbol_count} symbols, {case_tag})"
+            self.model = f"{loaded_file} ({self.architecture}, {symbol_count} symbols, {case_tag})"
 
     def _ensure_prefix_tree(self):
         if self._tree is not None:
@@ -306,6 +314,7 @@ class CRNNEngine(Engine):
             "input_height": self.input_height,
             "granularity": self.granularity,
             "temperature": self.temperature,
+            "model_file": str(self._meta.get("loaded_model_file") or "reader.onnx"),
             "has_lowercase": any(c.islower() for c in self._chars),
             "has_uppercase": any(c.isupper() for c in self._chars),
             "has_digits": any(c.isdigit() for c in self._chars),

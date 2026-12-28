@@ -151,3 +151,13 @@ On half B of IAM validation, greedy, joined punctuation, all three must hold: th
 CPU time per line rises by at most 25%, and Hard-ASCII validation CER rises by at most 0.5 pp. The interval resamples
 blocks of 8 neighbouring rows. v3 chose its checkpoint on both halves, which favours v3 slightly, and trained on 2.9 million lines against v4's
 2.2 million: a "no" does not show that v4 is worse at equal training. The test sets are read once, after this decision.
+
+### SC-014-24 CPU inference uses `int8_model` by default when present (`htr_pipeline/reader`, `engines/crnn.py`)
+
+When `reader.json` names an `"int8_model"` file (such as `"reader_int8.onnx"`) that exists beside `reader.json` (or in the model search path),
+CPU-only execution (`providers == ("CPUExecutionProvider",)`) with `DOCDIGITIZE_READER_PRECISION` unset or `"auto"` loads that INT8 model instead of `reader.onnx`.
+- Setting `DOCDIGITIZE_READER_PRECISION="fp32"` forces `reader.onnx`; setting `"int8"` prefers `int8_model` and falls back to `reader.onnx` if missing.
+- GPU provider tuples always load `reader.onnx` in `"auto"` mode.
+- Missing, invalid, or path-traversing `int8_model` entries fall back to `reader.onnx`.
+- Invalid `DOCDIGITIZE_READER_PRECISION` values fall back to `"auto"`.
+- `CRNNEngine` reports the actually loaded filename and its SHA-256 in `engine.model` and `vocab_summary()["model_file"]`.

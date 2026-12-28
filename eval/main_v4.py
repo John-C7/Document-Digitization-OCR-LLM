@@ -96,6 +96,9 @@ def compare(old: Path, new: Path, fonts_dir: Path) -> dict:
 
     readers = {"old": Reader(old), "new": Reader(new)}
     report: dict = {"decoder": "greedy", "view": "joined", "sha256": {n: r.sha for n, r in readers.items()}}
+    model_files = {n: r.path.name for n, r in readers.items() if hasattr(r, "path")}
+    if model_files:
+        report["model_file"] = model_files
     counts: dict[str, dict] = {}
     ids: dict[str, list[str]] = {}
     speed: dict[str, dict] = {}

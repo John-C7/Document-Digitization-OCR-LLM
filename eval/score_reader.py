@@ -78,11 +78,19 @@ def load_items(name: str, fonts_dir: Path | None = None) -> list[dict]:
 
 
 class Reader:
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, *, precision: str | None = None) -> None:
         import onnxruntime as ort
 
-        self.path = folder / "reader.onnx"
-        self.meta = json.loads((folder / "reader.json").read_text(encoding="utf-8"))
+        from htr_pipeline.reader import _resolve_reader_precision, _safe_int8_name
+
+        meta_path = folder / "reader.json"
+        self.meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        resolved_precision = _resolve_reader_precision(precision)
+        int8_name = _safe_int8_name(self.meta) if resolved_precision in ("auto", "int8") else None
+        if int8_name is not None and (folder / int8_name).is_file():
+            self.path = folder / int8_name
+        else:
+            self.path = folder / "reader.onnx"
         self.chars = self.meta["chars"]
         self.height = int(self.meta.get("input_height") or 48)
         major = int(str(self.meta.get("version") or "0").split(".")[0])
@@ -108,9 +116,10 @@ def main() -> int:
     ap.add_argument("--model-dir", type=Path, default=ROOT / "models")
     ap.add_argument("--fonts-dir", type=Path)
     ap.add_argument("--beam", type=int, default=10)
+    ap.add_argument("--precision", choices=("auto", "int8", "fp32"), default=None)
     args = ap.parse_args()
 
-    reader = Reader(args.model_dir)
+    reader = Reader(args.model_dir, precision=args.precision)
     items = load_items(args.set, args.fonts_dir)
     greedy, beam = [], []
     t0 = time.perf_counter()
@@ -121,7 +130,8 @@ def main() -> int:
             print(f"\r{k}/{len(items)}", end="", file=sys.stderr)
     refs = [it["raw"] for it in items]
     report = {
-        "set": args.set, "lines": len(items), "model_sha256": reader.sha, "beam_width": args.beam,
+        "set": args.set, "lines": len(items), "model_file": reader.path.name,
+        "model_sha256": reader.sha, "beam_width": args.beam,
         "ms_per_line": round((time.perf_counter() - t0) * 1000 / max(1, len(items)), 1),
         "greedy": score_views(refs, greedy, hyp_spaced=reader.spaced),
         "beam": score_views(refs, beam, hyp_spaced=reader.spaced),

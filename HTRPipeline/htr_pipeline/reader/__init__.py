@@ -39,7 +39,68 @@ _GPU_PROVIDERS = (
     'DmlExecutionProvider',
     'ROCMExecutionProvider',
 )
+_VALID_PRECISIONS = ('auto', 'int8', 'fp32')
 _MAX_TRANSFORM_WIDTH = 2048
+
+
+def _resolve_reader_precision(precision: Optional[str] = None) -> str:
+    """Resolve reader precision policy from explicit argument or DOCDIGITIZE_READER_PRECISION."""
+    raw = precision if precision is not None else os.environ.get('DOCDIGITIZE_READER_PRECISION', 'auto')
+    normalized = str(raw or 'auto').strip().lower()
+    if normalized in _VALID_PRECISIONS:
+        return normalized
+    return 'auto'
+
+
+def _safe_int8_name(meta: dict) -> Optional[str]:
+    raw = meta.get('int8_model')
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if not name:
+        return None
+    candidate = Path(name)
+    if candidate.is_absolute() or '..' in candidate.parts:
+        return None
+    return name
+
+
+def _resolve_reader_model_path(
+    providers: tuple[str, ...],
+    meta: dict,
+    meta_path: Path,
+    precision: Optional[str] = None,
+) -> Path:
+    """Choose the ONNX model file to load for the given providers, metadata, and precision policy."""
+    resolved_precision = _resolve_reader_precision(precision)
+    use_int8 = (
+        resolved_precision == 'int8'
+        or (resolved_precision == 'auto' and providers == ('CPUExecutionProvider',))
+    )
+    if use_int8:
+        int8_name = _safe_int8_name(meta)
+        if int8_name is not None:
+            sibling = meta_path.parent / int8_name
+            if sibling.is_file():
+                return sibling
+            try:
+                located = Path(model_path(int8_name))
+                if located.is_file():
+                    return located
+            except FileNotFoundError:
+                pass
+    sibling_fp32 = meta_path.parent / 'reader.onnx'
+    if sibling_fp32.is_file():
+        return sibling_fp32
+    return Path(model_path('reader.onnx'))
+
+
+def _read_reader_meta(meta_path: Path) -> dict:
+    with open(meta_path, encoding='utf-8') as f:
+        meta = json.load(f)
+    if not isinstance(meta, dict):
+        return {'chars': list(meta)}
+    return dict(meta)
 
 
 def _select_providers(use_gpu: Optional[bool] = None) -> list[str]:
@@ -62,10 +123,24 @@ def _select_providers(use_gpu: Optional[bool] = None) -> list[str]:
     return selected
 
 
-def model_sha256(path: Optional[Union[str, Path]] = None) -> Optional[str]:
+def model_sha256(
+    path: Optional[Union[str, Path]] = None,
+    *,
+    use_gpu: Optional[bool] = None,
+    precision: Optional[str] = None,
+) -> Optional[str]:
     """Return SHA-256 hex digest of a model file, or None if unavailable."""
     try:
-        target = Path(path) if path is not None else Path(model_path('reader.onnx'))
+        if path is not None:
+            target = Path(path)
+        else:
+            try:
+                meta_path = Path(model_path('reader.json'))
+                meta = _read_reader_meta(meta_path)
+                providers = tuple(_select_providers(use_gpu=use_gpu))
+                target = _resolve_reader_model_path(providers, meta, meta_path, precision=precision)
+            except Exception:
+                target = Path(model_path('reader.onnx'))
         if not target.is_file():
             return None
         digest = hashlib.sha256()
@@ -77,33 +152,43 @@ def model_sha256(path: Optional[Union[str, Path]] = None) -> Optional[str]:
         return None
 
 
-@lru_cache(maxsize=2)
-def _load_bundle_for_providers(providers: tuple[str, ...]):
-    """Load ONNX session and full reader.json metadata once per resolved provider tuple."""
-    ort_session = ort.InferenceSession(str(model_path('reader.onnx')),
-                                       providers=list(providers))
-    with open(model_path('reader.json'), encoding='utf-8') as f:
-        meta = json.load(f)
-    if not isinstance(meta, dict):
-        meta = {'chars': list(meta)}
+@lru_cache(maxsize=4)
+def _load_bundle_cached(providers: tuple[str, ...], resolved_precision: str):
+    """Load ONNX session and full reader.json metadata once per provider/precision pair."""
+    meta_path = Path(model_path('reader.json'))
+    meta = _read_reader_meta(meta_path)
+    resolved_model_path = _resolve_reader_model_path(
+        providers, meta, meta_path, precision=resolved_precision
+    )
+    meta['loaded_model_file'] = resolved_model_path.name
+    meta['loaded_model_path'] = str(resolved_model_path)
+    ort_session = ort.InferenceSession(str(resolved_model_path), providers=list(providers))
     return ort_session, meta
 
 
-def _load_model_for_providers(providers: tuple[str, ...]):
+def _load_bundle_for_providers(providers: tuple[str, ...], precision: Optional[str] = None):
+    """Load ONNX session and full reader.json metadata once per resolved provider tuple and precision."""
+    return _load_bundle_cached(providers, _resolve_reader_precision(precision))
+
+
+_load_bundle_for_providers.cache_clear = _load_bundle_cached.cache_clear  # type: ignore[attr-defined]
+
+
+def _load_model_for_providers(providers: tuple[str, ...], precision: Optional[str] = None):
     """Loads model and character list once per resolved provider tuple."""
-    ort_session, meta = _load_bundle_for_providers(providers)
+    ort_session, meta = _load_bundle_for_providers(providers, precision=precision)
     return ort_session, meta['chars']
 
 
-def _load_model_meta(use_gpu: Optional[bool] = None) -> dict:
+def _load_model_meta(use_gpu: Optional[bool] = None, precision: Optional[str] = None) -> dict:
     """Return full reader.json metadata dict (chars, architecture, version, case_aware, ...)."""
-    _, meta = _load_bundle_for_providers(tuple(_select_providers(use_gpu=use_gpu)))
+    _, meta = _load_bundle_for_providers(tuple(_select_providers(use_gpu=use_gpu)), precision=precision)
     return dict(meta)
 
 
-def _load_model(use_gpu: Optional[bool] = None):
+def _load_model(use_gpu: Optional[bool] = None, precision: Optional[str] = None):
     """Loads model and model metadata on first use (not at import, so the package imports without weights)."""
-    return _load_model_for_providers(tuple(_select_providers(use_gpu=use_gpu)))
+    return _load_model_for_providers(tuple(_select_providers(use_gpu=use_gpu)), precision=precision)
 
 
 def transform(img: np.ndarray, target_height: int = 48) -> np.ndarray:

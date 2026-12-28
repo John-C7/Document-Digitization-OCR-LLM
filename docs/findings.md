@@ -507,3 +507,76 @@ bootstrap intervals over blocks of 8 neighbouring rows. The IAM test set was not
   those 13 account for all of the extra errors. These are pictures of single lines, so it says little about whole pages.
 
 What is left to gain from voting is small; a better line reader matters more.
+
+## HTR v4.1 (`masked_conformer_ctc`) main run and local CPU benchmark (2026-12-27)
+
+- **Ablation Gate 3 (`iam_val_b`, greedy, joined punctuation):** Model B (`5.031%` CER / `21.750%` WER / `69.4 ms/line`, Hard-ASCII val `0.655%`) beat Model A (`11.822%` / `41.561%` / `78.8 ms/line`, Hard-ASCII val `9.389%`) by `−6.791 pp` CER (`95% CI: [−7.275, −6.313]`) and beat Model C (`6.578%` / `26.864%` / `85.0 ms/line`, Hard-ASCII val `1.684%`). Selected Model B.
+- **Main training run (`v4-main-B-stage2`, Colab L4, `31.17 CU` used, `budget.json: "all cells finished"`):**
+  - Stage 1 (25/25 epochs): best `val_cer` **`2.684%`** (epoch 23), best `val_wer` **`12.005%`** (epoch 25).
+  - Stage 2 (20/20 epochs, `iam_validation_a`, greedy): best `val_cer` **`2.659%`** (epochs 14 & 17), best `val_wer` **`11.740%`** (epoch 14).
+  - Exported artifacts: `reader.onnx` (`57.76 MiB`), `reader_int8.onnx` (`17.11 MiB`, `3.4×` smaller), `reader.json` (`spaced_punctuation: false`, `temperature: 1.3866`).
+
+### Local CPU benchmark (Windows AMD64, `onnxruntime 1.20.0`, IAM held-out subset `n = 100`, `4,332` chars / `796` words)
+
+| Model | Size | Decoder | CER | WER | CER norm | WER norm | CPU fwd / total (mean) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| HTR v3 FP32 (`conformer_ctc`) | 57.63 MB | greedy | 7.36% | 41.21% | 4.55% | 18.22% | 84.11 / 85.57 ms |
+| **HTR v4.1 FP32 (`masked_conformer_ctc`)** | 57.76 MB | greedy | **4.25%** | **18.97%** | **3.22%** | **12.27%** | 110.86 / 112.20 ms |
+| **HTR v4.1 INT8 (`masked_conformer_ctc`)** | **17.11 MB** | greedy | **4.25%** | **18.97%** | **3.22%** | **12.27%** | **85.01 / 86.18 ms** |
+| HTR v3 FP32 | 57.63 MB | beam10 | 7.36% | 41.21% | 4.52% | 18.35% | 96.62 ms total |
+| HTR v4.1 FP32 | 57.76 MB | beam10 | 4.27% | **18.97%** | 3.20% | 12.27% | 123.59 ms total |
+| **HTR v4.1 INT8** | **17.11 MB** | beam10 | **4.25%** | 19.10% | **3.15%** | **12.14%** | **97.04 ms total** |
+
+Paired bootstrap deltas (1,000 resamples, seed 0, negative = better):
+- `v4 FP32 − v3 FP32` (greedy): CER **`−3.14 pp [−3.83, −2.48]`**, WER **`−22.32 pp [−26.67, −17.87]`**, CER norm **`−1.34 pp [−1.82, −0.87]`**, WER norm **`−5.99 pp [−8.13, −3.89]`**.
+- `v4 INT8 − v4 FP32` (greedy): CER `−0.001 pp [−0.114, +0.097]`, WER **`0.00 pp [0.00, 0.00]`** (virtually lossless quantization at `3.4×` smaller size and `~26 ms/line` faster than FP32).
+
+### Phase 1 ROVER (`V3_DEFAULT_WEIGHTS = {"paddle": 0.5, "crnn": 0.9}`) with HTR v4.1 INT8 (IAM `n = 100`)
+
+Measured against cached `eval/cache/iam` engine hypotheses (`paddle` alone `8.98%` CER / `34.42%` WER). `V3_DEFAULT_WEIGHTS` was already optimal on dev-50 and was **not** re-tuned on held-out data.
+
+| Split | HTR v4.1 INT8 alone CER / WER (norm) | ROVER (`0.5 / 0.9`) CER / WER (norm) |
+|---|---:|---:|
+| IAM dev-50 | 2.82% / 14.21% (2.26% / 10.08%) | **2.78% / 14.46% (2.12% / 9.82%)** |
+| IAM held-out-50 | 5.76% / 23.80% (4.27% / 14.59%) | **5.62% / 22.78% (4.07% / 13.26%)** |
+| **IAM ALL-100** | 4.25% / 18.97% (3.22% / 12.27%) | **4.16% / 18.59% (3.05% / 11.50%)** |
+
+*(Legacy `DEFAULT_WEIGHTS = {"paddle": 1.0, "crnn": 0.59}` regressed to `7.06%` CER / `25.75%` WER because Paddle outweighed v4; Phase 1's `V3_DEFAULT_WEIGHTS` fixes that for line-level models.)*
+
+- **Caveats / not run locally:** Bentham test (`1,084` lines) requires Hugging Face `datasets` (not installed in `backend/.venv`), and KenLM Gate 1 corpus tuning (`eval/tune_lm.py`) remains separate/deferred. Tracked `models/reader.json` stays v1 uppercase for fresh clones (`scripts/download_models.py`).
+
+### Formal `SC-014-23` replacement decision (`eval/main_v4.py compare`, 18 real OFL fonts)
+
+Greedy decoding, joined punctuation, interleaved line-by-line timing on Windows AMD64 CPU (`onnxruntime 1.30.0`), 95% block-bootstrap CI over blocks of 8 rows. Fonts downloaded from the exact 18 OFL/Apache URLs in `notebooks/train_htr_v4_main_l4_colab.ipynb` (each verified in Pillow).
+
+| Comparison | `iam_val_b` (488) old → new CER / WER | `iam_val_b` CER Δ 95% CI | `iam_val_b` median ms/line | `hard_ascii_val` (200) old → new CER / WER | `hard_ascii_val` median ms/line | `replace_v3` |
+|---|---:|---:|---:|---:|---:|---|
+| **v4.1 INT8 (`auto`, default) vs v3 FP32** | `3.341% / 14.320%` → **`3.035% / 13.351%`** | **`[−0.546, −0.070] pp`** | `120.0` → **`109.1`** (`−9.1%`) | `0.218% / 1.552%` → **`0.218% / 1.552%`** | `40.3` → **`35.2`** | **`true`** |
+| v4.1 FP32 (`fp32`) vs v3 FP32 | `3.341% / 14.320%` → `3.030% / 13.297%` | `[−0.542, −0.084] pp` | `116.7` → `134.4` (`+15.2%`) | `0.218% / 1.552%` → `0.218% / 1.552%` | `39.4` → `44.8` | **`true`** |
+
+All three `SC-014-23` checks passed for both artifacts (`cer_clearly_lower: true`, `fast_enough: true`, `hard_ascii_kept: true`).
+
+### Full held-out test benchmarks (`eval/score_reader.py`, run once after `SC-014-23` passed)
+
+Full `Teklia/IAM-line` test (`2,915` lines; `121,923` joined chars / `22,239` joined words; `125,615` spaced chars / `25,931` spaced words) and `hard_ascii` (`200` lines, 18 real OFL fonts, `3,260` joined chars / `451` words). Note: `eval/score_reader.py` reports combined greedy + beam10 inference time per line.
+
+| Suite / View / Decoder | v3 FP32 (`1cdc7229`) CER / WER (norm) | v4.1 INT8 (`29f8e474`) CER / WER (norm) | Paired Δ CER (95% CI, pp) | Paired Δ WER (95% CI, pp) |
+|---|---:|---:|---:|---:|
+| **`iam_test` (2,915), joined, greedy** | `4.82% / 17.89%` (`4.26% / 15.51%`) | **`4.24% / 15.98%` (`3.59% / 13.14%`)** | **`−0.584 [−0.755, −0.425]`** | **`−1.907 [−2.422, −1.378]`** |
+| `iam_test` (2,915), spaced, greedy | `4.90% / 16.60%` (`4.30% / 15.81%`) | **`4.30% / 14.94%` (`3.67% / 13.92%`)** | `−0.591 [−0.762, −0.430]` | `−1.662 [−2.169, −1.143]` |
+| `iam_test` (2,915), joined, beam10 | `4.78% / 17.77%` (`4.22% / 15.36%`) | **`4.26% / 16.03%` (`3.60% / 13.14%`)** | `−0.522 [−0.682, −0.371]` | `−1.736 [−2.238, −1.222]` |
+| `iam_test` (2,915), spaced, beam10 | `4.83% / 16.35%` (`4.24% / 15.61%`) | **`4.32% / 14.95%` (`3.67% / 13.90%`)** | `−0.517 [−0.677, −0.366]` | `−1.404 [−1.897, −0.900]` |
+| `iam_test` excl. subset (2,815), joined, greedy | `4.812% / 17.796%` | **`4.251% / 15.997%`** | `−0.560 [−0.734, −0.401]` | `−1.798 [−2.326, −1.259]` |
+| `iam_test` excl. subset (2,815), spaced, beam10 | `4.825% / 16.278%` | **`4.329% / 14.979%`** | `−0.495 [−0.655, −0.343]` | `−1.299 [−1.801, −0.793]` |
+| **`hard_ascii` (200), joined, greedy / beam10** | **`0.21% / 1.55%`** (`0.21% / 0.83%`) | `0.34% / 2.22%` (`0.28% / 1.11%`) | — | — |
+
+Throughput (`eval/score_reader.py` greedy + beam10): `iam_test` **`101.9 ms/line`** (v4.1 INT8) vs `102.6 ms/line` (v3 FP32); `hard_ascii` **`28.1 ms/line`** vs `37.4 ms/line`. v3 FP32 beam10 spaced reproduces the published baseline (`4.83% / 16.35%` vs `4.84% / 16.37%`).
+
+### Negative result: tight width-bucketed masked batching on CPU INT8
+
+Tested right-padded masked batching (`key_padding_mask`, fill `0.5`, `max_pad_ratio ∈ {1.10, 1.20, 1.35}`, `max_batch ∈ {2, 4, 8}`) on `reader_int8.onnx` (`onnxruntime 1.30.0`, CPU) using `iam_val_b` (5×10 lines, 4 interleaved rounds) and `data/sample_2.png` (11-line page, 6 interleaved rounds) — never `iam_test`:
+
+- **`iam_val_b` (5×10 lines):** baseline `batch_size=1` **`79.33 ms/line`**; **all 9 bucketed configs were slower**, ranging from `85.64 ms/line` (`−7.94%`, `r1.10_b2`) to `109.05 ms/line` (`−37.45%`, `r1.35_b8`).
+- **`sample_2` (11 lines):** baseline `batch_size=1` **`82.53 ms/line`**; **all 9 bucketed configs were slower**, ranging from `87.56 ms/line` (`−6.10%`, `r1.35_b2`) to `101.99 ms/line` (`−23.57%`, `r1.20_b8`).
+- **Dynamic-INT8 batch drift:** Unlike FP32 (`max_abs_diff < 1e-4`), dynamic INT8 quantization computes activation scale/zero-point across the whole batch tensor, yielding `max_abs_diff` **`0.302–0.999`** (and `1` greedy text change on 5 of the 9 configs on `iam_val_b`).
+- **Decision:** Kept `CRNNEngine._read_lines_batched` unchanged (exact-shape batching only). Do not enable masked width-bucketed batching for CPU dynamic INT8.
