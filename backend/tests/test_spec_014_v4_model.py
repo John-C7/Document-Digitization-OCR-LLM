@@ -396,3 +396,53 @@ def test_SC_014_24_crnn_engine_reports_loaded_int8_model(tmp_path, monkeypatch):
         assert engine.model_hash == reader_mod.model_sha256(int8)
     finally:
         reader_mod._load_bundle_for_providers.cache_clear()
+
+
+def test_SC_014_24_score_reader_uses_sibling_int8_by_default_and_respects_precision(tmp_path, monkeypatch):
+    eval_dir = str(REPO / "eval")
+    if eval_dir not in sys.path:
+        sys.path.insert(0, eval_dir)
+    import onnxruntime as ort
+    import score_reader
+
+    model_dir = tmp_path / "model_a"
+    other_dir = tmp_path / "model_b"
+    model_dir.mkdir()
+    other_dir.mkdir()
+    fp32 = model_dir / "reader.onnx"
+    int8 = model_dir / "reader_int8.onnx"
+    fp32.write_bytes(b"fp32-a")
+    int8.write_bytes(b"int8-a")
+    (model_dir / "reader.json").write_text(
+        json.dumps({"chars": ["a", "b", " "], "int8_model": "reader_int8.onnx", "version": "4.1"}),
+        encoding="utf-8",
+    )
+    other_int8 = other_dir / "reader_int8.onnx"
+    other_int8.write_bytes(b"int8-b")
+
+    loaded: list[str] = []
+
+    class FakeSession:
+        def __init__(self, path, providers):
+            loaded.append(path)
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+    monkeypatch.setenv("HTR_MODELS_DIR", str(other_dir))
+    monkeypatch.delenv("DOCDIGITIZE_READER_PRECISION", raising=False)
+
+    # Default / auto picks sibling reader_int8.onnx
+    assert score_reader.Reader(model_dir).path == int8
+    assert Path(loaded[-1]) == int8
+
+    # Explicit precision="fp32" and env DOCDIGITIZE_READER_PRECISION=fp32 pick reader.onnx
+    assert score_reader.Reader(model_dir, precision="fp32").path == fp32
+    monkeypatch.setenv("DOCDIGITIZE_READER_PRECISION", "fp32")
+    assert score_reader.Reader(model_dir).path == fp32
+    # Explicit precision overrides env var
+    assert score_reader.Reader(model_dir, precision="int8").path == int8
+
+    # Missing sibling reader_int8.onnx falls back to reader.onnx even when HTR_MODELS_DIR has one
+    int8.unlink()
+    monkeypatch.delenv("DOCDIGITIZE_READER_PRECISION", raising=False)
+    assert score_reader.Reader(model_dir).path == fp32
+    assert score_reader.Reader(model_dir, precision="int8").path == fp32
