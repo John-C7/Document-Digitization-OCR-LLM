@@ -99,18 +99,11 @@ _POSSESSIVE_TRIGGERS = frozenset({
 })
 _DETERMINERS = frozenset({"a", "an", "the", "this", "that", "these", "those", "my", "his", "her", "our", "your", "their", "its", "some", "any", "every", "each"})
 _COMMON_BIGRAMS = frozenset({
-    ("get", "his"), ("get", "her"), ("so", "his"), ("so", "her"),
-    ("his", "average"), ("her", "average"), ("keep", "moving"), ("kept", "moving"),
-    ("of", "gravity"), ("gravity", "inertia"), ("a", "bus"), ("the", "bus"),
-    ("bus", "brakes"), ("is", "evolved"), ("was", "released"), ("were", "released"),
+    ("get", "his"), ("get", "her"), ("kept", "moving"), ("keep", "moving"),
     ("ease", "of"), ("due", "to"), ("based", "on"), ("focus", "on"),
     ("in", "the"), ("of", "the"), ("to", "the"), ("on", "the"), ("at", "the"),
     ("by", "the"), ("for", "the"), ("with", "the"), ("from", "the"), ("and", "the"),
     ("in", "a"), ("of", "a"), ("as", "a"), ("is", "a"), ("was", "a"), ("with", "a"),
-    ("and", "ease"), ("style", "and"), ("web", "development"), ("modern", "applications"),
-    ("significant", "performance"), ("performance", "improvements"), ("regular", "updates"),
-    ("complete", "rewrite"), ("component", "based"), ("declarative", "programming"),
-    ("passengers", "lurch"), ("lurch", "forward"), ("brakes", "suddenly"),
 })
 
 
@@ -462,10 +455,9 @@ def correct_lines_dictionary(
                 if cand_low == low:
                     continue
                 # Guard line-initial / sentence-initial TitleCase names (e.g. "Hevery" -> "Every")
-                # in scope="all" unless the edit is a low-distance visual slip (< 0.75).
+                # unless the edit is a low-distance visual slip (< 0.75).
                 if (
-                    eff_scope == "all"
-                    and len(core) >= 4
+                    len(core) >= 4
                     and core[0].isupper()
                     and core[1:].islower()
                     and vdist >= 0.75

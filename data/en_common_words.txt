@@ -1,4 +1,5 @@
-# Common English base vocabulary (frequency-ordered tiers: one word per line).
+# Common English base vocabulary: function words first, then hand-picked topic groups, one word per
+# line. The order is an approximate priority, not measured corpus frequency.
 # Inflections (-s, -es, -ed, -ing, -er, -est, -ly, -ies, -ied) are expanded at load time.
 the
 be

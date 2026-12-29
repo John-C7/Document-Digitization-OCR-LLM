@@ -1,13 +1,14 @@
 """Tests for Spec 016: Digitized PDF, ruling-blind line rescue, table cell OCR, coherence fix & dictionary post-processing."""
 from __future__ import annotations
 
+import copy
+
 import cv2
 import numpy as np
 import pypdfium2 as pdfium
-from fastapi.testclient import TestClient
+import pytest
 
-from docdigitize import coherence, export, imaging, layout, lexicon_post, pipeline, runs, tables
-from docdigitize.api import app
+from docdigitize import coherence, export, imaging, layout, lexicon_post, pipeline, review, runs, tables
 from docdigitize.model import ConsensusLine, Hypothesis, Line, Token, Word
 
 
@@ -258,13 +259,105 @@ def test_SC_016_03_bordered_table_cell_ocr_and_preservation(monkeypatch):
         bypass_cache=True,
     )
     res = pipeline.run_page(0, img, opts)
-    # Table-overlapping raw line id=1 was filtered out of prose lines.
-    assert len(res.lines) == 2
+    # The raw line across the table is gone; each cell is a line of its own, between header and footer.
+    assert len(res.lines) == 2 + 6
+    assert [ln.text for ln in res.lines][1:7] == ["cell"] * 6
+    assert res.lines[0].box[1] < 120 and res.lines[-1].box[1] == 400
+    ids = [ln.id for ln in res.lines]
+    assert len(set(ids)) == len(ids)
+    cells = res.tables[0]["cells"]
+    assert [c["line_ids"] for c in cells] == [[i] for i in ids[1:7]]
+    by_id = {ln.id: ln for ln in res.lines}
+    for c in cells:  # line and word boxes are page coordinates inside the cell
+        for box in (by_id[c["line_ids"][0]].box, by_id[c["line_ids"][0]].words[0].box):
+            assert c["box"][0] <= box[0] < box[2] <= c["box"][2] and c["box"][1] <= box[1] < box[3] <= c["box"][3]
+
+    # A review decision on a cell's word reaches the table and every export.
+    run = runs.build("abcdef012346", "t.png", "upload", None, opts, [copy.deepcopy(res)], 0.1, None)
+    review.apply(run, [{"page": 0, "line": ids[2], "word": 0, "action": "edit", "text": "fixed"}])
+    assert run["pages"][0]["tables"][0]["cells"][1]["text"] == "fixed"
+    assert "| cell | fixed | cell |" in export.to_markdown(run)
+    assert "fixed" in export.to_alto(run)
+
+    # Losing every engine in the cells fails the page instead of returning an empty table.
+    def broken(prep, lines, **_kw):
+        if prep.gray.shape[0] < 130:
+            raise RuntimeError("engine down")
+        return FakeEng.read(fake_crnn, prep, lines)
+
+    monkeypatch.setattr(fake_crnn, "read", broken, raising=False)
+    with pytest.raises(RuntimeError, match="engine down"):
+        pipeline.run_page(0, img, opts)
     assert len(res.tables) == 1
     assert res.tables[0]["rows"] == 2 and res.tables[0]["cols"] == 3
     assert all(c["text"] == "cell" for c in res.tables[0]["cells"])
     assert res.tables[0]["reading_order"] == 1
     assert tables.inset_cell_box((60, 150, 260, 230), w, h) == (70, 156, 250, 224)
+
+
+def test_SC_016_03_multi_line_cells_split_into_rows():
+    """Readers take one line at a time, so a cell with two text rows gives two crops; i-dots do not."""
+    cell = np.full((120, 400), 255, dtype=np.uint8)
+    cv2.putText(cell, "first jig row", (10, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 2)
+    assert len(tables.cell_text_rows(cell < 128)) == 1
+    cv2.putText(cell, "second row", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 2)
+    rows = tables.cell_text_rows(cell < 128)
+    assert len(rows) == 2 and rows[0][1] <= rows[1][0]
+    ink = (cell < 128).any(axis=1)
+    assert not any(ink[y] for y in range(120) if not any(a <= y < b for a, b in rows))
+    assert tables.cell_text_rows(np.zeros((30, 30), dtype=bool)) == []
+
+
+@pytest.mark.parametrize("rule", [200, 170, 120])
+def test_SC_016_03_squared_paper_is_not_a_table(rule):
+    """Writing on graph paper crosses the grid; reading it square by square would destroy the page."""
+    img = np.full((1400, 1000), 250, dtype=np.uint8)
+    for y in range(40, 1400, 50):
+        cv2.line(img, (0, y), (1000, y), rule, 1)
+    for x in range(20, 1000, 50):
+        cv2.line(img, (x, 0), (x, 1400), rule, 1)
+    for i in range(12):
+        cv2.putText(img, f"handwritten words on line {i}", (110, 130 + i * 100), cv2.FONT_HERSHEY_SCRIPT_SIMPLEX, 1.3, 30, 2)
+    assert tables.detect_bordered_tables(img) == []
+
+    grid = np.full((700, 1000), 250, dtype=np.uint8)  # a real 6 x 5 table with the same rules stays
+    for y in range(40, 641, 100):
+        cv2.line(grid, (50, y), (950, y), rule, 2)
+    for x in range(50, 951, 180):
+        cv2.line(grid, (x, 40), (x, 640), rule, 2)
+    for r in range(6):
+        for c in range(5):
+            cv2.putText(grid, f"cell {r}{c}", (62 + c * 180, 105 + r * 100), cv2.FONT_HERSHEY_SCRIPT_SIMPLEX, 1.3, 30, 2)
+    found = tables.detect_bordered_tables(grid)
+    assert [(t.rows, t.cols) for t in found] == [(6, 5)]
+
+
+def _table_run(cells, rows, cols):
+    return {"version": "3", "source": {"name": "n.jpg"}, "engines_used": [], "summary": {"mean_conf": 0.9},
+            "review": None, "correction": None,
+            "pages": [{"index": 0, "width": 1000, "height": 1000, "lines": [], "tables": [
+                {"id": "t", "box": [0, 0, 500, 500], "rows": rows, "cols": cols, "kind": "bordered", "cells": cells}]}]}
+
+
+def test_SC_016_01_digitized_pdf_survives_tables_taller_than_a_page():
+    """A row, or rows joined by a span, taller than the page is written as text instead of failing."""
+    def cell(r, c, text, rs=1):
+        return {"row": r, "col": c, "text": text, "row_span": rs, "col_span": 1}
+
+    tall = _extract_pdf_text(export.to_digitized_pdf(_table_run([cell(0, 0, "word " * 4000 + "END"), cell(0, 1, "side")], 1, 2)))
+    assert "END" in tall and "side" in tall
+    spanned = [cell(0, 0, "group", 60)] + [cell(r, 1, f"row{r}") for r in range(60)]
+    text = _extract_pdf_text(export.to_digitized_pdf(_table_run(spanned, 60, 2)))
+    assert "group" in text and "row59" in text
+    long = _extract_pdf_text(export.to_digitized_pdf(_table_run([cell(r, 0, f"row{r}") for r in range(90)], 90, 1)))
+    assert "row89" in long  # an ordinary long table still breaks across pages
+
+
+def test_SC_016_01_digitized_pdf_characters_and_headings():
+    assert export._pdf_text("5 \u20ac caf\u00e9 \u03c0", None) == "5 \u20ac caf\u00e9 ?"
+    assert export._pdf_text("a \u03c0", frozenset({97, 0x3C0})) == "a \u03c0"
+    for text, heading in (("1.2. Angular JS", True), ("3. Results", True), ("3 apples were left", False), ("10 m/s is fast", False)):
+        assert export._is_heading_line({}, text, {}) is heading, text
 
 
 def test_SC_016_04_coherence_score_scale_and_technical_protection():
@@ -371,7 +464,7 @@ def test_SC_016_05_dictionary_postprocess_uncertain_and_all_modes():
     )
     assert out_rare[0].words[1].text == "his"
 
-    # Line-initial TitleCase surname (e.g. "Hevery") is preserved in scope="all" when visual_dist >= 0.75.
+    # Line-initial TitleCase surname (e.g. "Hevery") is preserved in both scopes when visual_dist >= 0.75.
     name_words = [
         Word(text="Hevery", conf=0.72, votes={}, support=[], flagged=True),
         Word(text="wrote", conf=0.99, votes={}, support=[]),
@@ -386,5 +479,6 @@ def test_SC_016_05_dictionary_postprocess_uncertain_and_all_modes():
         text="Hevery wrote this",
         conf=0.90,
     )
-    out_name, edits_name = lexicon_post.correct_lines_dictionary([name_line], scope="all")
-    assert out_name[0].words[0].text == "Hevery", f"Line-initial name was mutated: {edits_name}"
+    for scope in ("all", "uncertain"):
+        out_name, edits_name = lexicon_post.correct_lines_dictionary([name_line], scope=scope)
+        assert out_name[0].words[0].text == "Hevery", f"{scope}: line-initial name was mutated: {edits_name}"

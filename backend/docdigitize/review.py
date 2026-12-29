@@ -15,6 +15,7 @@ from __future__ import annotations
 import difflib
 import time
 
+from . import tables
 from .errors import InputError
 from .rover import align
 
@@ -137,6 +138,9 @@ def refresh(run: dict) -> dict:
         corr["words"] = {str(p["index"]): suggested_words(run, p) for p in run["pages"]
                          if str(p["index"]) in corr.get("pages", {})}
     run["final"] = {str(p["index"]): final_words(run, p) for p in run["pages"]}
+    for p in run["pages"]:
+        if p.get("tables"):
+            tables.sync_cells_with_lines(p["tables"], p["lines"], final_lines(run, p))
     if run.get("review"):
         run["review"]["summary"] = summary(run)
     return run

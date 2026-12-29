@@ -41,6 +41,7 @@ from .jobs import Cancelled
 from .layout import (
     DetectionReport,
     ProjectionFallbackDetector,
+    _axis_quad,
     group_lines,
     is_single_line_strip,
     rescue_missing_lines,
@@ -421,7 +422,7 @@ def _coherence_cache_key(
         model_id=opts.coherence_backend,
         preset="coherence",
         mode=f"{opts.coherence_lambda}:{opts.coherence_lock_threshold}:{opts.coherence_min_delta}",
-        prompt_version="coherence-v1",
+        prompt_version="coherence-v2",
     )
 
 
@@ -499,19 +500,26 @@ def _read_bordered_table_cells(
     lex: frozenset[str],
     writer_lex: frozenset[str],
     cancel_check: Callable[[], None],
-) -> None:
-    """Run active OCR engines + ROVER on each non-empty bordered table cell crop."""
+    *,
+    first_line_id: int = 0,
+    flag_below: float = 0.6,
+) -> list[list[ConsensusLine]]:
+    """Run active OCR engines + ROVER on every text row of each non-empty bordered table cell.
+
+    Fills `cell.text` / `cell.conf` / `cell.line_ids` and returns, per table, one ConsensusLine per
+    text row, so review, metrics and every line-based export see the table's words too.
+    """
+    out: list[list[ConsensusLine]] = [[] for _ in bordered_tables]
     if not bordered_tables or not wanted:
-        return
+        return out
     gray_src = prep.normalized if prep.normalized is not None and prep.normalized.size > 0 else prep.gray
-    enh_src = prep.enhanced if prep.enhanced is not None and prep.enhanced.size > 0 else gray_src
     col_src = prep.color if prep.color is not None and prep.color.size > 0 else gray_src
     h, w = gray_src.shape[:2]
     page_bg = float(np.percentile(gray_src, 90)) if gray_src.size else 255.0
 
-    # Collect non-blank cells across all bordered tables.
-    items: list[tuple[tables.TableCell, np.ndarray, np.ndarray, np.ndarray]] = []
-    for tbl in bordered_tables:
+    # One item per text row: (table index, cell, page box of the ink, page origin of the crop, gray, colour).
+    items: list[tuple[int, tables.TableCell, tuple[int, int, int, int], tuple[int, int], np.ndarray, np.ndarray]] = []
+    for ti, tbl in enumerate(bordered_tables):
         for cell in tbl.cells:
             if cell.manual_edit:
                 continue
@@ -522,26 +530,25 @@ def _read_bordered_table_cells(
                 cell.text = ""
                 cell.conf = 1.0
                 continue
-            ys_i, xs_i = np.where(ink_mask)
-            ch_c, cw_c = cell_gray.shape[:2]
-            ty0 = max(0, int(ys_i.min()) - 2)
-            ty1 = min(ch_c, int(ys_i.max()) + 3)
-            tx0 = max(0, int(xs_i.min()) - 2)
-            tx1 = min(cw_c, int(xs_i.max()) + 3)
-            cell_gray_t = cell_gray[ty0:ty1, tx0:tx1]
-            cell_col_t = col_src[iy0 + ty0 : iy0 + ty1, ix0 + tx0 : ix0 + tx1]
-            pad_x = max(18, (ty1 - ty0) // 3)
-            pad_y = max(10, (ty1 - ty0) // 5)
-            p_gray = _pad_cell_crop(cell_gray_t, pad_x, pad_y)
-            p_col = _pad_cell_crop(cell_col_t, pad_x, pad_y)
-            # Use clean normalized grayscale for cell OCR so CLAHE noise doesn't confuse narrow digits.
-            items.append((cell, p_gray, p_gray, p_col))
+            cw_c = cell_gray.shape[1]
+            for ty0, ty1 in tables.cell_text_rows(ink_mask):
+                xs_i = np.flatnonzero(ink_mask[ty0:ty1].any(axis=0))
+                tx0 = max(0, int(xs_i[0]) - 2)
+                tx1 = min(cw_c, int(xs_i[-1]) + 3)
+                pad_x = max(18, (ty1 - ty0) // 3)
+                pad_y = max(10, (ty1 - ty0) // 5)
+                # Use clean normalized grayscale for cell OCR so CLAHE noise doesn't confuse narrow digits.
+                p_gray = _pad_cell_crop(cell_gray[ty0:ty1, tx0:tx1], pad_x, pad_y)
+                p_col = _pad_cell_crop(col_src[iy0 + ty0 : iy0 + ty1, ix0 + tx0 : ix0 + tx1], pad_x, pad_y)
+                page_box = (ix0 + tx0, iy0 + ty0, ix0 + tx1, iy0 + ty1)
+                items.append((ti, cell, page_box, (page_box[0] - pad_x, page_box[1] - pad_y), p_gray, p_col))
 
     if not items:
-        return
+        return out
 
     per_cell_hyps: list[dict[str, Hypothesis]] = [{} for _ in items]
     case_aware: dict[str, bool] = {}
+    failure: Exception | None = None
 
     for name in wanted:
         cancel_check()
@@ -553,7 +560,7 @@ def _read_bordered_table_cells(
             if name == "paddle" and getattr(eng, "_rec", None) is not None:
                 from .engines.textnorm import detokenize_tokens
 
-                crops = [it[3] for it in items]
+                crops = [it[5] for it in items]
                 with eng._lock:
                     rec_results = list(eng._rec.predict(crops))
                 for ci, r in enumerate(rec_results):
@@ -565,7 +572,7 @@ def _read_bordered_table_cells(
                         name, Hypothesis(name, " ".join(t.text for t in tokens), sc, tokens)
                     )
             else:
-                for ci, (_cell, p_gray, p_enh, p_col) in enumerate(items):
+                for ci, (_ti, _cell, _box, _origin, p_gray, p_col) in enumerate(items):
                     cancel_check()
                     ch, cw = p_gray.shape[:2]
                     quad = [[0.0, 0.0], [float(cw), 0.0], [float(cw), float(ch)], [0.0, float(ch)]]
@@ -574,8 +581,8 @@ def _read_bordered_table_cells(
                         color=p_col,
                         gray=p_gray,
                         normalized=p_gray,
-                        enhanced=p_enh,
-                        binary=p_enh,
+                        enhanced=p_gray,
+                        binary=p_gray,
                     )
                     c_line = Line(
                         id=ci,
@@ -589,9 +596,16 @@ def _read_bordered_table_cells(
         except Cancelled:
             raise
         except Exception as ex:
+            failure = ex
             log.warning("bordered table cell OCR failed for engine %s: %s", name, ex)
 
-    for ci, (cell, _pg, _pe, _pc) in enumerate(items):
+    # The table's own lines were taken out of the page, so losing every engine here would silently
+    # lose the text: fail the page, as a failed line read does.
+    if failure is not None and not any(per_cell_hyps):
+        raise failure
+
+    rows_of: dict[int, list[ConsensusLine]] = {}
+    for ci, (ti, cell, box, origin, _pg, _pc) in enumerate(items):
         hyps_map = per_cell_hyps[ci]
         if not hyps_map:
             continue
@@ -600,11 +614,32 @@ def _read_bordered_table_cells(
             eff_weights,
             case_aware,
             lex,
+            flag_below=flag_below,
             writer_lexicon=writer_lex,
         )
-        text = " ".join(wd.text for wd in words).strip()
-        cell.text = text
-        cell.conf = round(sum(wd.conf for wd in words) / len(words), 3) if words else None
+        for wd in words:
+            if wd.box is not None:  # crop coordinates -> page coordinates, inside the row
+                bx0, by0, bx1, by1 = wd.box
+                wd.box = (
+                    min(box[2], max(box[0], bx0 + origin[0])), min(box[3], max(box[1], by0 + origin[1])),
+                    min(box[2], max(box[0], bx1 + origin[0])), min(box[3], max(box[1], by1 + origin[1])),
+                )
+        row = ConsensusLine(
+            id=first_line_id + ci,
+            box=box,
+            quad=_axis_quad(box),
+            hypotheses=hyps_map,
+            words=words,
+            text=" ".join(wd.text for wd in words),
+            conf=round(sum(wd.conf for wd in words) / len(words), 3) if words else 0.0,
+        )
+        out[ti].append(row)
+        rows_of.setdefault(id(cell), []).append(row)
+        cell.line_ids.append(row.id)
+        cell.text = "\n".join(r.text for r in rows_of[id(cell)] if r.text)
+        confs = [wd.conf for r in rows_of[id(cell)] for wd in r.words]
+        cell.conf = round(sum(confs) / len(confs), 3) if confs else None
+    return out
 
 
 def run_page(
@@ -1239,8 +1274,9 @@ def run_page(
         t_tbl = time.perf_counter()
         progress("tables", "start", {"page": index})
         with _profile_stage(profiler, "tables"):
+            cell_rows: list[list[ConsensusLine]] = []
             if bordered_tables:
-                _read_bordered_table_cells(
+                cell_rows = _read_bordered_table_cells(
                     prep,
                     bordered_tables,
                     wanted,
@@ -1248,6 +1284,8 @@ def run_page(
                     lexicon(),
                     writer_lex_now,
                     _check,
+                    first_line_id=max((ln.id for ln in result_lines), default=-1) + 1,
+                    flag_below=opts.flag_below,
                 )
             _check()
             merged_tables: list[tables.Table] = list(bordered_tables)
@@ -1266,6 +1304,14 @@ def run_page(
                     before_count = sum(1 for ln in result_lines if ln.box[1] < tbl.box[1])
                     tbl.reading_order = before_count
                 page_tables = [tables.table_to_dict(tbl) for tbl in reindexed]
+            # The cells' text rows join the page's lines where their table sits.
+            prose = list(result_lines)
+            for tbl, rows in sorted(zip(bordered_tables, cell_rows), key=lambda tr: -tr[0].box[1]):
+                at = sum(1 for ln in prose if ln.box[1] < tbl.box[1])
+                result_lines[at:at] = rows
+            if any(cell_rows) and any(ln.reading_order is not None for ln in prose):
+                for ro_idx, ln in enumerate(result_lines):
+                    ln.reading_order = ro_idx
         timings["tables"] = (time.perf_counter() - t_tbl) * 1000
         progress("tables", "done", {"page": index, "ms": round(timings["tables"]), "tables": len(page_tables)})
 

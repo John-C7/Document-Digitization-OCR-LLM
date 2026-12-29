@@ -460,7 +460,96 @@ def detect_bordered_tables(gray: np.ndarray) -> list[Table]:
             )
         )
 
-    return _reindex_tables(tables)
+    return _reindex_tables([t for t in tables if not _writing_ignores_grid(img, t)])
+
+
+def _writing_ignores_grid(gray: np.ndarray, table: Table) -> bool:
+    """True for squared (graph) paper: the writing runs across the vertical dividers, not between them.
+
+    Counts, over the dividers with ink next to them, how many a stroke crosses. Rows beside a
+    horizontal rule are skipped, since the rule itself crosses every divider. On faint paper the
+    dividers under the writing go undetected; what is left is a mass of blank squares.
+    """
+    if len(table.cells) < 12:
+        return False
+    bg = float(np.percentile(gray, 90))
+    tx0, ty0, tx1, ty1 = table.box
+    rules = gray[ty0:ty1, tx0:tx1]
+    row_median = np.median(rules, axis=1)
+    rule_rows = cv2.dilate((row_median < bg - 12.0).astype(np.uint8).reshape(-1, 1), np.ones((7, 1), np.uint8)).ravel() > 0
+    if len(table.cells) >= 100:
+        aspect = float(np.median([(c.box[2] - c.box[0]) / max(1, c.box[3] - c.box[1]) for c in table.cells]))
+        if 0.7 <= aspect <= 1.4:
+            blank = 0
+            for cell in table.cells:
+                ix0, iy0, ix1, iy1 = inset_cell_box(cell.box, gray.shape[1], gray.shape[0])
+                blank += float((gray[iy0:iy1, ix0:ix1] < bg - 60.0).mean()) <= 0.002
+            if blank >= 0.8 * len(table.cells):
+                return True
+    used = crossed = 0
+    for cell in table.cells:
+        x0, y0, x1, y1 = cell.box
+        if x1 >= tx1 - 2 or x1 - x0 < 14:  # outer border, or no room beside the divider
+            continue
+        band = gray[y0:y1, max(0, x1 - 7) : x1 + 8].astype(np.float32)
+        if band.shape[1] < 15:
+            continue
+        # A stroke is darker than the divider it crosses, or, on dark rules, than half the paper.
+        dark = band < min(bg - 60.0, bg * 0.62)
+        dark[rule_rows[y0 - ty0 : y1 - ty0]] = False
+        left, right = dark[:, 1:4].any(axis=1), dark[:, 11:14].any(axis=1)
+        if not (left.any() or right.any()):
+            continue
+        used += 1
+        near_right = cv2.dilate(right.astype(np.uint8).reshape(-1, 1), np.ones((5, 1), np.uint8)).ravel() > 0
+        crossed += bool((left & near_right).any())
+    return used >= 8 and crossed >= 0.5 * used
+
+
+def cell_text_rows(ink: np.ndarray) -> list[tuple[int, int]]:
+    """Split a cell's ink mask into text rows `(y0, y1)`, top to bottom.
+
+    The readers take one line at a time. Rows part where the ink thins out; a band much shorter than
+    the tallest one (an i-dot, a descender) joins its nearest neighbour.
+    """
+    h = ink.shape[0]
+    prof = ink.sum(axis=1).astype(np.float64)
+    if not prof.any():
+        return []
+    on = prof > 0.08 * float(np.percentile(prof[prof > 0], 90))
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], on.astype(np.int8), [0]])))
+    bands = [[int(a), int(b)] for a, b in zip(edges[::2], edges[1::2])]
+    tallest = max(b - a for a, b in bands)
+    while len(bands) > 1:
+        i = min(range(len(bands)), key=lambda k: bands[k][1] - bands[k][0])
+        if bands[i][1] - bands[i][0] >= max(8, 0.5 * tallest):
+            break
+        above = bands[i][0] - bands[i - 1][1] if i > 0 else h + 1
+        below = bands[i + 1][0] - bands[i][1] if i + 1 < len(bands) else h + 1
+        j = i - 1 if above <= below else i
+        bands[j : j + 2] = [[bands[j][0], bands[j + 1][1]]]
+    out: list[tuple[int, int]] = []
+    for i, (a, b) in enumerate(bands):
+        lo = 0 if i == 0 else (bands[i - 1][1] + a) // 2
+        hi = h if i + 1 == len(bands) else (b + bands[i + 1][0] + 1) // 2
+        own = lo + np.flatnonzero(prof[lo:hi])  # descenders and dots below the threshold included
+        out.append((max(lo, int(own[0]) - 2), min(hi, int(own[-1]) + 3)))
+    return out
+
+
+def sync_cells_with_lines(page_tables: list[dict], lines: list[dict], final_line_texts: list[str]) -> None:
+    """Give each cell whose text comes from whole lines the final (reviewed) text of those lines."""
+    by_id = {ln.get("id"): (_as_box(ln.get("box")), txt) for ln, txt in zip(lines, final_line_texts)}
+    for tbl in page_tables:
+        for cell in tbl.get("cells") or []:
+            ids = cell.get("line_ids") or []
+            cbox = _as_box(cell.get("box"))
+            if not ids or cbox is None or cell.get("manual_edit") or any(i not in by_id for i in ids):
+                continue
+            boxes = [by_id[i][0] for i in ids]
+            # A line wider than the cell (a borderless row) holds other cells' words as well.
+            if all(b and b[0] >= cbox[0] and b[1] >= cbox[1] and b[2] <= cbox[2] and b[3] <= cbox[3] for b in boxes):
+                cell["text"] = "\n".join(by_id[i][1] for i in ids if by_id[i][1])
 
 
 def _extract_item_box(item: Any) -> Box | None:
@@ -963,7 +1052,7 @@ def table_to_csv(table: Table) -> str:
 
 def _escape_md_cell(text: str) -> str:
     collapsed = re.sub(r"[\r\n]+", " ", text).strip()
-    return collapsed.replace("|", r"\|")
+    return collapsed.replace("\\", r"\\").replace("|", r"\|")
 
 
 def table_to_markdown(table: Table) -> str:

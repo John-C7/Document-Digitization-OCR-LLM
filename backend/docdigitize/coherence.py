@@ -175,9 +175,6 @@ def is_protected_technical_token(token: str) -> bool:
         return True
     if len(core) == 1 and core.isalpha() and core.casefold() not in ("a", "i"):
         return True
-    if "_" in core or ("-" in core and len(core) >= 3 and any(ch.isalpha() for ch in core)):
-        if "_" in core:
-            return True
     if any(ch in "@#$" for ch in lead) or ("::" in token) or ("->" in token) or ("=>" in token):
         return True
     if len(core) >= 2 and core.isalpha() and core.isupper():

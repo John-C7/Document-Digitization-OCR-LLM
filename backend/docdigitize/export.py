@@ -17,6 +17,7 @@ import json
 import math
 import re
 import zipfile
+from functools import lru_cache
 from xml.sax.saxutils import escape, quoteattr
 
 from PIL import Image
@@ -133,7 +134,7 @@ def _safe_region_box(raw, w: int, h: int) -> tuple[int, int, int, int]:
 
 
 def _escape_md_cell(text: str) -> str:
-    return re.sub(r"[\r\n]+", " ", text).strip().replace("|", r"\|")
+    return re.sub(r"[\r\n]+", " ", text).strip().replace("\\", r"\\").replace("|", r"\|")
 
 
 def _table_dict_to_csv_rows(tbl: dict) -> list[list[str]]:
@@ -400,7 +401,8 @@ def to_page(run: dict, stem: str) -> tuple[bytes, str, str]:
     return buf.getvalue(), "application/zip", f"{stem}_page.zip"
 
 
-_SECTION_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+\S+")
+# "1.2 History", "3. Results"; not "3 apples" or "10 m/s".
+_SECTION_HEADING_RE = re.compile(r"^\d+(?:(?:\.\d+)+\.?|\.)\s+[A-Z]")
 
 
 def _is_heading_line(line: dict, text: str, region_types: dict[str, str]) -> bool:
@@ -413,16 +415,36 @@ def _is_heading_line(line: dict, text: str, region_types: dict[str, str]) -> boo
     return False
 
 
-def _latin1_safe(text: str) -> str:
-    """Replace characters unsupported by built-in Helvetica (WinAnsi) with safe ASCII equivalents."""
-    replacements = {
-        "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
-        "\u2013": "-", "\u2014": "-", "\u2026": "...", "\u00d7": "x",
-        "\u00f7": "/", "\u2212": "-", "\u2022": "-",
-    }
-    for src, dst in replacements.items():
-        text = text.replace(src, dst)
-    return text.encode("latin-1", "replace").decode("latin-1")
+# (regular, bold) fonts with Greek and maths signs, by platform. None is bundled.
+_PDF_FONTS = (
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
+    ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+)
+
+
+@lru_cache(maxsize=1)
+def _pdf_fonts() -> tuple[str, str, frozenset[int] | None]:
+    """(regular, bold, supported code points); Helvetica with None when no Unicode font is installed."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFError, TTFont
+
+    for regular, bold in _PDF_FONTS:
+        try:
+            faces = [TTFont("DocSans", regular), TTFont("DocSans-Bold", bold)]
+        except (TTFError, OSError):
+            continue
+        for face in faces:
+            pdfmetrics.registerFont(face)
+        return "DocSans", "DocSans-Bold", frozenset(faces[0].face.charToGlyph) & frozenset(faces[1].face.charToGlyph)
+    return "Helvetica", "Helvetica-Bold", None
+
+
+def _pdf_text(text: str, supported: frozenset[int] | None) -> str:
+    """The text with each character the PDF font cannot draw replaced by "?"."""
+    if supported is None:  # built-in Helvetica draws the Windows-1252 set
+        return text.replace("\u2212", "-").encode("cp1252", "replace").decode("cp1252")
+    return "".join(ch if ch.isspace() or ord(ch) in supported else "?" for ch in text)
 
 
 def to_digitized_pdf(run: dict) -> bytes:
@@ -434,14 +456,13 @@ def to_digitized_pdf(run: dict) -> bytes:
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import inch
-    from reportlab.platypus import (
-        PageBreak,
-        Paragraph,
-        SimpleDocTemplate,
-        Spacer,
-        Table as RLTable,
-        TableStyle,
-    )
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+    from reportlab.platypus import Table as RLTable
+
+    font, font_bold, supported = _pdf_fonts()
+
+    def _safe(text: str) -> str:
+        return _pdf_text(text, supported)
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -451,14 +472,14 @@ def to_digitized_pdf(run: dict) -> bytes:
         rightMargin=0.65 * inch,
         topMargin=0.65 * inch,
         bottomMargin=0.65 * inch,
-        title=_latin1_safe(str(run["source"]["name"])),
+        title=_safe(str(run["source"]["name"])),
         creator=f"docdigitize {run['version']}",
     )
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "DocTitle",
         parent=styles["Title"],
-        fontName="Helvetica-Bold",
+        fontName=font_bold,
         fontSize=15,
         leading=19,
         textColor=colors.HexColor("#0F172A"),
@@ -468,7 +489,7 @@ def to_digitized_pdf(run: dict) -> bytes:
     meta_style = ParagraphStyle(
         "DocMeta",
         parent=styles["Normal"],
-        fontName="Helvetica",
+        fontName=font,
         fontSize=8.5,
         leading=11,
         textColor=colors.HexColor("#64748B"),
@@ -477,7 +498,7 @@ def to_digitized_pdf(run: dict) -> bytes:
     page_hdr_style = ParagraphStyle(
         "PageHeader",
         parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
+        fontName=font_bold,
         fontSize=12,
         leading=15,
         textColor=colors.HexColor("#1E293B"),
@@ -487,7 +508,7 @@ def to_digitized_pdf(run: dict) -> bytes:
     heading_style = ParagraphStyle(
         "LineHeading",
         parent=styles["Heading3"],
-        fontName="Helvetica-Bold",
+        fontName=font_bold,
         fontSize=11,
         leading=14.5,
         textColor=colors.HexColor("#0F172A"),
@@ -497,7 +518,7 @@ def to_digitized_pdf(run: dict) -> bytes:
     body_style = ParagraphStyle(
         "BodyLine",
         parent=styles["Normal"],
-        fontName="Helvetica",
+        fontName=font,
         fontSize=10,
         leading=14,
         textColor=colors.HexColor("#1E293B"),
@@ -506,7 +527,7 @@ def to_digitized_pdf(run: dict) -> bytes:
     cell_style = ParagraphStyle(
         "CellText",
         parent=styles["Normal"],
-        fontName="Helvetica",
+        fontName=font,
         fontSize=9,
         leading=11.5,
         textColor=colors.HexColor("#1E293B"),
@@ -514,12 +535,12 @@ def to_digitized_pdf(run: dict) -> bytes:
     cell_hdr_style = ParagraphStyle(
         "CellHeader",
         parent=cell_style,
-        fontName="Helvetica-Bold",
+        fontName=font_bold,
         textColor=colors.HexColor("#0F172A"),
     )
 
     story: list = []
-    src_name = _latin1_safe(str(run["source"]["name"]))
+    src_name = _safe(str(run["source"]["name"]))
     engines_str = ", ".join(run.get("engines_used") or []) or "-"
     mean_conf = float((run.get("summary") or {}).get("mean_conf", 0.0)) * 100.0
     n_pages = len(run.get("pages") or [])
@@ -552,7 +573,7 @@ def to_digitized_pdf(run: dict) -> bytes:
         prev_y1: float | None = None
         for b in blocks:
             if b["kind"] == "line":
-                text = _latin1_safe(b["text"])
+                text = _safe(b["text"])
                 ln = b["line"]
                 box = b.get("box") or [0, 0, 0, 0]
                 if prev_y1 is not None and len(box) == 4:
@@ -582,7 +603,7 @@ def to_digitized_pdf(run: dict) -> bytes:
                     if not (0 <= r < rows and 0 <= c < cols):
                         continue
                     raw_txt = "" if cell.get("text") is None else str(cell.get("text"))
-                    safe_txt = escape(_latin1_safe(raw_txt)).replace("\n", "<br/>")
+                    safe_txt = escape(_safe(raw_txt)).replace("\n", "<br/>")
                     cstyle = cell_hdr_style if r == 0 else cell_style
                     grid[r][c] = Paragraph(safe_txt, cstyle)
                     max_seg = max((len(seg) for seg in raw_txt.splitlines()), default=1)
@@ -597,7 +618,8 @@ def to_digitized_pdf(run: dict) -> bytes:
                 scale = doc.width / sum(col_widths) if sum(col_widths) > doc.width else 1.0
                 col_widths = [cw * scale for cw in col_widths]
 
-                rl_tbl = RLTable(grid, colWidths=col_widths, repeatRows=1)
+                has_header = rows > 1
+                rl_tbl = RLTable(grid, colWidths=col_widths, repeatRows=1 if has_header else 0)
                 tstyle = [
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EEF2F7")),
                     ("GRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
@@ -609,7 +631,18 @@ def to_digitized_pdf(run: dict) -> bytes:
                 ]
                 tstyle.extend(spans)
                 rl_tbl.setStyle(TableStyle(tstyle))
-                story.append(rl_tbl)
+                # ReportLab breaks tables only between rows: a row (or rows joined by a span) taller
+                # than the page cannot be drawn, so such a table is written out as text instead.
+                _, total_h = rl_tbl.wrap(doc.width, doc.height)
+                row_h = list(rl_tbl._rowHeights)
+                tallest = max(row_h) + (row_h[0] if has_header else 0)
+                tall_span = any(end[1] > start[1] for _, start, end in spans)
+                if tallest > doc.height - 12 or (tall_span and total_h > doc.height - 12):
+                    for row in _table_dict_to_csv_rows(tbl):
+                        text = " | ".join(re.sub(r"[\r\n]+", " ", v).strip() for v in row)
+                        story.append(Paragraph(escape(_safe(text)), body_style))
+                else:
+                    story.append(rl_tbl)
                 story.append(Spacer(1, 8))
                 tbox = tbl.get("box")
                 if isinstance(tbox, (list, tuple)) and len(tbox) == 4:

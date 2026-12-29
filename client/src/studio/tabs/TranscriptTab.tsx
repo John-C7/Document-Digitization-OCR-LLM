@@ -79,7 +79,7 @@ function tableToMarkdown(tbl: Record<string, unknown>): string {
   const cells = Array.isArray(tbl.cells) ? (tbl.cells as TableCellData[]) : [];
   for (const c of cells) {
     if (c.row >= 0 && c.row < rows && c.col >= 0 && c.col < cols) {
-      grid[c.row][c.col] = String(c.text ?? '').replace(/[\r\n]+/g, ' ').trim().replace(/\|/g, '\\|');
+      grid[c.row][c.col] = String(c.text ?? '').replace(/[\r\n]+/g, ' ').trim().replace(/[\\|]/g, '\\$&');
     }
   }
   const fmt = (r: string[]) => `| ${r.join(' | ')} |`;
