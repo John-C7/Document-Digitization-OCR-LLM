@@ -61,6 +61,9 @@ class CRNNEngine(Engine):
         kenlm_path: str | Path | None = None,
         kenlm_alpha: float | None = None,
         kenlm_beta: float | None = None,
+        beam_lexicon_rescore: bool | None = None,
+        beam_lexicon_margin: float | None = None,
+        beam_lexicon_penalty: float | None = None,
     ) -> None:
         super().__init__()
         self._decoder_explicit = decoder is not None
@@ -89,6 +92,22 @@ class CRNNEngine(Engine):
             if self._kenlm_beta_override is not None
             else float(getattr(settings, "crnn_kenlm_beta", 1.0))
         )
+        self.beam_lexicon_rescore: bool = (
+            bool(beam_lexicon_rescore)
+            if beam_lexicon_rescore is not None
+            else bool(getattr(settings, "beam_lexicon_rescore", True))
+        )
+        self.beam_lexicon_margin: float = (
+            float(beam_lexicon_margin)
+            if beam_lexicon_margin is not None
+            else float(getattr(settings, "beam_lexicon_margin", 4.0))
+        )
+        self.beam_lexicon_penalty: float = (
+            float(beam_lexicon_penalty)
+            if beam_lexicon_penalty is not None
+            else float(getattr(settings, "beam_lexicon_penalty", 5.0))
+        )
+        self._beam_lexicon_cache: frozenset[str] | None = None
         self.model_hash: str | None = None
         self.providers: list[str] = []
         self.architecture: str = "crnn_ctc"
@@ -531,6 +550,19 @@ class CRNNEngine(Engine):
             tokens = detokenize_tokens(tokens)
         return " ".join(t.text for t in tokens), None, tokens, [], None, None
 
+    def _get_beam_lexicon(self) -> frozenset[str]:
+        if self._beam_lexicon_cache is None:
+            lex_path = self.lexicon_path if self.lexicon_path is not None else settings.lexicon_path
+            if lex_path.exists():
+                self._beam_lexicon_cache = frozenset(
+                    w.strip().casefold()
+                    for w in lex_path.read_text(encoding="utf-8", errors="ignore").split()
+                    if w.strip()
+                )
+            else:
+                self._beam_lexicon_cache = frozenset()
+        return self._beam_lexicon_cache
+
     def _decode_line_probs(
         self,
         probs: np.ndarray,
@@ -611,18 +643,40 @@ class CRNNEngine(Engine):
                     " ".join(t.text for t in tokens), line_conf, tokens, _maybe_detok_beams(norm_beams),
                     margin, "acoustic",
                 )
-            if self.top_k_beams > 1:
-                beams = ctc_prefix_beam_search(
-                    probs,
-                    self._chars,
-                    beam_width=max(self.beam_width, self.top_k_beams),
-                    return_top_k=self.top_k_beams,
-                )[0]
-                norm_beams = [
-                    (unicodedata.normalize("NFC", t.strip()), float(s))
-                    for t, s in beams
-                    if t.strip()
-                ]
+            if self.top_k_beams > 1 or (self.beam_lexicon_rescore and self.granularity == "line" and self.case_aware):
+                if self.beam_lexicon_rescore and self.granularity == "line" and self.case_aware:
+                    from htr_pipeline.reader.ctc import (
+                        ctc_prefix_beam_search_raw_top_k,
+                        rescore_beams_near_tie_lexicon,
+                    )
+
+                    eff_bw = max(self.beam_width, self.top_k_beams, 20)
+                    raw_beams = ctc_prefix_beam_search_raw_top_k(
+                        probs, self._chars, beam_width=eff_bw, top_k=eff_bw
+                    )[0]
+                    rescored = rescore_beams_near_tie_lexicon(
+                        raw_beams,
+                        self._get_beam_lexicon(),
+                        margin=self.beam_lexicon_margin,
+                        oov_penalty=self.beam_lexicon_penalty,
+                    )
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(norm_lp))
+                        for t, _raw_lp, norm_lp in rescored[: max(self.top_k_beams, 5)]
+                        if t.strip()
+                    ]
+                else:
+                    beams = ctc_prefix_beam_search(
+                        probs,
+                        self._chars,
+                        beam_width=max(self.beam_width, self.top_k_beams),
+                        return_top_k=self.top_k_beams,
+                    )[0]
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(s))
+                        for t, s in beams
+                        if t.strip()
+                    ]
                 if not norm_beams:
                     return "", None, [], [], None, "acoustic"
                 top_text, top_lp = norm_beams[0]

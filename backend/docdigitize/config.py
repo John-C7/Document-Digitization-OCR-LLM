@@ -89,7 +89,11 @@ class Settings:
     paddle_cpu_threads: int | None = field(
         default_factory=lambda: _opt_int("PADDLE_CPU_THREADS")
     )
+    onnx_det_model_path: str = field(default_factory=lambda: _env("ONNX_DET_MODEL_PATH"))
     fast_detector: str = field(default_factory=lambda: (_env("FAST_DETECTOR", "auto") or "auto").lower())
+    beam_lexicon_rescore: bool = field(default_factory=lambda: _flag("BEAM_LEXICON_RESCORE", True))
+    beam_lexicon_margin: float = field(default_factory=lambda: float(_env("BEAM_LEXICON_MARGIN", "4.0")))
+    beam_lexicon_penalty: float = field(default_factory=lambda: float(_env("BEAM_LEXICON_PENALTY", "5.0")))
     crnn_batch_size: int = field(default_factory=lambda: max(1, int(_env("CRNN_BATCH_SIZE", "8"))))
     tesseract_cmd: str = field(default_factory=lambda: _env("TESSERACT_CMD"))
     trocr_model: str = field(default_factory=lambda: _env("TROCR_MODEL", "microsoft/trocr-base-handwritten"))

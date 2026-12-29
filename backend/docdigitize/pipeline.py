@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from . import coherence, engines, lexicon_post, rover, structure, tables
+from . import coherence, engines, lexicon_post, onnx_det, rover, structure, tables
 from .cache import (
     CacheStats,
     LocalScanCache,
@@ -44,6 +44,7 @@ from .layout import (
     _axis_quad,
     group_lines,
     is_single_line_strip,
+    reject_edge_marks,
     rescue_missing_lines,
     safe_crop_box,
     segments_from_boxes,
@@ -140,7 +141,16 @@ def _single_line_strip_line(prep: Prepared) -> Line:
 
 
 def _try_onnx_db_detect(prep: Prepared) -> tuple[list[Line] | None, str | None]:
-    """Optional lightweight ONNX DBNet detector (fails gracefully if absent)."""
+    """Cached native ONNX Runtime DBNet detector (PP-OCRv6_small_det primary), with RapidOCR fallback."""
+    if onnx_det.resolve_onnx_det_path() is not None:
+        try:
+            segs, det_name = onnx_det.detect_segments_onnx(prep.color)
+            if not segs:
+                return [], det_name
+            segs, _ = reject_edge_marks(segs, prep.gray)
+            return group_lines(segs), det_name
+        except Exception as ex:
+            log.warning("native onnx_det failed: %s", ex)
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
     except Exception:
@@ -156,6 +166,7 @@ def _try_onnx_db_detect(prep: Prepared) -> tuple[list[Line] | None, str | None]:
             xs, ys = arr[:, 0], arr[:, 1]
             box = (int(np.floor(xs.min())), int(np.floor(ys.min())), int(np.ceil(xs.max())), int(np.ceil(ys.max())))
             segs.append({"box": box, "quad": arr.tolist(), "text": "", "score": None, "words": []})
+        segs, _ = reject_edge_marks(segs, prep.gray)
         return group_lines(segs), None
     except Exception as ex:
         log.warning("optional onnx_db detector failed: %s", ex)
@@ -215,11 +226,12 @@ def detect_lines(
         return lines, "Projection fallback"
 
     if eff_detector == "onnx_db":
-        cand_lines, err = _try_onnx_db_detect(prep)
+        cand_lines, det_label = _try_onnx_db_detect(prep)
         if cand_lines is not None:
-            return _with_fallback(cand_lines, "ONNX DBNet det")
+            label = f"ONNX {det_label}" if det_label and "unavailable" not in det_label and "error" not in det_label else "ONNX DBNet det"
+            return _with_fallback(cand_lines, label)
         if detector == "onnx_db":
-            log.warning("onnx_db detector unavailable (%s); falling back", err)
+            log.warning("onnx_db detector unavailable (%s); falling back", det_label)
 
     if eff_detector in ("htr", "htr_det"):
         crnn = engines.get("crnn")
@@ -237,11 +249,12 @@ def detect_lines(
     if eff_detector == "auto":
         crnn_auto = engines.get("crnn")
         if fast and crnn_auto is not None:
-            cand_onnx, _err = _try_onnx_db_detect(prep)
+            cand_onnx, det_label = _try_onnx_db_detect(prep)
             if cand_onnx is not None:
                 reason = validate_lines_fallback_reason(cand_onnx, w, h, prep.gray)
                 if reason is None:
-                    return cand_onnx, "ONNX DBNet det"
+                    label = f"ONNX {det_label}" if det_label and "unavailable" not in det_label and "error" not in det_label else "ONNX DBNet det"
+                    return cand_onnx, label
             proj_lines = ProjectionFallbackDetector().detect(prep)
             proj_reason = validate_lines_fallback_reason(proj_lines, w, h, prep.gray)
             if proj_lines and proj_reason is None:
@@ -335,6 +348,9 @@ def _engine_fingerprint(eng: object, name: str) -> tuple[str, str, dict[str, Any
         "granularity": getattr(eng, "granularity", None),
         "input_height": getattr(eng, "input_height", None),
         "top_k_beams": getattr(eng, "top_k_beams", None),
+        "beam_lexicon_rescore": bool(getattr(eng, "beam_lexicon_rescore", False)),
+        "beam_lexicon_margin": getattr(eng, "beam_lexicon_margin", None) if getattr(eng, "beam_lexicon_rescore", False) else None,
+        "beam_lexicon_penalty": getattr(eng, "beam_lexicon_penalty", None) if getattr(eng, "beam_lexicon_rescore", False) else None,
         "language_model": eng.language_model_summary() if hasattr(eng, "language_model_summary") else None,
     }
     return engine_key, model_hash, decode_opts
@@ -355,9 +371,11 @@ def _prepare_detector_for_sig(detector_name: str) -> None:
 
 
 def _detector_model_sig(detector_name: str) -> str:
+    resolved_onnx_det = onnx_det.resolve_onnx_det_path()
     payload: dict[str, Any] = {
         "detector": detector_name,
         "fast_detector": str(getattr(settings, "fast_detector", "auto") or "auto").lower(),
+        "onnx_det_model_path": str(resolved_onnx_det) if resolved_onnx_det is not None else "",
         "paddle_det_model": settings.paddle_det_model,
         "paddle_rec_model": settings.paddle_rec_model,
         "paddle_det_limit_side_len": settings.paddle_det_limit_side_len,

@@ -684,43 +684,117 @@ def _build_borderless_candidate(
     cand_rows: list[list[Box]],
     med_h: float,
     page_w: int,
+    *,
+    gutter_clear_ratio: float = 0.70,
 ) -> Table | None:
     if len(cand_rows) < 3:
         return None
 
-    # Merge overlapping horizontal intervals across rows to discover column bands.
     all_runs = [b for row in cand_rows for b in row]
-    intervals = sorted(((b[0], b[2]) for b in all_runs), key=lambda iv: (iv[0], iv[1]))
-    col_bands: list[list[int]] = [[intervals[0][0], intervals[0][1]]]
-    for x0, x1 in intervals[1:]:
-        if x0 <= col_bands[-1][1]:
-            col_bands[-1][1] = max(col_bands[-1][1], x1)
-        else:
-            col_bands.append([x0, x1])
-
-    if len(col_bands) < 2:
+    min_x = min(b[0] for b in all_runs)
+    max_x = max(b[2] for b in all_runs)
+    span = max_x - min_x
+    if span <= 4:
         return None
 
-    # Require consistent horizontal gutters between adjacent column bands.
+    n_rows = len(cand_rows)
     min_gutter = max(8.0, 0.8 * med_h) if page_w >= 200 else 4.0
-    # Drop spurious tiny bands with very few hits? Instead check that columns have support.
-    valid_cols: list[tuple[int, int, list[Box]]] = []
-    for x0, x1 in col_bands:
-        members = [b for b in all_runs if b[0] >= x0 and b[2] <= x1]
-        if len(members) >= 2:
-            valid_cols.append((x0, x1, members))
 
-    if len(valid_cols) < 2:
+    # SC-017-03: Row-voting whitespace-occupancy projection so a wide spanning cell
+    # crossing a column gutter never collapses two distinct columns into one.
+    bin_w = 2 if span > 1600 else 1
+    n_bins = max(1, (span + bin_w - 1) // bin_w)
+    row_occ = np.zeros((n_rows, n_bins), dtype=np.uint8)
+    for ri, row in enumerate(cand_rows):
+        for b in row:
+            i0 = max(0, (b[0] - min_x) // bin_w)
+            i1 = min(n_bins, (b[2] - min_x + bin_w - 1) // bin_w)
+            if i1 > i0:
+                row_occ[ri, i0:i1] = 1
+
+    clear_frac = 1.0 - row_occ.mean(axis=0)
+    is_clear = clear_frac >= gutter_clear_ratio
+
+    gutters: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, flag in enumerate(is_clear):
+        if flag and start is None:
+            start = idx
+        elif not flag and start is not None:
+            gx0 = min_x + start * bin_w
+            gx1 = min_x + idx * bin_w
+            # Skip outer empty margins; only keep interior gutters.
+            if start > 0 and idx < n_bins and (gx1 - gx0) >= min_gutter:
+                gutters.append((gx0, gx1))
+            start = None
+
+    if not gutters:
         return None
 
-    col_gutters = [valid_cols[i + 1][0] - valid_cols[i][1] for i in range(len(valid_cols) - 1)]
+    # Derive column boundaries from midpoints of accepted gutters.
+    col_bounds: list[tuple[int, int]] = []
+    prev_edge = min_x
+    for gx0, gx1 in gutters:
+        mid = (gx0 + gx1) // 2
+        col_bounds.append((prev_edge, mid))
+        prev_edge = mid
+    col_bounds.append((prev_edge, max_x))
+
+    # Map each run box to the column(s) it covers; keep narrow single-column runs separate
+    # from spanning runs that cover >= 30% of two or more adjacent columns.
+    raw_col_count = len(col_bounds)
+    col_members: list[list[Box]] = [[] for _ in range(raw_col_count)]
+    row_assignments: list[list[tuple[int, int, Box]]] = []
+    for row in cand_rows:
+        r_assign: list[tuple[int, int, Box]] = []
+        for b in row:
+            covered: list[int] = []
+            for ci, (cx0, cx1) in enumerate(col_bounds):
+                cw = max(1, cx1 - cx0)
+                ov = max(0, min(b[2], cx1) - max(b[0], cx0))
+                if ov >= 0.30 * cw:
+                    covered.append(ci)
+            if not covered:
+                cx = (b[0] + b[2]) / 2.0
+                best_c = min(range(raw_col_count), key=lambda ci: abs(cx - (col_bounds[ci][0] + col_bounds[ci][1]) / 2.0))
+                covered = [best_c]
+            c_start, c_end = covered[0], covered[-1]
+            r_assign.append((c_start, c_end, b))
+            if c_start == c_end:
+                col_members[c_start].append(b)
+        row_assignments.append(r_assign)
+
+    # Filter out spurious columns with fewer than 2 non-spanning cell hits.
+    valid_col_idxs = [ci for ci, mem in enumerate(col_members) if len(mem) >= 2]
+    if len(valid_col_idxs) < 2:
+        return None
+    # Re-index column bounds if any empty margin slice was dropped.
+    if len(valid_col_idxs) != raw_col_count:
+        remap = {old: new for new, old in enumerate(valid_col_idxs)}
+        col_bounds = [col_bounds[ci] for ci in valid_col_idxs]
+        col_members = [col_members[ci] for ci in valid_col_idxs]
+        new_row_assign: list[list[tuple[int, int, Box]]] = []
+        for r_assign in row_assignments:
+            nr: list[tuple[int, int, Box]] = []
+            for cs, ce, b in r_assign:
+                mapped = [remap[c] for c in range(cs, ce + 1) if c in remap]
+                if mapped:
+                    nr.append((min(mapped), max(mapped), b))
+            new_row_assign.append(nr)
+        row_assignments = new_row_assign
+
+    n_cols = len(col_bounds)
+    if n_cols < 2:
+        return None
+
+    col_gutters = [gx1 - gx0 for gx0, gx1 in gutters]
     if not col_gutters or float(np.median(col_gutters)) < min_gutter:
         return None
 
     # Check column alignment consistency (left, right, or centre aligned).
     align_tol = max(20.0, 2.5 * med_h)
     jitters: list[float] = []
-    for _, _, members in valid_cols:
+    for members in col_members:
         x0s = np.array([b[0] for b in members], dtype=float)
         x1s = np.array([b[2] for b in members], dtype=float)
         mids = (x0s + x1s) / 2.0
@@ -729,22 +803,15 @@ def _build_borderless_candidate(
     if float(np.mean(jitters)) > align_tol:
         return None
 
-    # Map each run to its best matching column.
-    n_rows = len(cand_rows)
-    n_cols = len(valid_cols)
     populated = 0
     rows_with_multi_col = 0
     row_y_bounds: list[tuple[int, int]] = []
-
-    for row in cand_rows:
+    for row, r_assign in zip(cand_rows, row_assignments):
         row_y_bounds.append((min(b[1] for b in row), max(b[3] for b in row)))
         cols_hit: set[int] = set()
-        for b in row:
-            cx = (b[0] + b[2]) / 2.0
-            best_c = min(range(n_cols), key=lambda ci: abs(cx - (valid_cols[ci][0] + valid_cols[ci][1]) / 2.0))
-            vx0, vx1, _ = valid_cols[best_c]
-            if b[2] >= vx0 and b[0] <= vx1:
-                cols_hit.add(best_c)
+        for cs, ce, _b in r_assign:
+            for ci in range(cs, ce + 1):
+                cols_hit.add(ci)
         if len(cols_hit) >= 2:
             rows_with_multi_col += 1
         populated += len(cols_hit)
@@ -755,22 +822,36 @@ def _build_borderless_candidate(
     if fill_ratio < 0.5:
         return None
 
-    # Expand column x-bounds halfway into adjacent gutters so word association is robust.
-    col_bounds: list[tuple[int, int]] = []
-    for ci, (vx0, vx1, _) in enumerate(valid_cols):
-        left = vx0 if ci == 0 else (valid_cols[ci - 1][1] + vx0) // 2
-        right = vx1 if ci == n_cols - 1 else (vx1 + valid_cols[ci + 1][0]) // 2
-        col_bounds.append((left, right))
-
-    table_x0 = valid_cols[0][0]
-    table_x1 = valid_cols[-1][1]
+    table_x0 = min(b[0] for b in all_runs)
+    table_x1 = max(b[2] for b in all_runs)
     table_y0 = row_y_bounds[0][0]
     table_y1 = row_y_bounds[-1][1]
 
     cells: list[TableCell] = []
-    for r_idx in range(n_rows):
+    for r_idx, r_assign in enumerate(row_assignments):
         ry0, ry1 = row_y_bounds[r_idx]
+        # Track spanning boxes explicitly so crossed gutters emit col_span > 1.
+        claimed: set[int] = set()
+        span_boxes: list[tuple[int, int]] = []
+        for cs, ce, _b in sorted(r_assign, key=lambda it: (it[0], -(it[1] - it[0]))):
+            if ce > cs and not any(c in claimed for c in range(cs, ce + 1)):
+                span_boxes.append((cs, ce))
+                for c in range(cs, ce + 1):
+                    claimed.add(c)
+        for cs, ce in span_boxes:
+            cells.append(
+                TableCell(
+                    id="",
+                    row=r_idx,
+                    col=cs,
+                    row_span=1,
+                    col_span=ce - cs + 1,
+                    box=(col_bounds[cs][0], ry0, col_bounds[ce][1], ry1),
+                )
+            )
         for c_idx in range(n_cols):
+            if c_idx in claimed:
+                continue
             cx0, cx1 = col_bounds[c_idx]
             cells.append(
                 TableCell(
@@ -782,6 +863,7 @@ def _build_borderless_candidate(
                     box=(cx0, ry0, cx1, ry1),
                 )
             )
+    cells.sort(key=lambda c: (c.row, c.col))
 
     gutter_score = min(1.0, float(np.median(col_gutters)) / max(1.0, 2.0 * min_gutter)) if col_gutters else 0.5
     align_score = max(0.0, 1.0 - float(np.mean(jitters)) / max(1.0, align_tol))

@@ -1194,15 +1194,79 @@ def _overlaps_any_box(cand: Box, existing: list[Box], *, v_thresh: float = 0.45)
     return False
 
 
+def reject_edge_marks(
+    items: list,
+    gray: np.ndarray | None,
+    *,
+    height_ratio: float = 0.35,
+    max_ink_frac: float = 0.03,
+    border_px: int = 3,
+) -> tuple[list, int]:
+    """Reject tiny border-touching artifacts ONLY when all three conditions hold:
+      1. touches the image border (within `border_px`),
+      2. height < `height_ratio` * median line/box height,
+      3. dark foreground ink < `max_ink_frac` of total page foreground ink.
+
+    Works on either `Line` objects (with `.box`) or segment dicts (with `["box"]`).
+    Never rejects on size alone, so `i`, `-`, `1`, and page numbers are preserved.
+    """
+    if not items or gray is None or gray.size == 0:
+        return list(items), 0
+    if gray.ndim == 3:
+        gray_2d = gray[:, :, 0] if gray.shape[2] == 1 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    else:
+        gray_2d = gray
+    h, w = gray_2d.shape[:2]
+    if h <= 4 or w <= 4 or float(gray_2d.std()) < 2.0:
+        return list(items), 0
+
+    def _get_box(obj) -> Box:
+        return obj["box"] if isinstance(obj, dict) else obj.box
+
+    heights = [max(1, _get_box(it)[3] - _get_box(it)[1]) for it in items]
+    med_h = float(np.median(heights)) if heights else 0.0
+    if med_h <= 0.0:
+        return list(items), 0
+
+    _, ink_bin = cv2.threshold(gray_2d, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    total_ink = float(ink_bin.sum())
+    if total_ink <= 0.0:
+        return list(items), 0
+
+    kept: list = []
+    rejected = 0
+    h_lim = height_ratio * med_h
+    for it in items:
+        x0, y0, x1, y1 = _get_box(it)
+        bw_h = max(1, y1 - y0)
+        touches_border = (
+            x0 <= border_px
+            or y0 <= border_px
+            or x1 >= w - border_px
+            or y1 >= h - border_px
+        )
+        if touches_border and bw_h < h_lim:
+            cx0, cy0 = max(0, x0), max(0, y0)
+            cx1, cy1 = min(w, x1), min(h, y1)
+            box_ink = float(ink_bin[cy0:cy1, cx0:cx1].sum()) if (cx1 > cx0 and cy1 > cy0) else 0.0
+            if (box_ink / total_ink) < max_ink_frac:
+                rejected += 1
+                continue
+        kept.append(it)
+    return kept, rejected
+
+
 def rescue_missing_lines(
     lines: list[Line],
     prep: Prepared,
     *,
     table_boxes: list[Box] | None = None,
+    max_box_coverage: float = 0.30,
 ) -> tuple[list[Line], int]:
     """Recover text lines missed by primary detection in top/bottom margins and interior gaps.
 
-    Skips short strips and single-line crops so single-line benchmarks are unaffected.
+    Restricts rescue to ink bands with less than `max_box_coverage` (default 30%) coverage by
+    existing boxes, runs `reject_edge_marks()` on rescued lines, and skips single-line strips.
     """
     gray = prep.normalized if prep.normalized is not None and prep.normalized.size > 0 else prep.gray
     if gray is None or gray.size == 0:
@@ -1219,6 +1283,7 @@ def rescue_missing_lines(
 
     page_bg = float(np.percentile(gray_2d, 90))
     v_mask = _vertical_rule_mask(gray_2d)
+    fg_raw = (gray_2d.astype(np.float32) < (page_bg - 35.0)).astype(np.uint8)
 
     if lines:
         heights = [max(1, ln.box[3] - ln.box[1]) for ln in lines]
@@ -1250,6 +1315,12 @@ def rescue_missing_lines(
         return lines, 0
 
     excl_boxes: list[Box] = [ln.box for ln in lines] + list(table_boxes or [])
+    covered_mask = np.zeros((h, w), dtype=np.uint8)
+    for ex in excl_boxes:
+        ex0, ey0, ex1, ey1 = max(0, ex[0]), max(0, ex[1]), min(w, ex[2]), min(h, ex[3])
+        if ex1 > ex0 and ey1 > ey0:
+            covered_mask[ey0:ey1, ex0:ex1] = 1
+
     rescued_boxes: list[Box] = []
     min_line_h = max(16, int(round(0.32 * med_h)))
     for z0, z1 in zones:
@@ -1263,6 +1334,13 @@ def rescue_missing_lines(
             v_rule_mask=v_mask,
         )
         for box in cands:
+            bx0, by0, bx1, by1 = max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3])
+            fg_band = fg_raw[by0:by1, bx0:bx1]
+            fg_count = int(fg_band.sum())
+            if fg_count > 0:
+                cov_count = int((fg_band & covered_mask[by0:by1, bx0:bx1]).sum())
+                if (cov_count / float(fg_count)) >= max_box_coverage:
+                    continue
             if not _overlaps_any_box(box, excl_boxes) and not _overlaps_any_box(box, rescued_boxes):
                 rescued_boxes.append(box)
 
@@ -1278,6 +1356,10 @@ def rescue_missing_lines(
         )
         for b, seg in zip(rescued_boxes, segments_from_boxes(rescued_boxes))
     ]
+    rescued_lines, _ = reject_edge_marks(rescued_lines, gray_2d)
+    if not rescued_lines:
+        return lines, 0
+
     merged = list(lines) + rescued_lines
     merged.sort(key=lambda ln: ((ln.box[1] + ln.box[3]) / 2.0, ln.box[0]))
     renumbered = [
@@ -1291,4 +1373,4 @@ def rescue_missing_lines(
         )
         for idx, ln in enumerate(merged)
     ]
-    return renumbered, len(rescued_boxes)
+    return renumbered, len(rescued_lines)
