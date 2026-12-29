@@ -209,6 +209,66 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
         </label>
       </section>
 
+      <section className="panel-section" aria-labelledby="h-tables">
+        <h2 id="h-tables" className="panel-title">
+          Tables
+        </h2>
+        <label className="switch">
+          <span>Extract &amp; preserve tables</span>
+          <input
+            type="checkbox"
+            checked={settings.detect_tables}
+            onChange={(ev) => update((s) => ({ ...s, detect_tables: ev.target.checked }))}
+            disabled={disabled}
+          />
+        </label>
+        <p className="hint">
+          Detects bordered and aligned tables, runs cell-level OCR, and preserves grids in Transcript, Markdown, CSV, and PDF exports.
+        </p>
+      </section>
+
+      <section className="panel-section" aria-labelledby="h-dict">
+        <h2 id="h-dict" className="panel-title">
+          English dictionary post-processing
+        </h2>
+        <label className="switch">
+          <span>Correlate with English dictionary</span>
+          <input
+            type="checkbox"
+            checked={settings.dictionary_postprocess}
+            onChange={(ev) => update((s) => ({ ...s, dictionary_postprocess: ev.target.checked }))}
+            disabled={disabled}
+          />
+        </label>
+        {settings.dictionary_postprocess && (
+          <div className="field-row">
+            <span className="field-label" id="dict-scope-label">
+              Scope
+            </span>
+            <div className="seg" role="radiogroup" aria-labelledby="dict-scope-label">
+              {([
+                { value: 'uncertain', label: 'Uncertain words' },
+                { value: 'all', label: 'All words' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={settings.dictionary_scope === opt.value}
+                  onClick={() => update((s) => ({ ...s, dictionary_scope: opt.value }))}
+                  disabled={disabled}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <p className="hint">
+          Offline SymSpell + handwriting confusion matcher. Protects numbers, units (m/s), code identifiers, domains, and proper nouns.
+        </p>
+      </section>
+
       <section className="panel-section" aria-labelledby="h-coh">
         <h2 id="h-coh" className="panel-title">
           Line coherence rescorer

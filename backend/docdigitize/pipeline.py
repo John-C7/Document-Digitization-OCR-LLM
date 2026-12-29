@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from . import coherence, engines, rover, structure, tables
+from . import coherence, engines, lexicon_post, rover, structure, tables
 from .cache import (
     CacheStats,
     LocalScanCache,
@@ -43,6 +43,7 @@ from .layout import (
     ProjectionFallbackDetector,
     group_lines,
     is_single_line_strip,
+    rescue_missing_lines,
     safe_crop_box,
     segments_from_boxes,
     validate_lines,
@@ -55,7 +56,7 @@ log = logging.getLogger("docdigitize.pipeline")
 
 # Part of every Tier 1 key. Raise it when detection or text handling (textnorm.py) changes what an
 # engine's stored result would look like, so results cached by older code are not reused.
-READ_VERSION = "2"
+READ_VERSION = "3"
 
 Progress = Callable[[str, str, dict], None]   # (stage, status "start"|"done"|"skip", details)
 
@@ -82,6 +83,8 @@ class RunOptions:
     coherence_lambda: float = 0.35
     coherence_lock_threshold: float = 0.85
     coherence_min_delta: float = 0.15
+    dictionary_postprocess: bool = False
+    dictionary_scope: str = "uncertain"  # uncertain | all
     multiview_retry_below: float | None = None
     bypass_cache: bool = False
     writer_id: str | None = None
@@ -458,6 +461,152 @@ def _apply_coherence_edits(lines: list[ConsensusLine], edits: list[dict[str, Any
     return out
 
 
+def _pad_cell_crop(crop: np.ndarray, pad_x: int, pad_y: int) -> np.ndarray:
+    if crop.size == 0:
+        return crop
+    if crop.ndim == 2:
+        border = np.concatenate([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]])
+        fill: float | tuple[float, ...] = float(np.median(border)) if border.size else 255.0
+    else:
+        border = np.concatenate([crop[0, :, :], crop[-1, :, :], crop[:, 0, :], crop[:, -1, :]], axis=0)
+        fill = tuple(float(v) for v in np.median(border, axis=0)) if border.size else (255.0, 255.0, 255.0)
+    import cv2
+
+    return cv2.copyMakeBorder(crop, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=fill)
+
+
+def _strip_border_residue(gray_crop: np.ndarray, page_bg: float) -> np.ndarray:
+    """Erase thin residual gridlines sitting within 2 px of cell borders."""
+    if gray_crop.size == 0 or gray_crop.shape[0] < 8 or gray_crop.shape[1] < 8:
+        return gray_crop
+    out = gray_crop.copy()
+    h, w = out.shape[:2]
+    dark = out < (page_bg - 35.0)
+    for y in (0, 1, h - 2, h - 1):
+        if float(dark[y, :].mean()) > 0.65:
+            out[y, :] = int(min(255, round(page_bg)))
+    for x in (0, 1, w - 2, w - 1):
+        if float(dark[:, x].mean()) > 0.65:
+            out[:, x] = int(min(255, round(page_bg)))
+    return out
+
+
+def _read_bordered_table_cells(
+    prep: Prepared,
+    bordered_tables: list[tables.Table],
+    wanted: list[str],
+    eff_weights: dict[str, float],
+    lex: frozenset[str],
+    writer_lex: frozenset[str],
+    cancel_check: Callable[[], None],
+) -> None:
+    """Run active OCR engines + ROVER on each non-empty bordered table cell crop."""
+    if not bordered_tables or not wanted:
+        return
+    gray_src = prep.normalized if prep.normalized is not None and prep.normalized.size > 0 else prep.gray
+    enh_src = prep.enhanced if prep.enhanced is not None and prep.enhanced.size > 0 else gray_src
+    col_src = prep.color if prep.color is not None and prep.color.size > 0 else gray_src
+    h, w = gray_src.shape[:2]
+    page_bg = float(np.percentile(gray_src, 90)) if gray_src.size else 255.0
+
+    # Collect non-blank cells across all bordered tables.
+    items: list[tuple[tables.TableCell, np.ndarray, np.ndarray, np.ndarray]] = []
+    for tbl in bordered_tables:
+        for cell in tbl.cells:
+            if cell.manual_edit:
+                continue
+            ix0, iy0, ix1, iy1 = tables.inset_cell_box(cell.box, w, h)
+            cell_gray = _strip_border_residue(gray_src[iy0:iy1, ix0:ix1], page_bg)
+            ink_mask = cell_gray < (page_bg - 35.0)
+            if cell_gray.size == 0 or float(ink_mask.mean()) <= 0.002:
+                cell.text = ""
+                cell.conf = 1.0
+                continue
+            ys_i, xs_i = np.where(ink_mask)
+            ch_c, cw_c = cell_gray.shape[:2]
+            ty0 = max(0, int(ys_i.min()) - 2)
+            ty1 = min(ch_c, int(ys_i.max()) + 3)
+            tx0 = max(0, int(xs_i.min()) - 2)
+            tx1 = min(cw_c, int(xs_i.max()) + 3)
+            cell_gray_t = cell_gray[ty0:ty1, tx0:tx1]
+            cell_col_t = col_src[iy0 + ty0 : iy0 + ty1, ix0 + tx0 : ix0 + tx1]
+            pad_x = max(18, (ty1 - ty0) // 3)
+            pad_y = max(10, (ty1 - ty0) // 5)
+            p_gray = _pad_cell_crop(cell_gray_t, pad_x, pad_y)
+            p_col = _pad_cell_crop(cell_col_t, pad_x, pad_y)
+            # Use clean normalized grayscale for cell OCR so CLAHE noise doesn't confuse narrow digits.
+            items.append((cell, p_gray, p_gray, p_col))
+
+    if not items:
+        return
+
+    per_cell_hyps: list[dict[str, Hypothesis]] = [{} for _ in items]
+    case_aware: dict[str, bool] = {}
+
+    for name in wanted:
+        cancel_check()
+        eng = engines.get(name)
+        if eng is None or not eng.ensure_loaded():
+            continue
+        case_aware[name] = bool(getattr(eng, "case_aware", True))
+        try:
+            if name == "paddle" and getattr(eng, "_rec", None) is not None:
+                from .engines.textnorm import detokenize_tokens
+
+                crops = [it[3] for it in items]
+                with eng._lock:
+                    rec_results = list(eng._rec.predict(crops))
+                for ci, r in enumerate(rec_results):
+                    raw_text = r["rec_text"][0] if isinstance(r["rec_text"], (tuple, list)) else r["rec_text"]
+                    txt = str(raw_text).strip()
+                    sc = float(r["rec_score"]) if r.get("rec_score") is not None else None
+                    tokens = detokenize_tokens([Token(tok, sc) for tok in txt.split()]) if txt else []
+                    per_cell_hyps[ci][name] = _nfc_hypothesis(
+                        name, Hypothesis(name, " ".join(t.text for t in tokens), sc, tokens)
+                    )
+            else:
+                for ci, (_cell, p_gray, p_enh, p_col) in enumerate(items):
+                    cancel_check()
+                    ch, cw = p_gray.shape[:2]
+                    quad = [[0.0, 0.0], [float(cw), 0.0], [float(cw), float(ch)], [0.0, float(ch)]]
+                    c_prep = Prepared(
+                        original=p_col,
+                        color=p_col,
+                        gray=p_gray,
+                        normalized=p_gray,
+                        enhanced=p_enh,
+                        binary=p_enh,
+                    )
+                    c_line = Line(
+                        id=ci,
+                        box=(0, 0, cw, ch),
+                        quad=quad,
+                        segments=[{"box": (0, 0, cw, ch), "quad": quad, "text": "", "score": None, "words": []}],
+                    )
+                    res = eng.read(c_prep, [c_line])
+                    if res:
+                        per_cell_hyps[ci][name] = _nfc_hypothesis(name, res[0])
+        except Cancelled:
+            raise
+        except Exception as ex:
+            log.warning("bordered table cell OCR failed for engine %s: %s", name, ex)
+
+    for ci, (cell, _pg, _pe, _pc) in enumerate(items):
+        hyps_map = per_cell_hyps[ci]
+        if not hyps_map:
+            continue
+        words = rover.vote(
+            hyps_map,
+            eff_weights,
+            case_aware,
+            lex,
+            writer_lexicon=writer_lex,
+        )
+        text = " ".join(wd.text for wd in words).strip()
+        cell.text = text
+        cell.conf = round(sum(wd.conf for wd in words) / len(words), 3) if words else None
+
+
 def run_page(
     index: int,
     bgr,
@@ -505,13 +654,25 @@ def run_page(
             {"detector": opts.detector, "preprocess": asdict(opts.preprocess)},
             engine_name=f"detect:{opts.detector}",
             model_artifact_sha256=_detector_model_sig(opts.detector),
-            decode_opts={"detect_only": use_detect_only, "crnn_votes": opts.crnn_votes, "read_version": READ_VERSION},
+            decode_opts={
+                "detect_only": use_detect_only,
+                "crnn_votes": opts.crnn_votes,
+                "detect_tables": opts.detect_tables,
+                "read_version": READ_VERSION,
+            },
         )
 
     _check()
+    bordered_tables: list[tables.Table] = []
+    if opts.detect_tables:
+        with _profile_stage(profiler, "tables_bordered"):
+            bordered_tables = tables.detect_bordered_tables(prep.gray)
+    bordered_table_boxes = [tb.box for tb in bordered_tables]
+
     t = time.perf_counter()
     progress("detect", "start", {"page": index})
     det_cached = False
+    rescued_count = 0
     with _profile_stage(profiler, "detect"):
         if active_cache is not None:
             _prepare_detector_for_sig(opts.detector)
@@ -532,9 +693,33 @@ def run_page(
                 if not opts.crnn_votes and _is_line_mode(engines.get("crnn")):  # loaded by another run
                     det_kw["line_mode_fast"] = False
                 lines, detector = detect_lines(prep, **det_kw)
+            # SC-016-02: Ruling-blind missing-line rescue in uncovered margins and interior gaps.
+            t_rescue = time.perf_counter()
+            lines, rescued_count = rescue_missing_lines(lines, prep, table_boxes=bordered_table_boxes or None)
+            if rescued_count > 0:
+                timings["line_rescue"] = (time.perf_counter() - t_rescue) * 1000
+                detector = f"{detector} (+{rescued_count} rescued)"
             det_call_ms = (time.perf_counter() - t_det_call) * 1000
             if active_cache is not None:
                 active_cache.put_tier1(_detect_key(), serialize_lines(lines, detector), compute_ms=det_call_ms)
+        # SC-016-03: Exclude raw full-line boxes overlapping detected bordered tables so cell OCR handles them cleanly.
+        if bordered_table_boxes and lines:
+            filtered = [
+                ln for ln in lines
+                if not any(tables.line_overlaps_table(ln.box, tb) for tb in bordered_table_boxes)
+            ]
+            if len(filtered) != len(lines):
+                lines = [
+                    Line(
+                        id=idx,
+                        box=ln.box,
+                        quad=ln.quad,
+                        segments=ln.segments,
+                        crop_box=ln.crop_box,
+                        flags=list(ln.flags),
+                    )
+                    for idx, ln in enumerate(filtered)
+                ]
         h, w = prep.gray.shape[:2]
         all_boxes = [line.box for line in lines]
         detection_report = validate_lines(lines, w, h, prep.gray)
@@ -1006,6 +1191,24 @@ def run_page(
         timings["coherence"] = (time.perf_counter() - t_coh) * 1000
         progress("coherence", "done", {"page": index, "ms": round(timings["coherence"]), "edits": len(coherence_edits), "cached": coh_cached})
 
+    if opts.dictionary_postprocess:
+        _check()
+        t_dict = time.perf_counter()
+        progress("dictionary", "start", {"page": index})
+        with _profile_stage(profiler, "dictionary"):
+            result_lines, raw_dict_edits = lexicon_post.correct_lines_dictionary(
+                result_lines,
+                scope=opts.dictionary_scope,
+                lock_threshold=opts.coherence_lock_threshold,
+                lexicon=lexicon(),
+                session_lexicon=sess_lex or (writer_lex_now if writer_lex_now else None),
+                writer_bigrams=writer_bigrams_now or None,
+            )
+            dict_edits = [asdict(e) for e in raw_dict_edits]
+            coherence_edits.extend(dict_edits)
+        timings["dictionary"] = (time.perf_counter() - t_dict) * 1000
+        progress("dictionary", "done", {"page": index, "ms": round(timings["dictionary"]), "edits": len(dict_edits)})
+
     if session_lexicon is not None:
         session_lexicon.observe_lines(result_lines)
     if active_writer is not None and active_writer is not session_lexicon:
@@ -1036,11 +1239,33 @@ def run_page(
         t_tbl = time.perf_counter()
         progress("tables", "start", {"page": index})
         with _profile_stage(profiler, "tables"):
-            detected = tables.detect_tables(prep.gray, lines=lines, page_w=w, page_h=h)
+            if bordered_tables:
+                _read_bordered_table_cells(
+                    prep,
+                    bordered_tables,
+                    wanted,
+                    eff_weights,
+                    lexicon(),
+                    writer_lex_now,
+                    _check,
+                )
             _check()
-            if detected:
-                associated = tables.associate_lines_to_tables(detected, result_lines)
-                page_tables = [tables.table_to_dict(tbl) for tbl in associated]
+            merged_tables: list[tables.Table] = list(bordered_tables)
+            borderless = tables.detect_borderless_tables(lines, w, h)
+            if borderless:
+                new_borderless = [
+                    bt for bt in borderless
+                    if not any(tables._box_iou(bt.box, existing.box) > 0.3 for existing in merged_tables)
+                ]
+                if new_borderless:
+                    associated_bl = tables.associate_lines_to_tables(new_borderless, result_lines)
+                    merged_tables.extend(associated_bl)
+            if merged_tables:
+                reindexed = tables._reindex_tables(merged_tables)
+                for tbl in reindexed:
+                    before_count = sum(1 for ln in result_lines if ln.box[1] < tbl.box[1])
+                    tbl.reading_order = before_count
+                page_tables = [tables.table_to_dict(tbl) for tbl in reindexed]
         timings["tables"] = (time.perf_counter() - t_tbl) * 1000
         progress("tables", "done", {"page": index, "ms": round(timings["tables"]), "tables": len(page_tables)})
 

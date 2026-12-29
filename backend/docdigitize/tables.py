@@ -987,6 +987,102 @@ def table_to_markdown(table: Table) -> str:
     return "\n".join(lines)
 
 
+def inset_cell_box(box: Box, page_w: int, page_h: int) -> Box:
+    """Inset a bordered table cell box slightly to exclude grid lines before cell-level OCR."""
+    x0, y0, x1, y1 = box
+    cw = max(1, x1 - x0)
+    ch = max(1, y1 - y0)
+    dx = max(4, min(10, cw // 10))
+    dy = max(4, min(10, ch // 12))
+    ix0 = x0 + dx
+    ix1 = x1 - dx
+    iy0 = y0 + dy
+    iy1 = y1 - dy
+    if ix1 - ix0 < 4:
+        ix0, ix1 = x0 + 1, x1 - 1
+    if iy1 - iy0 < 4:
+        iy0, iy1 = y0 + 1, y1 - 1
+    ix0 = max(0, min(max(0, page_w - 1), ix0))
+    iy0 = max(0, min(max(0, page_h - 1), iy0))
+    ix1 = max(ix0 + 1, min(page_w, ix1)) if page_w > 0 else max(ix0 + 1, ix1)
+    iy1 = max(iy0 + 1, min(page_h, iy1)) if page_h > 0 else max(iy0 + 1, iy1)
+    return (ix0, iy0, ix1, iy1)
+
+
+def line_overlaps_table(line_box: Box, table_box: Box, min_frac: float = 0.5) -> bool:
+    """True when a line's center lies inside `table_box` or at least `min_frac` of its area overlaps."""
+    lx0, ly0, lx1, ly1 = line_box
+    tx0, ty0, tx1, ty1 = table_box
+    cx = (lx0 + lx1) / 2.0
+    cy = (ly0 + ly1) / 2.0
+    if tx0 <= cx <= tx1 and ty0 <= cy <= ty1:
+        return True
+    ix0 = max(lx0, tx0)
+    iy0 = max(ly0, ty0)
+    ix1 = min(lx1, tx1)
+    iy1 = min(ly1, ty1)
+    iw = max(0, ix1 - ix0)
+    ih = max(0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0:
+        return False
+    line_area = max(1, max(0, lx1 - lx0) * max(0, ly1 - ly0))
+    return (inter / line_area) >= min_frac
+
+
+def interleave_lines_and_tables(
+    lines: list[dict],
+    final_line_texts: list[str],
+    page_tables: list[dict],
+) -> list[dict]:
+    """Emit prose lines and valid tables in vertical reading order, suppressing lines inside tables."""
+    valid_tables = [
+        t for t in (page_tables or [])
+        if isinstance(t, dict) and int(t.get("rows") or 0) > 0 and int(t.get("cols") or 0) > 0
+    ]
+    if not valid_tables:
+        blocks: list[dict] = []
+        for idx, (ln, txt) in enumerate(zip(lines, final_line_texts)):
+            if not txt:
+                continue
+            box = ln.get("box") or [0, idx, 0, idx]
+            blocks.append({"kind": "line", "y0": float(box[1]), "order": idx, "box": box, "text": txt, "line": ln})
+        return blocks
+
+    table_line_ids: set[int] = set()
+    table_boxes: list[Box] = []
+    for tbl in valid_tables:
+        tb = _as_box(tbl.get("box"))
+        if tb is not None:
+            table_boxes.append(tb)
+        for cell in tbl.get("cells") or []:
+            for lid in cell.get("line_ids") or []:
+                if isinstance(lid, int) and not isinstance(lid, bool):
+                    table_line_ids.add(lid)
+
+    blocks = []
+    for idx, (ln, txt) in enumerate(zip(lines, final_line_texts)):
+        if not txt:
+            continue
+        lid = ln.get("id")
+        if isinstance(lid, int) and lid in table_line_ids:
+            continue
+        lbox = _as_box(ln.get("box"))
+        if lbox is not None and any(line_overlaps_table(lbox, tb) for tb in table_boxes):
+            continue
+        y0 = float(lbox[1]) if lbox is not None else float(idx)
+        blocks.append({"kind": "line", "y0": y0, "order": idx, "box": ln.get("box"), "text": txt, "line": ln})
+
+    base_order = len(lines)
+    for tidx, tbl in enumerate(valid_tables):
+        tb = _as_box(tbl.get("box"))
+        y0 = float(tb[1]) if tb is not None else float(base_order + tidx)
+        blocks.append({"kind": "table", "y0": y0, "order": base_order + tidx, "table": tbl})
+
+    blocks.sort(key=lambda b: (b["y0"], b["order"]))
+    return blocks
+
+
 def table_to_dict(table: Table) -> dict:
     """Export table to a JSON-serializable dictionary with boxes represented as lists."""
     safe_conf = table.confidence if (isinstance(table.confidence, (int, float)) and not isinstance(table.confidence, bool) and math.isfinite(table.confidence)) else 0.0

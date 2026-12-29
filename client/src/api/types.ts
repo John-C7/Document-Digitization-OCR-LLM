@@ -43,6 +43,8 @@ export interface RunOptions {
   coherence_lambda?: number;
   coherence_lock_threshold?: number;
   coherence_min_delta?: number;
+  dictionary_postprocess?: boolean;
+  dictionary_scope?: 'uncertain' | 'all';
   multiview_retry_below?: number | null;
   bypass_cache?: boolean;
   writer_id?: string | null;

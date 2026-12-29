@@ -15,6 +15,9 @@ export interface StudioSettings {
   coherence_backend: 'ngram' | 'mlm_onnx';
   coherence_lambda: number;
   coherence_lock_threshold: number;
+  detect_tables: boolean;
+  dictionary_postprocess: boolean;
+  dictionary_scope: 'uncertain' | 'all';
   bypass_cache: boolean;
 }
 
@@ -34,6 +37,9 @@ export function defaults(weights: Partial<Record<EngineName, number>> = FALLBACK
     coherence_backend: 'ngram',
     coherence_lambda: 0.35,
     coherence_lock_threshold: 0.85,
+    detect_tables: true,
+    dictionary_postprocess: false,
+    dictionary_scope: 'uncertain',
     bypass_cache: false,
   };
 }
@@ -47,6 +53,9 @@ export function load(): StudioSettings | null {
     const backend = s.coherence_backend === 'mlm_onnx' || s.coherence_backend === 'ngram'
       ? s.coherence_backend
       : d.coherence_backend;
+    const dictScope = s.dictionary_scope === 'all' || s.dictionary_scope === 'uncertain'
+      ? s.dictionary_scope
+      : d.dictionary_scope;
     return {
       preprocess: { ...d.preprocess, ...s.preprocess },
       enabled: { ...d.enabled, ...s.enabled },
@@ -63,6 +72,10 @@ export function load(): StudioSettings | null {
         typeof s.coherence_lock_threshold === 'number' && Number.isFinite(s.coherence_lock_threshold)
           ? Math.min(1, Math.max(0, s.coherence_lock_threshold))
           : d.coherence_lock_threshold,
+      detect_tables: typeof s.detect_tables === 'boolean' ? s.detect_tables : d.detect_tables,
+      dictionary_postprocess:
+        typeof s.dictionary_postprocess === 'boolean' ? s.dictionary_postprocess : d.dictionary_postprocess,
+      dictionary_scope: dictScope,
       bypass_cache: typeof s.bypass_cache === 'boolean' ? s.bypass_cache : d.bypass_cache,
     };
   } catch {
@@ -114,11 +127,18 @@ export function toOptions(s: StudioSettings): RunRequestOptions {
   };
   const moved = engines.filter((e) => s.custom_weights[e] !== undefined);
   if (moved.length) opts.weights = Object.fromEntries(moved.map((e) => [e, s.custom_weights[e]]));
+  if (s.detect_tables) {
+    opts.detect_tables = true;
+  }
   if (s.coherence_rescore) {
     opts.coherence_rescore = true;
     opts.coherence_backend = s.coherence_backend;
     opts.coherence_lambda = s.coherence_lambda;
     opts.coherence_lock_threshold = s.coherence_lock_threshold;
+  }
+  if (s.dictionary_postprocess) {
+    opts.dictionary_postprocess = true;
+    opts.dictionary_scope = s.dictionary_scope;
   }
   if (s.bypass_cache) {
     opts.bypass_cache = true;

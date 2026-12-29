@@ -210,6 +210,9 @@ def _options(raw: str | None) -> RunOptions:
     coherence_min_delta = o.get("coherence_min_delta", 0.15)
     if isinstance(coherence_min_delta, bool) or not isinstance(coherence_min_delta, (int, float)) or not 0 <= coherence_min_delta <= 5:
         raise InputError("coherence_min_delta must be a number from 0 to 5")
+    dictionary_scope = o.get("dictionary_scope", "uncertain")
+    if dictionary_scope not in ("uncertain", "all"):
+        raise InputError("dictionary_scope must be uncertain or all")
     multiview_retry_below = o.get("multiview_retry_below")
     if multiview_retry_below is not None and (
         isinstance(multiview_retry_below, bool)
@@ -241,6 +244,8 @@ def _options(raw: str | None) -> RunOptions:
                       coherence_lambda=float(coherence_lambda),
                       coherence_lock_threshold=float(coherence_lock_threshold),
                       coherence_min_delta=float(coherence_min_delta),
+                      dictionary_postprocess=bool(o.get("dictionary_postprocess", False)),
+                      dictionary_scope=dictionary_scope,
                       multiview_retry_below=float(multiview_retry_below) if multiview_retry_below is not None else None,
                       bypass_cache=bypass_cache,
                       writer_id=writer_id)
@@ -984,7 +989,7 @@ EXPORTS = {"txt": "text/plain; charset=utf-8", "md": "text/markdown; charset=utf
 
 
 @app.get("/api/runs/{run_id}/export/{fmt}")
-def export_run(run_id: str, fmt: str):
+def export_run(run_id: str, fmt: str, mode: str = "digitized"):
     if fmt not in EXPORTS:
         raise NotFound("Export formats: txt, md, json, alto, page, pdf, csv.")
     run = runs.load(run_id)
@@ -993,14 +998,23 @@ def export_run(run_id: str, fmt: str):
         data, media, filename = export.to_page(run, stem)
         return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
     if fmt == "pdf":
-        images = []
-        for p in run["pages"]:
-            try:
-                img_path = runs.page_image(run_id, p["index"], "deskewed")
-            except NotFound:
-                img_path = runs.page_image(run_id, p["index"], "original")
-            images.append(img_path.read_bytes())
-        body: bytes | str = export.to_pdf(run, images)
+        if mode == "digitized":
+            body: bytes | str = export.to_digitized_pdf(run)
+            dl_name = f"{stem}.pdf"
+        elif mode == "searchable":
+            images = []
+            for p in run["pages"]:
+                try:
+                    img_path = runs.page_image(run_id, p["index"], "deskewed")
+                except NotFound:
+                    img_path = runs.page_image(run_id, p["index"], "original")
+                images.append(img_path.read_bytes())
+            body = export.to_pdf(run, images)
+            dl_name = f"{stem}_searchable.pdf"
+        else:
+            raise InputError("pdf mode must be 'digitized' or 'searchable'.")
+        return Response(body, media_type=EXPORTS["pdf"],
+                        headers={"Content-Disposition": f'attachment; filename="{dl_name}"'})
     else:
         body = {"txt": export.to_text, "md": export.to_markdown, "json": export.to_json,
                 "alto": export.to_alto, "csv": export.to_tables_csv}[fmt](run)
