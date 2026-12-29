@@ -61,7 +61,7 @@ Every one of these returns 422 with `{error}`.
 - `json` (the whole run);
 - `alto` (ALTO v4 XML with a TextLine per line and a String per word, with position and `WC`
   confidence);
-- `pdf` (searchable: the page image under invisible text, stretched over each line box).
+- `pdf` (defaults to `mode=digitized`: clean typeset PDF with visible final text and vector tables; `?mode=searchable` returns the scanned page image under invisible text stretched over each line box — see `SC-016-01`).
 
 The final text (008: the review, then the correction, then the consensus) is used. Downloads get a safe file name.
 

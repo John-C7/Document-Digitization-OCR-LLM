@@ -41,6 +41,9 @@ _CURRENCY_RE = re.compile(
 )
 _ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)$", re.I)
 _CODE_ID_RE = re.compile(r"^(?=[A-Za-z0-9_\-/]*\d)(?=[A-Za-z0-9_\-/]*[A-Za-z\-_/])[A-Za-z0-9_\-/]{2,}$")
+_UNIT_SLASH_RE = re.compile(r"^[A-Za-z]{1,4}(?:\^?-?\d)?/[A-Za-z]{1,4}(?:\^?-?\d)?$")
+_DOMAIN_OR_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]*\.[A-Za-z0-9][A-Za-z0-9._\-]*$")
+_CODE_SYNTAX_CHARS = frozenset("()[]{}<>=@\\:_/+-*")
 _VOWELS = frozenset("aeiouyAEIOUY")
 _CONSONANT_RUN_RE = re.compile(r"[^aeiouyAEIOUY\W\d_]{4,}")
 _TRIPLE_CHAR_RE = re.compile(r"(.)\1\1", re.I)
@@ -156,6 +159,31 @@ def is_protected_numeric_token(token: str) -> bool:
         return True
     if _CODE_ID_RE.match(core):
         return True
+    return False
+
+
+def is_protected_technical_token(token: str) -> bool:
+    """True for units, variables, camelCase/PascalCase, snake/kebab case, domains, acronyms, and code."""
+    if not token:
+        return False
+    lead, core, trail = _split_edges(token)
+    if not core:
+        return False
+    if _UNIT_SLASH_RE.match(core) or _DOMAIN_OR_FILE_RE.match(core):
+        return True
+    if any(ch in _CODE_SYNTAX_CHARS for ch in core):
+        return True
+    if len(core) == 1 and core.isalpha() and core.casefold() not in ("a", "i"):
+        return True
+    if any(ch in "@#$" for ch in lead) or ("::" in token) or ("->" in token) or ("=>" in token):
+        return True
+    if len(core) >= 2 and core.isalpha() and core.isupper():
+        return True
+    # camelCase or PascalCase with internal uppercase after lowercase (e.g. ngOnInit, TypeScript).
+    if len(core) >= 3 and core.isalpha():
+        has_lower_to_upper = any(core[i].islower() and core[i + 1].isupper() for i in range(len(core) - 1))
+        if has_lower_to_upper:
+            return True
     return False
 
 
@@ -419,6 +447,8 @@ def _build_candidates_for_slot(
     seen: set[str] = {winner}
 
     # Source 2: competing OCR engine votes.
+    # Keep competing votes on the same ROVER vote-share scale as `winner_ocr`, strictly below
+    # `winner_ocr`, so a losing engine's uncalibrated raw confidence cannot blindly overturn ROVER.
     competing_votes: list[tuple[str, float, str]] = []
     votes_by_text: dict[str, list[str]] = {}
     for eng, tok in (w.votes or {}).items():
@@ -430,17 +460,24 @@ def _build_candidates_for_slot(
         if cleaned == winner:
             continue
         votes_by_text.setdefault(cleaned, []).append(eng)
+    n_comp = max(1, len(votes_by_text))
+    winner_conf = max(1e-3, min(1.0, float(w.conf)))
     for vote_text, engs in votes_by_text.items():
         raw_confs = [
             float(w.raw_confs[e])
             for e in engs
             if w.raw_confs and w.raw_confs.get(e) is not None
         ]
+        # Share remaining probability mass (1 - winner_conf), modulated mildly by raw engine conf,
+        # and capped strictly below the ROVER winner share.
+        base_share = max(0.05, (1.0 - winner_conf) / n_comp)
         if raw_confs:
-            est_conf = sum(raw_confs) / len(raw_confs)
+            avg_raw = max(0.05, min(1.0, sum(raw_confs) / len(raw_confs)))
+            est_share = base_share * (0.7 + 0.3 * avg_raw)
         else:
-            est_conf = min(0.75, 0.45 + 0.1 * len(engs))
-        vote_ocr = math.log(max(1e-3, min(1.0, est_conf)))
+            est_share = base_share
+        capped_share = max(0.05, min(winner_conf - 0.05, est_share)) if winner_conf > 0.1 else max(0.01, winner_conf * 0.85)
+        vote_ocr = min(winner_ocr - 0.05, math.log(max(1e-3, min(1.0, capped_share))))
         competing_votes.append((vote_text, vote_ocr, f"engine_vote:{','.join(engs)}"))
 
     for vote_text, vote_ocr, reason in competing_votes:
@@ -611,6 +648,8 @@ def rescore_lines(
                 continue
 
             numeric_protected = is_protected_numeric_token(w.text)
+            if is_protected_technical_token(w.text):
+                continue
             proper_noun = is_mid_sentence_proper_noun(new_words, wi)
 
             candidates = _build_candidates_for_slot(

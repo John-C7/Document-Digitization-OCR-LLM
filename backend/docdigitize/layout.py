@@ -599,6 +599,21 @@ def validate_lines(
                 )
             )
 
+    # Missing-line check in top margin (0 .. first line).
+    if ordered[0].box[1] > 2.0 * median_height and gray_2d is not None:
+        top_gap = ordered[0].box[1]
+        if _gap_has_ink(gray_2d, page_bg, 0, top_gap):
+            issues.append(
+                DetectionIssue(
+                    kind="missing_line",
+                    severity="warning",
+                    message=f"Possible missing line in top margin ({top_gap}px > 2.0x median height ({median_height:.1f}px) contains ink)",
+                    line_id=None,
+                    box=(0, 0, page_width, top_gap),
+                )
+            )
+            suspicious_missing_count += 1
+
     # Missing-line check across consecutive sorted lines.
     for prev, curr, gap in zip(ordered, ordered[1:], gaps):
         if gap <= 0:
@@ -644,6 +659,22 @@ def validate_lines(
                     message=f"Possible missing line between {prev.id} and {curr.id} ({reason})",
                     line_id=None,
                     box=gap_box,
+                )
+            )
+            suspicious_missing_count += 1
+
+    # Missing-line check in bottom margin (last line .. page_height).
+    bottom_start = max(ln.box[3] for ln in ordered)
+    bottom_gap = page_height - bottom_start
+    if bottom_gap > 2.0 * median_height and gray_2d is not None:
+        if _gap_has_ink(gray_2d, page_bg, bottom_start, page_height):
+            issues.append(
+                DetectionIssue(
+                    kind="missing_line",
+                    severity="warning",
+                    message=f"Possible missing line in bottom margin ({bottom_gap}px > 2.0x median height ({median_height:.1f}px) contains ink)",
+                    line_id=None,
+                    box=(0, max(0, bottom_start), page_width, page_height),
                 )
             )
             suspicious_missing_count += 1
@@ -956,3 +987,308 @@ def apply_manual_line_overrides(
             raise ValueError(f"Unknown line override action: {action!r}")
 
     return sorted(by_id.values(), key=lambda ln: ((ln.box[1] + ln.box[3]) / 2.0, ln.box[0], ln.id))
+
+
+def _vertical_rule_mask(gray: np.ndarray) -> np.ndarray:
+    """Detect long vertical margin/border lines so they don't trigger Sobel-x stroke energy."""
+    h, w = gray.shape[:2]
+    if h < 40 or w < 20 or float(gray.std()) < 2.0:
+        return np.zeros((h, w), dtype=np.uint8)
+    inv = 255 - gray
+    _, bw = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    v_len = max(35, min(h // 12 if h >= 420 else h // 2, 120))
+    v_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    v_rules = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_kern)
+    return cv2.dilate(v_rules, np.ones((3, 7), np.uint8))
+
+
+def _split_tall_band_ruling_blind(
+    edge_ink: np.ndarray,
+    row_prof: np.ndarray,
+    smooth: np.ndarray,
+    y0: int,
+    y1: int,
+    ref_h: float,
+    min_line_h: int,
+) -> list[tuple[int, int]]:
+    """Split a tall band at valleys, using central-50% projection when full width is smeared."""
+    min_sub = max(min_line_h, int(round(0.45 * min(ref_h, 72.0))))
+    h, w = edge_ink.shape[:2]
+    cx0, cx1 = w // 4, max(w // 4 + 1, (3 * w) // 4)
+    center_prof = edge_ink[:, cx0:cx1].sum(axis=1).astype(np.float64)
+    c_win = np.hanning(11)
+    c_win /= c_win.sum()
+    center_smooth = np.convolve(center_prof, c_win, mode="same") if h >= 11 else center_prof
+
+    # Check both full-width and central-50% valleys whenever a band could contain >= 2 lines.
+    split_floor = min(1.45 * ref_h, 96.0)
+    if (y1 - y0) <= split_floor:
+        return [(y0, y1)]
+    parts = _split_band_at_valleys(row_prof, smooth, y0, y1, valley_ratio=0.45, min_sub_height=min_sub)
+
+    out: list[tuple[int, int]] = []
+    stack = list(reversed(parts))
+    while stack:
+        sy0, sy1 = stack.pop()
+        bh = sy1 - sy0
+        if bh <= split_floor or bh < 2 * min_sub + 2:
+            out.append((sy0, sy1))
+            continue
+        sub = _split_band_at_valleys(
+            center_prof, center_smooth, sy0, sy1, valley_ratio=0.42 if bh <= 1.65 * ref_h else 0.72, min_sub_height=min_sub
+        )
+        if len(sub) > 1:
+            for item in reversed(sub):
+                stack.append(item)
+        elif bh >= 1.8 * ref_h:
+            lo = sy0 + min_sub
+            hi = sy1 - min_sub
+            if hi > lo:
+                window = center_smooth[lo:hi]
+                rel = int(np.argmin(window))
+                mid = lo + rel
+                stack.append((mid + 1, sy1))
+                stack.append((sy0, mid))
+            else:
+                out.append((sy0, sy1))
+        else:
+            out.append((sy0, sy1))
+    return sorted(out)
+
+
+def detect_ruling_blind_bands(
+    gray: np.ndarray,
+    *,
+    y_min: int = 0,
+    y_max: int | None = None,
+    min_line_h: int = 16,
+    ref_line_h: float | None = None,
+    page_bg: float | None = None,
+    v_rule_mask: np.ndarray | None = None,
+) -> list[Box]:
+    """Find handwritten/printed text bands using |Sobel_x| gated by dark foreground ink.
+
+    Horizontal ruled notebook lines produce near-zero horizontal gradient (|dI/dx|), and faint
+    reverse-side bleed-through fails the dark foreground gate relative to `page_bg`.
+    """
+    if gray is None or gray.size == 0:
+        return []
+    if gray.ndim == 3:
+        gray_2d = gray[:, :, 0] if gray.shape[2] == 1 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    else:
+        gray_2d = gray
+    h, w = gray_2d.shape[:2]
+    if w < 30 or h < min_line_h:
+        return []
+    ry0 = max(0, int(y_min))
+    ry1 = h if y_max is None else min(h, int(y_max))
+    if ry1 - ry0 < min_line_h:
+        return []
+
+    sub = gray_2d[ry0:ry1, :]
+    h_s = sub.shape[0]
+    bg = float(page_bg) if page_bg is not None else float(np.percentile(gray_2d, 90))
+
+    gx = np.abs(cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3))
+    if v_rule_mask is not None and v_rule_mask.shape == (h, w):
+        v_sub = v_rule_mask[ry0:ry1, :]
+    else:
+        v_sub = _vertical_rule_mask(sub)
+    gx[v_sub > 0] = 0.0
+
+    # Suppress outer page edges (notebook spine / photo border).
+    edge_m = max(4, int(0.008 * w))
+    if edge_m * 2 < w:
+        gx[:, :edge_m] = 0.0
+        gx[:, w - edge_m :] = 0.0
+
+    # Gate by dark foreground ink so faint bleed-through and pale ruled lines are ignored.
+    fg_raw = (sub.astype(np.float32) < (bg - 35.0)).astype(np.uint8)
+    fg_ink = cv2.dilate(fg_raw, np.ones((3, 3), np.uint8))
+    edge_ink = ((gx > 35.0) & (fg_ink > 0)).astype(np.uint8)
+
+    if int(edge_ink.sum()) < max(30, int(0.015 * w)):
+        return []
+
+    row_prof = edge_ink.sum(axis=1).astype(np.float64)
+    if h_s >= 15:
+        win = np.hanning(15)
+        win /= win.sum()
+        smooth = np.convolve(row_prof, win, mode="same")
+    else:
+        smooth = _smooth_1d(row_prof)
+
+    thresh = max(12.0, 0.16 * max(float(np.percentile(smooth, 95)), 1.0))
+    on = smooth >= thresh
+    raw_bands: list[tuple[int, int]] = []
+    start: int | None = None
+    for y, active in enumerate(on):
+        if active and start is None:
+            start = y
+        elif not active and start is not None:
+            if y - start >= max(10, min_line_h - 4):
+                raw_bands.append((start, y))
+            start = None
+    if start is not None and h_s - start >= max(10, min_line_h - 4):
+        raw_bands.append((start, h_s))
+
+    if not raw_bands:
+        return []
+
+    ref_h = float(ref_line_h) if ref_line_h is not None and ref_line_h > 0 else 56.0
+    min_w = max(24, int(0.05 * w))
+    boxes: list[Box] = []
+    for by0, by1 in raw_bands:
+        sub_bands = _split_tall_band_ruling_blind(edge_ink, row_prof, smooth, by0, by1, ref_h, min_line_h)
+        for sy0, sy1 in sub_bands:
+            if sy1 - sy0 < min_line_h:
+                continue
+            band_mask = edge_ink[sy0:sy1, :]
+            col_prof = band_mask.sum(axis=0)
+            xs = np.flatnonzero(col_prof >= 2)
+            if xs.size < 6:
+                continue
+            bx0 = max(0, int(xs[0]) - 6)
+            bx1 = min(w, int(xs[-1]) + 7)
+            bw = bx1 - bx0
+            if bw < min_w:
+                continue
+            stroke_sum = int(band_mask[:, bx0:bx1].sum())
+            if stroke_sum < max(30, int(0.4 * bw)):
+                continue
+            # Also confirm real foreground dark pixel density inside the trimmed box.
+            fg_band = fg_raw[sy0:sy1, bx0:bx1]
+            if float(fg_band.mean()) < 0.008:
+                continue
+            # Trim empty vertical edges using dark edge pixels, then pad modestly.
+            nz_y = np.flatnonzero(band_mask[:, bx0:bx1].sum(axis=1) >= 2)
+            if nz_y.size > 0:
+                ty0 = sy0 + int(nz_y[0])
+                ty1 = sy0 + int(nz_y[-1]) + 1
+            else:
+                ty0, ty1 = sy0, sy1
+            if ty1 - ty0 < min_line_h - 4:
+                continue
+            gy0 = max(ry0, ry0 + ty0 - 4)
+            gy1 = min(ry1, ry0 + ty1 + 4)
+            boxes.append((bx0, gy0, bx1, gy1))
+    return boxes
+
+
+def _overlaps_any_box(cand: Box, existing: list[Box], *, v_thresh: float = 0.45) -> bool:
+    cx = (cand[0] + cand[2]) / 2.0
+    cy = (cand[1] + cand[3]) / 2.0
+    ch = max(1, cand[3] - cand[1])
+    for ex in existing:
+        if ex[0] <= cx <= ex[2] and ex[1] <= cy <= ex[3]:
+            return True
+        h_ov = min(cand[2], ex[2]) - max(cand[0], ex[0])
+        if h_ov <= 0:
+            continue
+        v_ov = min(cand[3], ex[3]) - max(cand[1], ex[1])
+        if v_ov <= 0:
+            continue
+        eh = max(1, ex[3] - ex[1])
+        if (v_ov / min(ch, eh)) > v_thresh:
+            return True
+    return False
+
+
+def rescue_missing_lines(
+    lines: list[Line],
+    prep: Prepared,
+    *,
+    table_boxes: list[Box] | None = None,
+) -> tuple[list[Line], int]:
+    """Recover text lines missed by primary detection in top/bottom margins and interior gaps.
+
+    Skips short strips and single-line crops so single-line benchmarks are unaffected.
+    """
+    gray = prep.normalized if prep.normalized is not None and prep.normalized.size > 0 else prep.gray
+    if gray is None or gray.size == 0:
+        return lines, 0
+    if gray.ndim == 3:
+        gray_2d = gray[:, :, 0] if gray.shape[2] == 1 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    else:
+        gray_2d = gray
+    h, w = gray_2d.shape[:2]
+    if h < 250 or is_single_line_strip(prep):
+        return lines, 0
+    if float(gray_2d.std()) < 3.0:
+        return lines, 0
+
+    page_bg = float(np.percentile(gray_2d, 90))
+    v_mask = _vertical_rule_mask(gray_2d)
+
+    if lines:
+        heights = [max(1, ln.box[3] - ln.box[1]) for ln in lines]
+        med_h = float(min(140.0, max(24.0, float(np.median(heights)))))
+    else:
+        med_h = 56.0
+
+    min_margin_gap = max(36, int(round(0.85 * med_h)))
+    min_inner_gap = max(32, int(round(0.85 * med_h)))
+
+    zones: list[tuple[int, int]] = []
+    if not lines:
+        zones.append((0, h))
+    else:
+        ordered = sorted(lines, key=lambda ln: (ln.box[1], ln.box[0]))
+        first_y0 = max(0, ordered[0].box[1])
+        if first_y0 >= min_margin_gap:
+            zones.append((0, first_y0))
+        running_y1 = ordered[0].box[3]
+        for ln in ordered[1:]:
+            if ln.box[1] - running_y1 >= min_inner_gap:
+                zones.append((running_y1, ln.box[1]))
+            if ln.box[3] > running_y1:
+                running_y1 = ln.box[3]
+        if h - running_y1 >= min_margin_gap:
+            zones.append((running_y1, h))
+
+    if not zones:
+        return lines, 0
+
+    excl_boxes: list[Box] = [ln.box for ln in lines] + list(table_boxes or [])
+    rescued_boxes: list[Box] = []
+    min_line_h = max(16, int(round(0.32 * med_h)))
+    for z0, z1 in zones:
+        cands = detect_ruling_blind_bands(
+            gray_2d,
+            y_min=z0,
+            y_max=z1,
+            min_line_h=min_line_h,
+            ref_line_h=med_h,
+            page_bg=page_bg,
+            v_rule_mask=v_mask,
+        )
+        for box in cands:
+            if not _overlaps_any_box(box, excl_boxes) and not _overlaps_any_box(box, rescued_boxes):
+                rescued_boxes.append(box)
+
+    if not rescued_boxes:
+        return lines, 0
+
+    rescued_lines = [
+        Line(
+            id=-1,
+            box=b,
+            quad=_axis_quad(b),
+            segments=[seg],
+        )
+        for b, seg in zip(rescued_boxes, segments_from_boxes(rescued_boxes))
+    ]
+    merged = list(lines) + rescued_lines
+    merged.sort(key=lambda ln: ((ln.box[1] + ln.box[3]) / 2.0, ln.box[0]))
+    renumbered = [
+        Line(
+            id=idx,
+            box=ln.box,
+            quad=ln.quad,
+            segments=ln.segments,
+            crop_box=ln.crop_box,
+            flags=list(ln.flags),
+        )
+        for idx, ln in enumerate(merged)
+    ]
+    return renumbered, len(rescued_boxes)

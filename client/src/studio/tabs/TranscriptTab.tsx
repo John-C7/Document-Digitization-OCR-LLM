@@ -22,7 +22,8 @@ const EXPORTS: { fmt: ExportFormat; label: string; title: string; requiresTables
   { fmt: 'json', label: 'JSON', title: 'The full run as JSON, with every vote' },
   { fmt: 'alto', label: 'ALTO XML', title: 'ALTO XML with line and word coordinates' },
   { fmt: 'page', label: 'PAGE XML', title: 'PAGE XML for Transkribus or eScriptorium (a zip for several pages)' },
-  { fmt: 'pdf', label: 'PDF', title: 'Searchable PDF: the page image with an invisible text layer' },
+  { fmt: 'pdf', label: 'PDF (Digitized)', title: 'Clean digitized PDF with typeset text and preserved tables' },
+  { fmt: 'pdf_searchable', label: 'Scan PDF', title: 'Original page image with an invisible searchable text layer' },
   { fmt: 'csv', label: 'Tables CSV', title: 'Detected tables exported as CSV', requiresTables: true },
 ];
 
@@ -60,6 +61,84 @@ interface Props {
 
 function isValidTable(t: Record<string, unknown>): boolean {
   return typeof t.rows === 'number' && t.rows > 0 && typeof t.cols === 'number' && t.cols > 0;
+}
+
+interface TableCellData {
+  row: number;
+  col: number;
+  row_span?: number;
+  col_span?: number;
+  text?: string | null;
+}
+
+function tableToMarkdown(tbl: Record<string, unknown>): string {
+  const rows = Number(tbl.rows ?? 0);
+  const cols = Number(tbl.cols ?? 0);
+  if (rows <= 0 || cols <= 0) return '';
+  const grid = Array.from({ length: rows }, () => Array.from({ length: cols }, () => ''));
+  const cells = Array.isArray(tbl.cells) ? (tbl.cells as TableCellData[]) : [];
+  for (const c of cells) {
+    if (c.row >= 0 && c.row < rows && c.col >= 0 && c.col < cols) {
+      grid[c.row][c.col] = String(c.text ?? '').replace(/[\r\n]+/g, ' ').trim().replace(/[\\|]/g, '\\$&');
+    }
+  }
+  const fmt = (r: string[]) => `| ${r.join(' | ')} |`;
+  return [fmt(grid[0]), `| ${grid[0].map(() => '---').join(' | ')} |`, ...grid.slice(1).map(fmt)].join('\n');
+}
+
+function ExtractedTableCard({ tbl, index }: { tbl: Record<string, unknown>; index: number }) {
+  const rows = Number(tbl.rows ?? 0);
+  const cols = Number(tbl.cols ?? 0);
+  const kind = typeof tbl.kind === 'string' ? tbl.kind : 'table';
+  const cells = Array.isArray(tbl.cells) ? (tbl.cells as TableCellData[]) : [];
+  const covered = new Set<string>();
+  const byPos = new Map<string, TableCellData>();
+  for (const c of cells) {
+    byPos.set(`${c.row}:${c.col}`, c);
+    const rs = Math.max(1, c.row_span ?? 1);
+    const cs = Math.max(1, c.col_span ?? 1);
+    for (let dr = 0; dr < rs; dr++) {
+      for (let dc = 0; dc < cs; dc++) {
+        if (dr !== 0 || dc !== 0) covered.add(`${c.row + dr}:${c.col + dc}`);
+      }
+    }
+  }
+  const md = tableToMarkdown(tbl);
+
+  return (
+    <div className="extracted-table-card" aria-label={`Table ${index + 1}`}>
+      <div className="extracted-table-head">
+        <span className="extracted-table-meta num">
+          Table {index + 1} · {rows}×{cols} · {kind}
+        </span>
+        {md && <CopyButton text={md} label="Copy Markdown" className="btn btn-small btn-quiet" />}
+      </div>
+      <div className="extracted-table-scroll">
+        <table className="extracted-table">
+          <tbody>
+            {Array.from({ length: rows }, (_, r) => (
+              <tr key={r}>
+                {Array.from({ length: cols }, (_, c) => {
+                  const key = `${r}:${c}`;
+                  if (covered.has(key)) return null;
+                  const cell = byPos.get(key);
+                  const rs = Math.max(1, cell?.row_span ?? 1);
+                  const cs = Math.max(1, cell?.col_span ?? 1);
+                  const text = cell?.text ?? '';
+                  const Tag = r === 0 ? 'th' : 'td';
+                  return (
+                    <Tag key={c} rowSpan={rs > 1 ? rs : undefined} colSpan={cs > 1 ? cs : undefined}>
+                      {text}
+                    </Tag>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 export function Summary({ run }: { run: Run }) {
@@ -357,6 +436,15 @@ export function TranscriptTab(props: Props) {
           />
         )}
       </div>
+
+      {page && Array.isArray(page.tables) && page.tables.filter(isValidTable).length > 0 && (
+        <section className="extracted-tables" aria-label="Detected tables">
+          <h3 className="sub-title">Preserved tables</h3>
+          {page.tables.filter(isValidTable).map((tbl, ti) => (
+            <ExtractedTableCard key={String(tbl.id ?? ti)} tbl={tbl} index={ti} />
+          ))}
+        </section>
+      )}
 
       {activeWord && activeWordExists && (
         <WordInspector

@@ -123,10 +123,13 @@ export const api = {
     request<ScriptAnalysis>(`/api/runs/${encodeURIComponent(id)}/scripts`, { signal }),
   getCacheStats: (signal?: AbortSignal) => request<CacheStatsResponse>('/api/cache/stats', { signal }),
   clearCache: () => request<CacheClearResponse>('/api/cache', { method: 'DELETE' }),
-  exportUrl: (id: string, fmt: ExportFormat) => `/api/runs/${encodeURIComponent(id)}/export/${fmt}`,
+  exportUrl: (id: string, fmt: ExportFormat) =>
+    fmt === 'pdf_searchable'
+      ? `/api/runs/${encodeURIComponent(id)}/export/pdf?mode=searchable`
+      : `/api/runs/${encodeURIComponent(id)}/export/${fmt}`,
 };
 
-export type ExportFormat = 'txt' | 'md' | 'json' | 'alto' | 'page' | 'pdf' | 'csv';
+export type ExportFormat = 'txt' | 'md' | 'json' | 'alto' | 'page' | 'pdf' | 'pdf_searchable' | 'csv';
 
 export interface RunInput {
   file?: File;

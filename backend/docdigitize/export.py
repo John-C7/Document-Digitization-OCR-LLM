@@ -17,10 +17,12 @@ import json
 import math
 import re
 import zipfile
+from functools import lru_cache
 from xml.sax.saxutils import escape, quoteattr
 
 from PIL import Image
 
+from . import tables
 from .review import final_lines, final_words
 from .security import neutralize_csv_cell
 
@@ -34,8 +36,39 @@ def _final_word_rows(run: dict, page: dict):
         yield line, [(wi, w, t) for wi, (w, t) in enumerate(zip(line["words"], texts)) if t]
 
 
+def _table_dict_to_plain_text(tbl: dict) -> str:
+    grid = _table_dict_to_csv_rows(tbl)
+    if not grid:
+        return ""
+    widths = [max((len(re.sub(r"[\r\n]+", " ", row[c]).strip()) for row in grid), default=0) for c in range(len(grid[0]))]
+    out: list[str] = []
+    for ri, row in enumerate(grid):
+        cells = [re.sub(r"[\r\n]+", " ", row[c]).strip().ljust(widths[c]) for c in range(len(row))]
+        out.append(" | ".join(cells).rstrip())
+        if ri == 0 and len(grid) > 1:
+            out.append("-+-".join("-" * max(1, widths[c]) for c in range(len(row))))
+    return "\n".join(out)
+
+
 def to_text(run: dict) -> str:
-    return "\n\n".join("\n".join(x for x in final_lines(run, p) if x) for p in run["pages"]).strip() + "\n"
+    parts: list[str] = []
+    for p in run["pages"]:
+        flines = final_lines(run, p)
+        ptables = p.get("tables") or []
+        if ptables:
+            blocks = tables.interleave_lines_and_tables(p.get("lines") or [], flines, ptables)
+            page_chunks: list[str] = []
+            for b in blocks:
+                if b["kind"] == "table":
+                    txt = _table_dict_to_plain_text(b["table"])
+                    if txt:
+                        page_chunks.append(txt)
+                else:
+                    page_chunks.append(b["text"])
+            parts.append("\n".join(page_chunks))
+        else:
+            parts.append("\n".join(x for x in flines if x))
+    return "\n\n".join(parts).strip() + "\n"
 
 
 def to_markdown(run: dict) -> str:
@@ -55,11 +88,26 @@ def to_markdown(run: dict) -> str:
     for p in run["pages"]:
         if len(run["pages"]) > 1:
             body += ["", f"## Page {p['index'] + 1}"]
-        body += ["", *[(x + "  ") for x in final_lines(run, p) if x]]  # two spaces = Markdown line break
-        for tbl in p.get("tables") or []:
-            md_tbl = _table_dict_to_markdown(tbl)
-            if md_tbl:
-                body += ["", md_tbl]
+        flines = final_lines(run, p)
+        ptables = p.get("tables") or []
+        if ptables:
+            blocks = tables.interleave_lines_and_tables(p.get("lines") or [], flines, ptables)
+            body.append("")
+            for b in blocks:
+                if b["kind"] == "table":
+                    md_tbl = _table_dict_to_markdown(b["table"])
+                    if md_tbl:
+                        body += ["", md_tbl, ""]
+                else:
+                    body.append(b["text"] + "  ")
+            # Emit any unsupported/empty tables that interleave_lines_and_tables skipped.
+            for tbl in ptables:
+                if int(tbl.get("rows") or 0) <= 0 or int(tbl.get("cols") or 0) <= 0:
+                    md_tbl = _table_dict_to_markdown(tbl)
+                    if md_tbl:
+                        body += ["", md_tbl]
+        else:
+            body += ["", *[(x + "  ") for x in flines if x]]  # two spaces = Markdown line break
     return "\n".join(head + body) + "\n"
 
 
@@ -86,7 +134,7 @@ def _safe_region_box(raw, w: int, h: int) -> tuple[int, int, int, int]:
 
 
 def _escape_md_cell(text: str) -> str:
-    return re.sub(r"[\r\n]+", " ", text).strip().replace("|", r"\|")
+    return re.sub(r"[\r\n]+", " ", text).strip().replace("\\", r"\\").replace("|", r"\|")
 
 
 def _table_dict_to_csv_rows(tbl: dict) -> list[list[str]]:
@@ -351,6 +399,257 @@ def to_page(run: dict, stem: str) -> tuple[bytes, str, str]:
             image = f"{stem}_p{p['index'] + 1}.jpg"
             z.writestr(f"{stem}_p{p['index'] + 1}.xml", to_page_xml(run, p, image))
     return buf.getvalue(), "application/zip", f"{stem}_page.zip"
+
+
+# "1.2 History", "3. Results"; not "3 apples" or "10 m/s".
+_SECTION_HEADING_RE = re.compile(r"^\d+(?:(?:\.\d+)+\.?|\.)\s+[A-Z]")
+
+
+def _is_heading_line(line: dict, text: str, region_types: dict[str, str]) -> bool:
+    rid = line.get("region_id")
+    if rid and region_types.get(rid) == "heading":
+        return True
+    stripped = text.strip()
+    if len(stripped) <= 96 and _SECTION_HEADING_RE.match(stripped):
+        return True
+    return False
+
+
+# (regular, bold) fonts with Greek and maths signs, by platform. None is bundled.
+_PDF_FONTS = (
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
+    ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+)
+
+
+@lru_cache(maxsize=1)
+def _pdf_fonts() -> tuple[str, str, frozenset[int] | None]:
+    """(regular, bold, supported code points); Helvetica with None when no Unicode font is installed."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFError, TTFont
+
+    for regular, bold in _PDF_FONTS:
+        try:
+            faces = [TTFont("DocSans", regular), TTFont("DocSans-Bold", bold)]
+        except (TTFError, OSError):
+            continue
+        for face in faces:
+            pdfmetrics.registerFont(face)
+        return "DocSans", "DocSans-Bold", frozenset(faces[0].face.charToGlyph) & frozenset(faces[1].face.charToGlyph)
+    return "Helvetica", "Helvetica-Bold", None
+
+
+def _pdf_text(text: str, supported: frozenset[int] | None) -> str:
+    """The text with each character the PDF font cannot draw replaced by "?"."""
+    if supported is None:  # built-in Helvetica draws the Windows-1252 set
+        return text.replace("\u2212", "-").encode("cp1252", "replace").decode("cp1252")
+    return "".join(ch if ch.isspace() or ord(ch) in supported else "?" for ch in text)
+
+
+def to_digitized_pdf(run: dict) -> bytes:
+    """Clean typeset PDF containing visible final text and rendered vector tables in reading order.
+
+    Does NOT embed the scanned page image (use `to_pdf` / `?mode=searchable` for that).
+    """
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+    from reportlab.platypus import Table as RLTable
+
+    font, font_bold, supported = _pdf_fonts()
+
+    def _safe(text: str) -> str:
+        return _pdf_text(text, supported)
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        leftMargin=0.65 * inch,
+        rightMargin=0.65 * inch,
+        topMargin=0.65 * inch,
+        bottomMargin=0.65 * inch,
+        title=_safe(str(run["source"]["name"])),
+        creator=f"docdigitize {run['version']}",
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "DocTitle",
+        parent=styles["Title"],
+        fontName=font_bold,
+        fontSize=15,
+        leading=19,
+        textColor=colors.HexColor("#0F172A"),
+        alignment=0,
+        spaceAfter=4,
+    )
+    meta_style = ParagraphStyle(
+        "DocMeta",
+        parent=styles["Normal"],
+        fontName=font,
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.HexColor("#64748B"),
+        spaceAfter=12,
+    )
+    page_hdr_style = ParagraphStyle(
+        "PageHeader",
+        parent=styles["Heading2"],
+        fontName=font_bold,
+        fontSize=12,
+        leading=15,
+        textColor=colors.HexColor("#1E293B"),
+        spaceBefore=6,
+        spaceAfter=6,
+    )
+    heading_style = ParagraphStyle(
+        "LineHeading",
+        parent=styles["Heading3"],
+        fontName=font_bold,
+        fontSize=11,
+        leading=14.5,
+        textColor=colors.HexColor("#0F172A"),
+        spaceBefore=8,
+        spaceAfter=3,
+    )
+    body_style = ParagraphStyle(
+        "BodyLine",
+        parent=styles["Normal"],
+        fontName=font,
+        fontSize=10,
+        leading=14,
+        textColor=colors.HexColor("#1E293B"),
+        spaceAfter=2,
+    )
+    cell_style = ParagraphStyle(
+        "CellText",
+        parent=styles["Normal"],
+        fontName=font,
+        fontSize=9,
+        leading=11.5,
+        textColor=colors.HexColor("#1E293B"),
+    )
+    cell_hdr_style = ParagraphStyle(
+        "CellHeader",
+        parent=cell_style,
+        fontName=font_bold,
+        textColor=colors.HexColor("#0F172A"),
+    )
+
+    story: list = []
+    src_name = _safe(str(run["source"]["name"]))
+    engines_str = ", ".join(run.get("engines_used") or []) or "-"
+    mean_conf = float((run.get("summary") or {}).get("mean_conf", 0.0)) * 100.0
+    n_pages = len(run.get("pages") or [])
+    story.append(Paragraph(escape(src_name), title_style))
+    story.append(
+        Paragraph(
+            escape(f"Digitized by docdigitize {run['version']} | Engines: {engines_str} | Mean conf: {mean_conf:.0f}% | Pages: {n_pages}"),
+            meta_style,
+        )
+    )
+
+    for pi, p in enumerate(run.get("pages") or []):
+        if pi > 0:
+            story.append(PageBreak())
+        if n_pages > 1:
+            story.append(Paragraph(f"Page {int(p.get('index', pi)) + 1}", page_hdr_style))
+
+        region_types: dict[str, str] = {}
+        struct = p.get("structure") or {}
+        for reg in struct.get("regions") or []:
+            if isinstance(reg, dict) and isinstance(reg.get("id"), str):
+                region_types[reg["id"]] = str(reg.get("region_type") or "")
+
+        flines = final_lines(run, p)
+        blocks = tables.interleave_lines_and_tables(p.get("lines") or [], flines, p.get("tables") or [])
+        if not blocks:
+            story.append(Paragraph("<i>(No text recognized on this page.)</i>", body_style))
+            continue
+
+        prev_y1: float | None = None
+        for b in blocks:
+            if b["kind"] == "line":
+                text = _safe(b["text"])
+                ln = b["line"]
+                box = b.get("box") or [0, 0, 0, 0]
+                if prev_y1 is not None and len(box) == 4:
+                    gap = float(box[1]) - prev_y1
+                    lh = max(12.0, float(box[3]) - float(box[1]))
+                    if gap > 0.75 * lh:
+                        story.append(Spacer(1, 7))
+                style = heading_style if _is_heading_line(ln, text, region_types) else body_style
+                story.append(Paragraph(escape(text), style))
+                if len(box) == 4:
+                    prev_y1 = float(box[3])
+            else:
+                tbl = b["table"]
+                rows = int(tbl.get("rows") or 0)
+                cols = int(tbl.get("cols") or 0)
+                if rows <= 0 or cols <= 0:
+                    continue
+                story.append(Spacer(1, 8))
+                grid: list[list] = [[Paragraph("", cell_style) for _ in range(cols)] for _ in range(rows)]
+                spans: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+                col_char_weights = [1] * cols
+                for cell in tbl.get("cells") or []:
+                    r = int(cell.get("row", 0))
+                    c = int(cell.get("col", 0))
+                    rs = max(1, int(cell.get("row_span", 1)))
+                    cs = max(1, int(cell.get("col_span", 1)))
+                    if not (0 <= r < rows and 0 <= c < cols):
+                        continue
+                    raw_txt = "" if cell.get("text") is None else str(cell.get("text"))
+                    safe_txt = escape(_safe(raw_txt)).replace("\n", "<br/>")
+                    cstyle = cell_hdr_style if r == 0 else cell_style
+                    grid[r][c] = Paragraph(safe_txt, cstyle)
+                    max_seg = max((len(seg) for seg in raw_txt.splitlines()), default=1)
+                    col_char_weights[c] = max(col_char_weights[c], min(40, max(2, max_seg)))
+                    if rs > 1 or cs > 1:
+                        r_end = min(rows - 1, r + rs - 1)
+                        c_end = min(cols - 1, c + cs - 1)
+                        spans.append(("SPAN", (c, r), (c_end, r_end)))
+
+                total_w = float(sum(col_char_weights)) or float(cols)
+                col_widths = [max(0.35 * inch, (w_val / total_w) * doc.width) for w_val in col_char_weights]
+                scale = doc.width / sum(col_widths) if sum(col_widths) > doc.width else 1.0
+                col_widths = [cw * scale for cw in col_widths]
+
+                has_header = rows > 1
+                rl_tbl = RLTable(grid, colWidths=col_widths, repeatRows=1 if has_header else 0)
+                tstyle = [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EEF2F7")),
+                    ("GRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ]
+                tstyle.extend(spans)
+                rl_tbl.setStyle(TableStyle(tstyle))
+                # ReportLab breaks tables only between rows: a row (or rows joined by a span) taller
+                # than the page cannot be drawn, so such a table is written out as text instead.
+                _, total_h = rl_tbl.wrap(doc.width, doc.height)
+                row_h = list(rl_tbl._rowHeights)
+                tallest = max(row_h) + (row_h[0] if has_header else 0)
+                tall_span = any(end[1] > start[1] for _, start, end in spans)
+                if tallest > doc.height - 12 or (tall_span and total_h > doc.height - 12):
+                    for row in _table_dict_to_csv_rows(tbl):
+                        text = " | ".join(re.sub(r"[\r\n]+", " ", v).strip() for v in row)
+                        story.append(Paragraph(escape(_safe(text)), body_style))
+                else:
+                    story.append(rl_tbl)
+                story.append(Spacer(1, 8))
+                tbox = tbl.get("box")
+                if isinstance(tbox, (list, tuple)) and len(tbox) == 4:
+                    prev_y1 = float(tbox[3])
+
+    doc.build(story)
+    return buf.getvalue()
 
 
 def to_pdf(run: dict, page_images: list[bytes]) -> bytes:

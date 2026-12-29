@@ -49,3 +49,40 @@ describe('SC-011-03: the studio leaves the default weights to the backend', () =
     expect(adoptWeights(s, V3)).toBe(s);
   });
 });
+
+describe('SC-016-03 / SC-016-05: table extraction and English dictionary settings', () => {
+  const SCENARIO = 'SC-016-05';
+  const store = new Map<string, string>();
+
+  beforeEach(() => {
+    store.clear();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it(`defaults detect_tables=true and dictionary_postprocess=false (${SCENARIO})`, () => {
+    const d = defaults();
+    expect(d.detect_tables).toBe(true);
+    expect(d.dictionary_postprocess).toBe(false);
+    expect(d.dictionary_scope).toBe('uncertain');
+    const opts = toOptions(d);
+    expect(opts.detect_tables).toBe(true);
+    expect(opts).not.toHaveProperty('dictionary_postprocess');
+  });
+
+  it('sends dictionary_postprocess and dictionary_scope when enabled and preserves across reload', () => {
+    const next = { ...defaults(), dictionary_postprocess: true, dictionary_scope: 'all' as const, detect_tables: false };
+    store.set(KEY, JSON.stringify(next));
+    const loaded = load()!;
+    expect(loaded.dictionary_postprocess).toBe(true);
+    expect(loaded.dictionary_scope).toBe('all');
+    expect(loaded.detect_tables).toBe(false);
+    const opts = toOptions(loaded);
+    expect(opts.dictionary_postprocess).toBe(true);
+    expect(opts.dictionary_scope).toBe('all');
+    expect(opts).not.toHaveProperty('detect_tables');
+  });
+});

@@ -257,14 +257,14 @@ def test_pdf_export_prefers_deskewed_and_falls_back_to_original(client, monkeypa
         return real_page_image(run_id, index, stage)
 
     monkeypatch.setattr(runs, "page_image", spy_page_image)
-    r = client.get(f"/api/runs/{run['id']}/export/pdf")
+    r = client.get(f"/api/runs/{run['id']}/export/pdf?mode=searchable")
     assert r.status_code == 200 and r.content.startswith(b"%PDF")
     assert seen_stages == ["deskewed"]
 
     # Remove deskewed image and verify fallback to original
     real_page_image(run["id"], 0, "deskewed").unlink()
     seen_stages.clear()
-    r2 = client.get(f"/api/runs/{run['id']}/export/pdf")
+    r2 = client.get(f"/api/runs/{run['id']}/export/pdf?mode=searchable")
     assert r2.status_code == 200 and r2.content.startswith(b"%PDF")
     assert seen_stages == ["deskewed", "original"]
 
