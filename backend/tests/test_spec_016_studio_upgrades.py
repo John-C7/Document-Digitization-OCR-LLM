@@ -305,6 +305,11 @@ def test_SC_016_03_multi_line_cells_split_into_rows():
     assert len(rows) == 2 and rows[0][1] <= rows[1][0]
     ink = (cell < 128).any(axis=1)
     assert not any(ink[y] for y in range(120) if not any(a <= y < b for a, b in rows))
+    for word in ("speed", "height", "had", "deploy", "jump", "if", "10 s"):  # stems and tails are not rows
+        for font in (cv2.FONT_HERSHEY_SCRIPT_SIMPLEX, cv2.FONT_HERSHEY_SIMPLEX):
+            one = np.full((110, 340), 255, dtype=np.uint8)
+            cv2.putText(one, word, (25, 65), font, 1.3, 30, 2)
+            assert len(tables.cell_text_rows(one < 128)) == 1, (word, font)
     assert tables.cell_text_rows(np.zeros((30, 30), dtype=bool)) == []
 
 

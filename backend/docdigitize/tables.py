@@ -506,34 +506,56 @@ def _writing_ignores_grid(gray: np.ndarray, table: Table) -> bool:
     return used >= 8 and crossed >= 0.5 * used
 
 
+def _runs(on: np.ndarray) -> list[list[int]]:
+    """`[start, end)` of each run of True."""
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], on.astype(np.int8), [0]])))
+    return [[int(a), int(b)] for a, b in zip(edges[::2], edges[1::2])]
+
+
+def _merge_short(bands: list[list[int]], share: float) -> list[list[int]]:
+    """Join each band shorter than `share` of the tallest (or 8 px) to its nearest neighbour."""
+    bands = [list(b) for b in bands]
+    while len(bands) > 1:
+        tallest = max(b - a for a, b in bands)
+        i = min(range(len(bands)), key=lambda k: bands[k][1] - bands[k][0])
+        if bands[i][1] - bands[i][0] >= max(8, share * tallest):
+            break
+        above = bands[i][0] - bands[i - 1][1] if i > 0 else math.inf
+        below = bands[i + 1][0] - bands[i][1] if i + 1 < len(bands) else math.inf
+        j = i - 1 if above <= below else i
+        bands[j : j + 2] = [[bands[j][0], bands[j + 1][1]]]
+    return bands
+
+
 def cell_text_rows(ink: np.ndarray) -> list[tuple[int, int]]:
     """Split a cell's ink mask into text rows `(y0, y1)`, top to bottom.
 
-    The readers take one line at a time. Rows part where the ink thins out; a band much shorter than
-    the tallest one (an i-dot, a descender) joins its nearest neighbour.
+    The readers take one line at a time. Rows part at blank paper; a very short piece (an i-dot)
+    joins its nearest neighbour. Where the tails of one row touch the next, they part where the ink
+    thins out, unless the thin side is only the stems of "d" and "h" or the tails of "p" and "g".
     """
-    h = ink.shape[0]
     prof = ink.sum(axis=1).astype(np.float64)
-    if not prof.any():
-        return []
-    on = prof > 0.08 * float(np.percentile(prof[prof > 0], 90))
-    edges = np.flatnonzero(np.diff(np.concatenate([[0], on.astype(np.int8), [0]])))
-    bands = [[int(a), int(b)] for a, b in zip(edges[::2], edges[1::2])]
-    tallest = max(b - a for a, b in bands)
-    while len(bands) > 1:
-        i = min(range(len(bands)), key=lambda k: bands[k][1] - bands[k][0])
-        if bands[i][1] - bands[i][0] >= max(8, 0.5 * tallest):
-            break
-        above = bands[i][0] - bands[i - 1][1] if i > 0 else h + 1
-        below = bands[i + 1][0] - bands[i][1] if i + 1 < len(bands) else h + 1
-        j = i - 1 if above <= below else i
-        bands[j : j + 2] = [[bands[j][0], bands[j + 1][1]]]
+    rows: list[list[int]] = []
+    for top, bottom in _merge_short(_runs(prof > 0), 0.3):
+        part = prof[top:bottom]
+        bands = _runs(part > 0.08 * float(np.percentile(part[part > 0], 90)))
+        i = 0
+        while i + 1 < len(bands):
+            (a0, b0), (a1, b1) = bands[i], bands[i + 1]
+            low, high = sorted((float(part[a0:b0].mean()), float(part[a1:b1].mean())))
+            if low < 0.4 * high:
+                bands[i : i + 2] = [[a0, b1]]
+                i = max(0, i - 1)
+            else:
+                i += 1
+        bands = _merge_short(bands, 0.5)
+        cuts = [top] + [top + (b[1] + n[0]) // 2 for b, n in zip(bands, bands[1:])] + [bottom]
+        rows += [[a, b] for a, b in zip(cuts, cuts[1:])]
     out: list[tuple[int, int]] = []
-    for i, (a, b) in enumerate(bands):
-        lo = 0 if i == 0 else (bands[i - 1][1] + a) // 2
-        hi = h if i + 1 == len(bands) else (b + bands[i + 1][0] + 1) // 2
-        own = lo + np.flatnonzero(prof[lo:hi])  # descenders and dots below the threshold included
-        out.append((max(lo, int(own[0]) - 2), min(hi, int(own[-1]) + 3)))
+    for i, (a, b) in enumerate(rows):
+        lo = rows[i - 1][1] if i else 0
+        hi = rows[i + 1][0] if i + 1 < len(rows) else ink.shape[0]
+        out.append((max(lo, a - 2), min(hi, b + 2)))
     return out
 
 
