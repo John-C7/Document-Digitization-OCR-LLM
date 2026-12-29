@@ -47,9 +47,29 @@ def resolve_onnx_det_path(explicit_path: str | Path | None = None) -> Path | Non
     return None
 
 
+def _resolve_ort_threads(explicit: int = 0) -> int:
+    """Resolve ORT intra-op threads from explicit arg, DOCDIGITIZE_ORT_THREADS, or physical core cap."""
+    import os
+
+    if explicit > 0:
+        return int(explicit)
+    raw = os.environ.get("DOCDIGITIZE_ORT_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    logical = os.cpu_count() or 4
+    physical_est = logical // 2 if logical >= 4 else logical
+    return max(1, min(4, physical_est))
+
+
 def _get_session(model_path: Path, *, intra_op_threads: int = 0) -> tuple[object, str, str]:
     """Return a cached `(InferenceSession, input_name, output_name)` tuple."""
-    key = f"{model_path.resolve()}|t={intra_op_threads}"
+    resolved_threads = _resolve_ort_threads(intra_op_threads)
+    key = f"{model_path.resolve()}|t={resolved_threads}"
     with _SESSION_LOCK:
         cached = _SESSION_CACHE.get(key)
         if cached is not None:
@@ -58,8 +78,10 @@ def _get_session(model_path: Path, *, intra_op_threads: int = 0) -> tuple[object
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        if intra_op_threads > 0:
-            opts.intra_op_num_threads = intra_op_threads
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.inter_op_num_threads = 1
+        if resolved_threads > 0:
+            opts.intra_op_num_threads = resolved_threads
         sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
         in_name = sess.get_inputs()[0].name
         out_name = sess.get_outputs()[0].name

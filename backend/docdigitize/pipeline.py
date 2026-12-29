@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-from . import coherence, engines, lexicon_post, onnx_det, rover, structure, tables
+from . import coherence, engines, lexicon_post, onnx_det, router, rover, structure, tables
 from .cache import (
     CacheStats,
     LocalScanCache,
@@ -72,13 +72,14 @@ class RunOptions:
     detector: str = "auto"         # auto | paddle | htr | htr_det | onnx_db | projection
     routing_mode: str = "all"      # all | cascade
     cascade_conf_thresh: float = 0.90
-    cascade_word_conf_thresh: float = 0.85
-    cascade_margin_thresh: float = 0.12
+    cascade_word_conf_thresh: float = 0.70
+    cascade_margin_thresh: float = 0.03
     crop_pad: int = 4
     flag_below: float = rover.FLAG_BELOW
     analyze_structure: bool = True
     detect_tables: bool = False
     max_workers: int | None = None
+    page_workers: int | None = None
     profile: bool = False
     coherence_rescore: bool = False
     coherence_backend: str = "ngram"
@@ -229,7 +230,9 @@ def detect_lines(
         cand_lines, det_label = _try_onnx_db_detect(prep)
         if cand_lines is not None:
             label = f"ONNX {det_label}" if det_label and "unavailable" not in det_label and "error" not in det_label else "ONNX DBNet det"
-            return _with_fallback(cand_lines, label)
+            if detector == "auto":
+                return _with_fallback(cand_lines, label)
+            return cand_lines, label
         if detector == "onnx_db":
             log.warning("onnx_db detector unavailable (%s); falling back", det_label)
 
@@ -1009,47 +1012,91 @@ def run_page(
     )
     if can_cascade:
         _check()
-        _, crnn_out, crnn_ms = read("crnn", use_stage_profiler=True)
-        _check()
-        if crnn_out is not None:
-            hyps["crnn"] = crnn_out
-            timings["read:crnn"] = crnn_ms
+        t_rtr = time.perf_counter()
+        route_decs = router.classify_page_lines(prep.gray, lines, crop_pad=opts.crop_pad)
+        timings["router_ms"] = (time.perf_counter() - t_rtr) * 1000
+        printed_only_idxs = [i for i, d in enumerate(route_decs) if d.route == "printed_only"]
+        non_printed_idxs = [i for i, d in enumerate(route_decs) if d.route != "printed_only"]
+        force_ensemble_idxs = {i for i, d in enumerate(route_decs) if d.route == "ensemble"}
+
+        crnn_by_idx: dict[int, Hypothesis] = {}
+        crnn_ok = False
+        if not printed_only_idxs:
+            # All lines run CRNN -> keep full-page Tier-1 cache path.
+            _, crnn_out, crnn_ms = read("crnn", use_stage_profiler=True)
+            _check()
+            if crnn_out is not None:
+                crnn_by_idx = {i: crnn_out[i] for i in range(len(crnn_out))}
+                timings["read:crnn"] = crnn_ms
+                crnn_ok = True
+        elif non_printed_idxs:
+            # Partial CRNN run: DO NOT cache under full-page Tier-1 CRNN key!
+            if crnn_eng is not None and crnn_eng.ensure_loaded():
+                t_c = time.perf_counter()
+                progress("read:crnn", "start", {"page": index})
+                np_lines = [lines[i] for i in non_printed_idxs]
+                read_kw = {"cancel_check": _check} if getattr(crnn_eng, "supports_cancel", False) else {}
+                c_raw = crnn_eng.read(prep, np_lines, **read_kw)
+                _check()
+                for pos, li in enumerate(non_printed_idxs):
+                    if pos < len(c_raw):
+                        crnn_by_idx[li] = _nfc_hypothesis("crnn", c_raw[pos])
+                timings["read:crnn"] = (time.perf_counter() - t_c) * 1000
+                progress("read:crnn", "done", {"page": index, "ms": round(timings["read:crnn"]), "partial": True})
+                crnn_ok = True
+        else:
+            # Every line classified printed_only -> skip CRNN completely!
+            timings["read:crnn"] = 0.0
+            progress("read:crnn", "skip", {"page": index, "reason": "printed_only"})
+            crnn_ok = True
+
+        if crnn_ok:
+            hyps["crnn"] = [
+                crnn_by_idx[i] if i in crnn_by_idx else Hypothesis("crnn", "", None, [])
+                for i in range(len(lines))
+            ]
             lex_now = lexicon()
             session_words = session_lexicon.lexicon() if session_lexicon is not None else frozenset()
             accept_lex = writer_lex_now | session_words
-            hard_idxs = [
-                i for i, (ln, ch) in enumerate(zip(lines, crnn_out))
-                if not _cascade_accept(ln, ch, lex_now, accept_lex)
-            ]
-            skipped = len(lines) - len(hard_idxs)
-            timings["routed_htr_only"] = skipped
-            timings["routed_ensemble"] = len(hard_idxs)
+            htr_only_idxs: list[int] = []
+            ensemble_idxs: list[int] = []
+            for i in non_printed_idxs:
+                ch = crnn_by_idx.get(i)
+                if i not in force_ensemble_idxs and ch is not None and _cascade_accept(lines[i], ch, lex_now, accept_lex):
+                    htr_only_idxs.append(i)
+                else:
+                    ensemble_idxs.append(i)
+            paddle_idxs = sorted(printed_only_idxs + ensemble_idxs)
+            skipped = len(printed_only_idxs) + len(htr_only_idxs)
+            timings["routed_printed_only"] = len(printed_only_idxs)
+            timings["routed_htr_only"] = len(htr_only_idxs)
+            timings["routed_ensemble"] = len(ensemble_idxs)
             timings["cascade_skip_ratio"] = round(skipped / max(1, len(lines)), 4)
-            if hard_idxs:
+            if paddle_idxs:
                 paddle_eng = engines.get("paddle")
                 if paddle_eng is not None and paddle_eng.ensure_loaded():
                     t_p = time.perf_counter()
-                    hard_lines = [lines[i] for i in hard_idxs]
+                    p_lines = [lines[i] for i in paddle_idxs]
                     p_raw: list[Hypothesis] | None = None
                     try:
                         if hasattr(paddle_eng, "read_lines"):
-                            p_raw = paddle_eng.read_lines(prep, hard_lines)
+                            p_raw = paddle_eng.read_lines(prep, p_lines)
                         else:
-                            p_raw = paddle_eng.read(prep, hard_lines)
+                            p_raw = paddle_eng.read(prep, p_lines)
                     except Cancelled:
                         raise
                     except Exception as ex:
-                        # The CRNN has already read every line: keep the run, without Paddle's vote.
-                        log.exception("paddle failed on %d cascade lines; keeping the CRNN reading", len(hard_lines))
+                        # The CRNN has already read non-printed lines: keep the run, without Paddle's vote.
+                        log.exception("paddle failed on %d cascade lines; keeping the CRNN reading", len(p_lines))
                         progress("read:paddle", "skip", {"page": index, "reason": f"{type(ex).__name__}: {ex}"})
                     _check()
                     if p_raw is not None:
                         p_map = {
-                            hi: _nfc_hypothesis("paddle", p_raw[pos])
-                            for pos, hi in enumerate(hard_idxs)
+                            pi: _nfc_hypothesis("paddle", p_raw[pos])
+                            for pos, pi in enumerate(paddle_idxs)
                             if pos < len(p_raw)
                         }
-                        # NOTE (SC-012-05): Do NOT cache partial/skipped Paddle hypotheses under full-page Tier 1 key!
+                        # NOTE (SC-012-05 / SC-018-01): Do NOT cache partial Paddle hypotheses under full-page Tier 1 key!
                         hyps["paddle"] = [
                             p_map[i] if i in p_map else Hypothesis("paddle", "", None, [])
                             for i in range(len(lines))

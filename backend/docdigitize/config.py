@@ -117,6 +117,7 @@ class Settings:
     max_image_pixels: int = field(default_factory=lambda: int(_env("MAX_IMAGE_PIXELS", "40000000")))
     max_image_dimension: int = field(default_factory=lambda: int(_env("MAX_IMAGE_DIMENSION", "16000")))
     max_ocr_workers: int = field(default_factory=lambda: max(1, int(_env("MAX_OCR_WORKERS", "2"))))
+    page_workers: int = field(default_factory=lambda: max(1, int(_env("PAGE_WORKERS", "1"))))
     use_gpu: bool = field(default_factory=lambda: _flag("DOCDIGITIZE_USE_GPU", False))
     require_cloud_consent: bool = field(default_factory=lambda: _flag("REQUIRE_CLOUD_CONSENT", False))
     run_retention_days: float = field(default_factory=lambda: float(_env("RUN_RETENTION_DAYS", "0")))
