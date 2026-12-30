@@ -339,7 +339,9 @@ def test_SC_018_06_wave_b_preresize_gnhk_crops_and_v42_synthetic():
 def test_SC_018_07_parallel_line_workers_exact_parity_and_order(monkeypatch):
     import threading
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
+    from docdigitize.engines import crnn as crnn_mod
     from docdigitize.engines.crnn import CRNNEngine
     from docdigitize.model import Line
 
@@ -401,17 +403,27 @@ def test_SC_018_07_parallel_line_workers_exact_parity_and_order(monkeypatch):
     seq_out = eng_seq.read(prep, lines)
 
     dispatch_widths.clear()
+    submitted_widths: list[int] = []
+
+    class _RecordingExecutor(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            if args:
+                submitted_widths.append(int(args[0][0][2].shape[1]))
+            return super().submit(fn, *args, **kwargs)
+
     eng_par = _make_engine()
     eng_par._session = fake_sess
     eng_par._parallel_session = fake_sess
+    monkeypatch.setattr(crnn_mod, "ThreadPoolExecutor", _RecordingExecutor)
     monkeypatch.setenv("CRNN_LINE_WORKERS", "4")
     monkeypatch.setenv("DOCDIGITIZE_ORT_THREADS", "4")
     par_out = eng_par.read(prep, lines)
 
     assert len(par_out) == len(seq_out) == len(lines)
-    # Widest line must be dispatched before the narrowest line (LPT scheduling).
-    assert dispatch_widths[0] >= dispatch_widths[-1]
-    assert max(dispatch_widths) == dispatch_widths[0]
+    # Tasks must be submitted in exact widest-first (LPT) order, independent of thread scheduling.
+    assert len(submitted_widths) == len(lines)
+    assert submitted_widths == sorted(submitted_widths, reverse=True)
+    assert sorted(dispatch_widths) == sorted(submitted_widths)
     for s_h, p_h in zip(seq_out, par_out):
         assert p_h.text == s_h.text
         assert p_h.conf == s_h.conf
