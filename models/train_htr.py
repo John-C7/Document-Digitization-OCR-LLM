@@ -1268,7 +1268,7 @@ def _make_torch_dataset(
 
             if train and augment:
                 if aug_v3_fn is not None:
-                    arr = aug_v3_fn(arr, rng)
+                    arr = aug_v3_fn(arr, rng, target_height=target_height)
                 else:
                     arr = augment_handwriting(arr, rng)
             tensor_np = aspect_preserving_resize(arr, target_height=target_height, padding=DEFAULT_PADDING)

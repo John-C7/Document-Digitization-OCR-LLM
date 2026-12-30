@@ -256,8 +256,70 @@ def _apply_elastic_distortion(
     )
 
 
-def augment_handwriting_v3(img: np.ndarray, rng: random.Random | None = None) -> np.ndarray:
+def _add_paper_lines_v2(gray: np.ndarray, r: random.Random) -> np.ndarray:
+    """Overlay realistic ruled (35%), grid (15%), or plain (50%) notebook/form paper lines.
+
+    Varies line strength, thickness, gentle skew, occasional gaps/breaks, and lets rules cross
+    descenders naturally.
+    """
+    h, w = gray.shape[:2]
+    if h < 12 or w < 12:
+        return gray
+    roll = r.random()
+    if roll >= 0.50:
+        return gray  # 50% plain paper
+    is_grid = roll >= 0.35  # 35% ruled, 15% grid
+
+    out = gray.astype(np.float32)
+    line_strength = r.uniform(10.0, 42.0)
+    thickness = 1 if h < 96 else r.choice((1, 2))
+    skew_dy = r.uniform(-2.0, 2.0)
+    has_breaks = r.random() < 0.35
+
+    spacing_y = r.randint(max(12, int(h * 0.42)), max(16, int(h * 0.90)))
+    # Place at least one ruled line near typical baseline/descender zone.
+    y0 = r.randint(max(0, int(h * 0.58)), max(1, int(h * 0.86))) if r.random() < 0.65 else r.randint(0, max(0, spacing_y - 1))
+    xs = np.arange(w, dtype=np.float32)
+    slope = skew_dy / max(1.0, float(w))
+    base_ys = list(range(y0, h, spacing_y))
+    if y0 - spacing_y >= 0:
+        base_ys.insert(0, y0 - spacing_y)
+    for by in base_ys:
+        line_ys = np.round(by + slope * (xs - w * 0.5)).astype(np.int32)
+        if has_breaks:
+            gap_mask = np.ones(w, dtype=bool)
+            for _ in range(r.randint(1, 3)):
+                gx = r.randint(0, max(0, w - 1))
+                gw = r.randint(4, max(5, w // 12))
+                gap_mask[gx : min(w, gx + gw)] = False
+        else:
+            gap_mask = np.ones(w, dtype=bool)
+        for t in range(thickness):
+            ys = line_ys + t
+            valid = gap_mask & (ys >= 0) & (ys < h)
+            out[ys[valid], xs[valid].astype(np.int32)] -= line_strength
+
+    if is_grid:
+        spacing_x = r.randint(max(12, int(h * 0.35)), max(18, int(h * 0.85)))
+        x0 = r.randint(0, max(0, spacing_x - 1))
+        for x in range(x0, w, spacing_x):
+            x_end = min(w, x + thickness)
+            out[:, x:x_end] -= line_strength * 0.78
+
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def augment_handwriting_v3(
+    img: np.ndarray,
+    rng: random.Random | None = None,
+    *,
+    target_height: int | None = None,
+) -> np.ndarray:
     """Apply realistic geometric and camera/paper augmentations to a handwriting line crop.
+
+    When ``target_height`` is given (>= 16) and the input height exceeds ``1.25 * target_height``,
+    pre-resizes proportionally with ``cv2.INTER_AREA`` before warping/blur/noise so full-resolution
+    crops run ~4-6x faster in training data loaders.
 
     All geometric warps use ``cv2.BORDER_REPLICATE`` (never white-fill borders) so background
     paper textures, ruling lines, and lighting gradients remain continuous.
@@ -273,6 +335,15 @@ def augment_handwriting_v3(img: np.ndarray, rng: random.Random | None = None) ->
     h, w = gray.shape[:2]
     if h < 4 or w < 4:
         return gray
+
+    # 0. Pre-resize oversized crops to target_height before heavy OpenCV warps/blurs.
+    if target_height is not None and int(target_height) >= 16:
+        th = int(target_height)
+        if h > int(round(th * 1.25)):
+            scale = th / float(h)
+            nw = max(4, min(2048, int(round(w * scale))))
+            gray = cv2.resize(gray, dsize=(nw, th), interpolation=cv2.INTER_AREA)
+            h, w = gray.shape[:2]
 
     # 1. Optional faint ruled/grid paper background (applied before geometric warps so
     # lines tilt/distort together with ink, matching real photographs).
@@ -948,11 +1019,214 @@ def _sample_document_string(r: random.Random) -> str:
     ))
 
 
+HOLDOUT_TECH_TOKENS: frozenset[str] = frozenset({"AngularJS", "m/s"})
+_GNHK_DROP_MARKERS = ("%math%", "%SC%", "%NA%")
+
+
+def _poly_to_points(poly: Any) -> np.ndarray | None:
+    if isinstance(poly, dict):
+        # Support GNHK x0..x3 / y0..y3 dicts cleanly.
+        if all(f"x{k}" in poly and f"y{k}" in poly for k in range(4)):
+            pts = np.array([[poly[f"x{k}"], poly[f"y{k}"]] for k in range(4)], dtype=np.float32)
+            return pts
+        if "points" in poly:
+            poly = poly["points"]
+    if poly is None:
+        return None
+    arr = np.asarray(poly, dtype=np.float32)
+    if arr.ndim == 1 and arr.size >= 8 and arr.size % 2 == 0:
+        arr = arr.reshape(-1, 2)
+    if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 3:
+        return None
+    return arr
+
+
+def build_gnhk_line_crops(
+    page_img: np.ndarray,
+    word_annotations: Sequence[dict[str, Any]],
+    *,
+    page_id: str,
+    pad_y_ratio: float = 0.12,
+    pad_x_ratio: float = 0.06,
+    max_angle_deg: float = 25.0,
+) -> list[dict[str, Any]]:
+    """Build baseline-rotated handwritten line crops from GNHK word-polygon annotations.
+
+    Groups words by ``line_index``, sorts left-to-right by min-x, drops lines containing
+    ``%math%``, ``%SC%``, ``%NA%``, newlines, or printed-only words (all ``type == "P"``),
+    fits the line baseline angle (clamped to ``±max_angle_deg``), rotates the local ROI, and
+    crops the polygon union with ``pad_y_ratio`` height padding.
+    """
+    import cv2
+
+    gray = _to_gray_uint8(page_img)
+    ph, pw = gray.shape[:2]
+    if ph < 4 or pw < 4 or not word_annotations:
+        return []
+
+    by_line: dict[Any, list[tuple[float, np.ndarray, dict[str, Any]]]] = {}
+    for wa in word_annotations:
+        if not isinstance(wa, dict):
+            continue
+        li = wa.get("line_index", wa.get("line_idx"))
+        if li is None:
+            continue
+        pts = _poly_to_points(wa.get("polygon", wa.get("poly", wa)))
+        if pts is None:
+            continue
+        txt = str(wa.get("text", "") or "")
+        by_line.setdefault(li, []).append((float(pts[:, 0].min()), pts, {**wa, "text": txt}))
+
+    records: list[dict[str, Any]] = []
+    for li in sorted(by_line, key=lambda v: (str(type(v)), str(v))):
+        items = sorted(by_line[li], key=lambda t: t[0])
+        texts = [it[2]["text"].strip() for it in items if it[2]["text"].strip()]
+        if not texts:
+            continue
+        full_text = " ".join(texts)
+        if "\n" in full_text or "\r" in full_text:
+            continue
+        if any(marker in full_text for marker in _GNHK_DROP_MARKERS):
+            continue
+        # Drop printed-only lines.
+        types = [str(it[2].get("type", "") or "").upper() for it in items]
+        if types and all(t == "P" for t in types):
+            continue
+
+        all_pts = np.concatenate([it[1] for it in items], axis=0)
+        # Fit baseline angle from each word polygon's bottom-center.
+        if len(items) >= 2:
+            bcs = np.array(
+                [[float(it[1][:, 0].mean()), float(it[1][:, 1].max())] for it in items],
+                dtype=np.float32,
+            )
+            xs = bcs[:, 0] - bcs[:, 0].mean()
+            denom = float(np.dot(xs, xs))
+            if denom > 1e-4:
+                slope = float(np.dot(xs, bcs[:, 1] - bcs[:, 1].mean()) / denom)
+                angle = math.degrees(math.atan(slope))
+            else:
+                angle = 0.0
+        else:
+            pts0 = items[0][1]
+            # Approximate baseline from bottom edge when >= 4 pts exist.
+            if pts0.shape[0] >= 4:
+                bottom = pts0[np.argsort(pts0[:, 1])[-2:]]
+                bottom = bottom[np.argsort(bottom[:, 0])]
+                angle = math.degrees(math.atan2(float(bottom[1, 1] - bottom[0, 1]), float(bottom[1, 0] - bottom[0, 0]) + 1e-6))
+            else:
+                angle = 0.0
+        angle = max(-float(max_angle_deg), min(float(max_angle_deg), angle))
+
+        # Local ROI around polygon union for fast rotation without rotating the whole page.
+        raw_x0, raw_y0 = float(all_pts[:, 0].min()), float(all_pts[:, 1].min())
+        raw_x1, raw_y1 = float(all_pts[:, 0].max()), float(all_pts[:, 1].max())
+        raw_h = max(8.0, raw_y1 - raw_y0)
+        margin = int(max(16.0, raw_h * 1.25))
+        rx0 = max(0, int(math.floor(raw_x0)) - margin)
+        ry0 = max(0, int(math.floor(raw_y0)) - margin)
+        rx1 = min(pw, int(math.ceil(raw_x1)) + margin)
+        ry1 = min(ph, int(math.ceil(raw_y1)) + margin)
+        if rx1 <= rx0 + 2 or ry1 <= ry0 + 2:
+            continue
+
+        roi = gray[ry0:ry1, rx0:rx1]
+        local_pts = all_pts.copy()
+        local_pts[:, 0] -= rx0
+        local_pts[:, 1] -= ry0
+        cx, cy = float(local_pts[:, 0].mean()), float(local_pts[:, 1].mean())
+        if abs(angle) >= 0.3:
+            mat = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+            rot_roi = cv2.warpAffine(
+                roi, mat, (roi.shape[1], roi.shape[0]),
+                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+            )
+            ones = np.ones((local_pts.shape[0], 1), dtype=np.float32)
+            rot_pts = (mat @ np.hstack([local_pts, ones]).T).T
+        else:
+            rot_roi = roi
+            rot_pts = local_pts
+
+        ux0, uy0 = float(rot_pts[:, 0].min()), float(rot_pts[:, 1].min())
+        ux1, uy1 = float(rot_pts[:, 0].max()), float(rot_pts[:, 1].max())
+        uh = max(6.0, uy1 - uy0)
+        uw = max(6.0, ux1 - ux0)
+        px = max(2, int(round(uh * pad_x_ratio)))
+        py = max(2, int(round(uh * pad_y_ratio)))
+        cx0 = max(0, int(math.floor(ux0)) - px)
+        cy0 = max(0, int(math.floor(uy0)) - py)
+        cx1 = min(rot_roi.shape[1], int(math.ceil(ux1)) + px)
+        cy1 = min(rot_roi.shape[0], int(math.ceil(uy1)) + py)
+        if cx1 - cx0 < 6 or cy1 - cy0 < 6 or uw < 4:
+            continue
+
+        crop = np.ascontiguousarray(rot_roi[cy0:cy1, cx0:cx1], dtype=np.uint8)
+        records.append({
+            "id": f"gnhk_{page_id}_l{li}",
+            "writer_id": str(page_id),
+            "writer_id_known": True,
+            "text": full_text,
+            "dataset": "gnhk",
+            "is_word_crop": False,
+            "image": crop,
+        })
+    return records
+
+
+_TECH_PARTS_A = (
+    "user", "auth", "token", "page", "cache", "line", "model", "data", "node", "file",
+    "sync", "batch", "route", "index", "table", "query", "parse", "score", "image", "frame",
+)
+_TECH_PARTS_B = (
+    "Id", "Map", "Set", "List", "Key", "Hash", "Crop", "Rate", "Norm", "Mask",
+    "Loss", "Beam", "Cell", "Span", "Text", "Load", "Save", "Read", "Init", "Mode",
+)
+_TECH_SNAKE_B = (
+    "id", "map", "path", "key", "hash", "crop", "rate", "norm", "mask", "loss",
+    "beam", "cell", "span", "text", "size", "step", "time", "conf", "mode", "rank",
+)
+_UNITS = ("km/h", "mg/dL", "MB/s", "GB", "ms", "Hz", "kHz", "px", "cm", "mm", "kg", "deg", "mol/L", "W/m2")
+
+
+def _sample_v42_tech_token(r: random.Random) -> str:
+    kind = r.randint(0, 3)
+    a = r.choice(_TECH_PARTS_A)
+    if kind == 0:
+        cand = f"{a}{r.choice(_TECH_PARTS_B)}"
+    elif kind == 1:
+        cand = f"{a}_{r.choice(_TECH_SNAKE_B)}"
+    elif kind == 2:
+        cand = f"{a.capitalize()}{r.choice(_TECH_PARTS_B)}"
+    else:
+        cand = f"{a}/{r.choice(_TECH_SNAKE_B)}"
+    if cand in HOLDOUT_TECH_TOKENS:
+        return f"{a}_val"
+    return cand
+
+
+def _sample_v42_unit_or_number(r: random.Random) -> str:
+    unit = r.choice(_UNITS)
+    if unit in HOLDOUT_TECH_TOKENS:
+        unit = "km/h"
+    val = f"{r.uniform(0.5, 999.0):.{r.choice((0, 1, 2))}f}"
+    return r.choice((f"{val} {unit}", f"{val}{unit}", f"n={r.randint(1, 500)}, {val} {unit}"))
+
+
+def _sample_v42_short_cell(r: random.Random) -> str:
+    pool = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+-=%#$"
+    n = r.randint(1, 3)
+    return "".join(r.choice(pool) for _ in range(n))
+
+
 def _render_text_line(
     text: str,
     font_path: Path | None,
     r: random.Random,
     target_height: int,
+    *,
+    paper_v2: bool = False,
+    min_width_px: int = 0,
+    cell_border: bool = False,
 ) -> np.ndarray:
     """Render a text string onto realistic textured/ruled/shaded grayscale paper."""
     from PIL import Image, ImageDraw, ImageFont
@@ -975,7 +1249,7 @@ def _render_text_line(
 
     pad_x = max(8, r.randint(10, 24))
     pad_y = max(6, r.randint(8, 18))
-    canvas_w = tw + 2 * pad_x
+    canvas_w = max(tw + 2 * pad_x, int(min_width_px))
     canvas_h = max(target_height, th + 2 * pad_y)
 
     # Paper base tone with subtle random grain.
@@ -986,15 +1260,29 @@ def _render_text_line(
     paper = np.clip(paper, 0, 255).astype(np.uint8)
 
     # Optional ruled or grid background before drawing ink.
-    if r.random() < 0.35:
+    if paper_v2:
+        paper = _add_paper_lines_v2(paper, r)
+    elif r.random() < 0.35:
         paper = _add_paper_lines(paper, r)
 
     canvas = Image.fromarray(paper, mode="L")
     draw = ImageDraw.Draw(canvas)
     ink_tone = r.randint(12, 85)
-    tx = pad_x - int(bbox[0])
+    tx = (canvas_w - tw) // 2 - int(bbox[0]) if min_width_px > tw + 2 * pad_x else pad_x - int(bbox[0])
     ty = (canvas_h - th) // 2 - int(bbox[1]) + r.randint(-2, 2)
     draw.text((tx, ty), text, fill=ink_tone, font=font)
+
+    if cell_border:
+        border_tone = r.randint(95, 165)
+        bw = r.choice((1, 2))
+        if r.random() < 0.7:
+            draw.line([(0, 0), (canvas_w - 1, 0)], fill=border_tone, width=bw)
+        if r.random() < 0.7:
+            draw.line([(0, canvas_h - 1), (canvas_w - 1, canvas_h - 1)], fill=border_tone, width=bw)
+        if r.random() < 0.7:
+            draw.line([(0, 0), (0, canvas_h - 1)], fill=border_tone, width=bw)
+        if r.random() < 0.7:
+            draw.line([(canvas_w - 1, 0), (canvas_w - 1, canvas_h - 1)], fill=border_tone, width=bw)
 
     arr = np.asarray(canvas, dtype=np.uint8)
 
@@ -1006,7 +1294,7 @@ def _render_text_line(
     ch, cw = arr.shape[:2]
     if ch != target_height and ch > 0:
         scale = target_height / float(ch)
-        new_w = max(8, int(round(cw * scale)))
+        new_w = max(8, int(min_width_px) if min_width_px else 8, int(round(cw * scale)))
         arr = np.asarray(
             Image.fromarray(arr, mode="L").resize((new_w, target_height), Image.Resampling.BILINEAR),
             dtype=np.uint8,
@@ -1027,9 +1315,12 @@ class SyntheticHandwritingDataset:
         hard_ascii_ratio: float = 0.35,
         augment: bool = False,
         v4_text: bool = False,
+        v42_mix: bool = False,
+        sentences: Sequence[str] | None = None,
     ) -> None:
-        """``v4_text`` adds everyday document text and draws from random streams that no benchmark seed can
-        reach. Without it the samples are exactly those v3 was trained on."""
+        """``v4_text`` adds everyday document text. ``v42_mix`` enables the Wave B mix:
+        60% sentences, 15% procedural technical tokens, 10% units/numbers, 10% CTC-padded short
+        cells (1-3 chars), 5% dense symbols, enforcing ``HOLDOUT_TECH_TOKENS`` exclusions."""
         if size < 0:
             raise ValueError("size must be >= 0")
         if target_height < 8:
@@ -1041,6 +1332,12 @@ class SyntheticHandwritingDataset:
         self.hard_ascii_ratio = float(min(1.0, max(0.0, hard_ascii_ratio)))
         self.augment = bool(augment)
         self.v4_text = bool(v4_text)
+        self.v42_mix = bool(v42_mix)
+        self.sentences: tuple[str, ...] = tuple(
+            s.strip()
+            for s in (sentences or ())
+            if s and s.strip() and not any(tok in s for tok in HOLDOUT_TECH_TOKENS)
+        )
         self.fonts: list[Path] = _discover_fonts(self.fonts_dir)
 
     def __len__(self) -> int:
@@ -1052,7 +1349,11 @@ class SyntheticHandwritingDataset:
         if idx < 0 or idx >= self.size:
             raise IndexError(f"index {idx} out of range for size {self.size}")
 
-        r = random.Random(f"htr-v4|{self.seed}|{idx}" if self.v4_text else self.seed + idx)
+        r = random.Random(
+            f"htr-v42|{self.seed}|{idx}"
+            if self.v42_mix
+            else (f"htr-v4|{self.seed}|{idx}" if self.v4_text else self.seed + idx)
+        )
         if self.fonts:
             font_path: Path | None = r.choice(self.fonts)
             font_name = font_path.stem
@@ -1060,7 +1361,32 @@ class SyntheticHandwritingDataset:
             font_path = None
             font_name = "default"
 
-        if r.random() < self.hard_ascii_ratio:
+        min_width_px = 0
+        cell_border = False
+        if self.v42_mix:
+            roll = r.random()
+            if roll < 0.60:
+                if self.sentences:
+                    text = r.choice(self.sentences)
+                    is_word_crop = False
+                else:
+                    text, is_word_crop = _sample_english_line(r)
+            elif roll < 0.75:
+                parts = [_sample_v42_tech_token(r) for _ in range(r.randint(1, 3))]
+                text, is_word_crop = " ".join(parts), len(parts) == 1
+            elif roll < 0.85:
+                text, is_word_crop = _sample_v42_unit_or_number(r), False
+            elif roll < 0.95:
+                text, is_word_crop = _sample_v42_short_cell(r), True
+                min_width_px = 4 * (2 * len(text) + 1)
+                cell_border = r.random() < 0.55
+            else:
+                text, is_word_crop = _sample_hard_ascii_string(r), False
+            # Final defensive holdout guard.
+            for holdout in HOLDOUT_TECH_TOKENS:
+                if holdout in text:
+                    text = text.replace(holdout, "val")
+        elif r.random() < self.hard_ascii_ratio:
             text = _sample_hard_ascii_string(r)
             is_word_crop = False
         elif self.v4_text and r.random() < 0.5:
@@ -1068,10 +1394,18 @@ class SyntheticHandwritingDataset:
         else:
             text, is_word_crop = _sample_english_line(r)
 
-        img = _render_text_line(text, font_path, r, target_height=self.target_height)
+        img = _render_text_line(
+            text,
+            font_path,
+            r,
+            target_height=self.target_height,
+            paper_v2=self.v42_mix,
+            min_width_px=min_width_px,
+            cell_border=cell_border,
+        )
         if self.augment:
             try:
-                img = augment_handwriting_v3(img, rng=r)
+                img = augment_handwriting_v3(img, rng=r, target_height=self.target_height)
             except ImportError:
                 pass
 
@@ -1366,10 +1700,12 @@ def verify_zero_leakage(
 __all__ = [
     "CHAR_TO_IDX",
     "FULL_ASCII_CHARS",
+    "HOLDOUT_TECH_TOKENS",
     "NUM_CLASSES",
     "SyntheticHandwritingDataset",
     "audit_typography",
     "augment_handwriting_v3",
+    "build_gnhk_line_crops",
     "compute_dataset_sampling_weights",
     "generate_hard_ascii_benchmark",
     "is_ctc_feasible",

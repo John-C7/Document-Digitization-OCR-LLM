@@ -86,3 +86,42 @@ describe('SC-016-03 / SC-016-05: table extraction and English dictionary setting
     expect(opts).not.toHaveProperty('detect_tables');
   });
 });
+
+describe('SC-018-01 / SC-018-03: Wave A speed & routing controls', () => {
+  const store = new Map<string, string>();
+
+  beforeEach(() => {
+    store.clear();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('defaults routing_mode=all and page_workers=1 and omits both from toOptions()', () => {
+    const d = defaults();
+    expect(d.routing_mode).toBe('all');
+    expect(d.page_workers).toBe(1);
+    const opts = toOptions(d);
+    expect(opts).not.toHaveProperty('routing_mode');
+    expect(opts).not.toHaveProperty('page_workers');
+  });
+
+  it('persists cascade routing and parallel pages across reload and emits them in toOptions()', () => {
+    store.set(KEY, JSON.stringify({ ...defaults(), routing_mode: 'cascade', page_workers: 2 }));
+    const loaded = load()!;
+    expect(loaded.routing_mode).toBe('cascade');
+    expect(loaded.page_workers).toBe(2);
+    const opts = toOptions(loaded);
+    expect(opts.routing_mode).toBe('cascade');
+    expect(opts.page_workers).toBe(2);
+  });
+
+  it('sanitizes invalid persisted routing_mode and page_workers values', () => {
+    store.set(KEY, JSON.stringify({ ...defaults(), routing_mode: 'invalid', page_workers: 99 }));
+    const loaded = load()!;
+    expect(loaded.routing_mode).toBe('all');
+    expect(loaded.page_workers).toBe(1);
+  });
+});

@@ -442,3 +442,181 @@ def ctc_best_path_with_spans(
         res.append((full_text, line_conf, word_spans))
 
     return res
+
+
+def ctc_prefix_beam_search_raw_top_k(
+    predictions: np.ndarray,
+    chars: List[str],
+    beam_width: int = 20,
+    *,
+    blank_skip_threshold: float = 0.995,
+    top_k_chars: int = 10,
+    top_k: int = 20,
+) -> List[List[Tuple[str, float, float]]]:
+    """Prefix beam search returning `(text, raw_total_lp, length_norm_lp)` sorted by `raw_total_lp`.
+
+    Near-tie lexicon margin and OOV penalties MUST operate on unnormalized `raw_total_lp`
+    (not length-normalized scores) so multi-character substitutions are compared on the true
+    sequence log-probability scale.
+    """
+    arr = np.asarray(predictions, dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected 3D (T, B, C) predictions, got shape {arr.shape}")
+    num_timesteps, batch_size, num_classes = arr.shape
+    eff_beam = max(1, int(beam_width))
+    eff_top_k = max(1, int(top_k))
+    eff_chars = max(1, int(top_k_chars))
+    char_to_idx = {c: i + 1 for i, c in enumerate(chars) if i + 1 < num_classes}
+    max_char_idx = min(num_classes, len(chars) + 1)
+
+    res: List[List[Tuple[str, float, float]]] = []
+    for batch_idx in range(batch_size):
+        if num_timesteps == 0 or max_char_idx <= 1:
+            res.append([('', 0.0, 0.0)])
+            continue
+        log_probs = _to_log_probs(arr[:, batch_idx, :])
+        prev: Dict[str, List[float]] = {'': [0.0, _NEG_INF]}
+
+        for time_idx in range(num_timesteps):
+            row = log_probs[time_idx]
+            log_p_blank = float(row[0])
+            best_beams = sorted(
+                prev.items(),
+                key=lambda kv: _log_add(kv[1][0], kv[1][1]),
+                reverse=True,
+            )[:eff_beam]
+
+            curr: Dict[str, List[float]] = {}
+            if blank_skip_threshold < 1.0 and log_p_blank >= math.log(max(blank_skip_threshold, 1e-12)):
+                for text, (lp_b, lp_nb) in best_beams:
+                    _merge_beam(curr, text, _log_add(lp_b, lp_nb) + log_p_blank, _NEG_INF)
+                prev = curr
+                continue
+
+            non_blank_row = row[1:max_char_idx]
+            n_avail = non_blank_row.shape[0]
+            if n_avail <= eff_chars:
+                top_char_offsets = np.argsort(-non_blank_row)
+            else:
+                part = np.argpartition(-non_blank_row, eff_chars)[:eff_chars]
+                top_char_offsets = part[np.argsort(-non_blank_row[part])]
+            top_char_items = [
+                (chars[int(offset)], int(offset) + 1, float(non_blank_row[int(offset)]))
+                for offset in top_char_offsets
+            ]
+
+            for text, (lp_b, lp_nb) in best_beams:
+                lp_total = _log_add(lp_b, lp_nb)
+                new_lp_b = lp_total + log_p_blank
+
+                new_lp_nb = _NEG_INF
+                if text:
+                    last_idx = char_to_idx.get(text[-1])
+                    if last_idx is not None:
+                        new_lp_nb = lp_nb + float(row[last_idx])
+                _merge_beam(curr, text, new_lp_b, new_lp_nb)
+
+                last_ch = text[-1] if text else None
+                for c, _label_idx, lp_c in top_char_items:
+                    if lp_c == _NEG_INF:
+                        continue
+                    ext_lp_nb = (lp_b + lp_c) if (last_ch == c) else (lp_total + lp_c)
+                    _merge_beam(curr, text + c, _NEG_INF, ext_lp_nb)
+
+            prev = curr
+
+        scored: List[Tuple[str, float, float]] = []
+        for text, (lp_b, lp_nb) in prev.items():
+            total_lp = _log_add(lp_b, lp_nb)
+            if math.isinf(total_lp) and total_lp < 0:
+                continue
+            norm_lp = total_lp / max(1, len(text))
+            scored.append((text, float(total_lp), float(norm_lp)))
+        scored.sort(key=lambda kv: kv[1], reverse=True)
+        res.append(scored[:eff_top_k] if scored else [('', 0.0, 0.0)])
+
+    return res
+
+
+_EDGE_PUNCT = ".,;:!?\"'()[]{}“”‘’"
+_SKIP_TOKENS = frozenset("/_@\\<>=$%^&*+#~`")
+
+
+def _is_lexicon_checkable_word(raw_token: str) -> Optional[str]:
+    """Return lowercased word core if token should be OOV-checked, else None (protected)."""
+    core = raw_token.strip(_EDGE_PUNCT)
+    if len(core) < 2:
+        return None
+    if any(ch.isdigit() or ch in _SKIP_TOKENS for ch in core):
+        return None
+    # Skip internal hyphens/periods/apostrophes? Wait: keep simple alpha check and protect
+    # ALL-CAPS acronyms (len >= 2) and inner capitals (camelCase / PascalCase like AngularJS).
+    if core.isupper():
+        return None
+    if any(ch.isupper() for ch in core[1:]):
+        return None
+    if not core.isalpha():
+        return None
+    return core.casefold()
+
+
+def rescore_beams_near_tie_lexicon(
+    beams_raw: List[Tuple[str, float, float]],
+    lexicon: Union[set, frozenset],
+    *,
+    margin: float = 3.0,
+    oov_penalty: float = 5.0,
+    session_lexicon: Optional[Union[set, frozenset]] = None,
+) -> List[Tuple[str, float, float]]:
+    """Re-rank near-tie CTC beams by penalizing unprotected OOV alphabetic words.
+
+    Only beams whose unnormalized `raw_total_lp` is within `margin` nats of `beams_raw[0][1]`
+    may replace the acoustic winner. Prevents OOV-evasion mutations (e.g. `Klondykes` ->
+    `KIondykes` or `Pahmud` -> `PahmuD`) by treating protected inner-cap/acronym/symbol
+    tokens as exempt ONLY when that exact token was already present in the acoustic winner
+    (or when it is a clean alpha word matching a known lexicon entry). Preserves each beam's
+    original `(raw_lp, norm_lp)` so downstream confidence reflects true acoustic probability.
+    """
+    if len(beams_raw) <= 1 or not lexicon or oov_penalty <= 0.0:
+        return list(beams_raw)
+    non_empty = [b for b in beams_raw if b[0].strip()]
+    if len(non_empty) <= 1:
+        return list(beams_raw)
+
+    base_text = non_empty[0][0]
+    base_raw_tokens = {tok.strip(_EDGE_PUNCT) for tok in base_text.split()}
+    base_keys = {k for tok in base_text.split() if (k := _is_lexicon_checkable_word(tok)) is not None}
+    best_raw = non_empty[0][1]
+    sess = session_lexicon or ()
+    rescored: List[Tuple[float, float, Tuple[str, float, float]]] = []
+    out_of_margin: List[Tuple[str, float, float]] = []
+
+    for idx, item in enumerate(non_empty):
+        text, raw_lp, _norm_lp = item
+        if idx > 0 and (best_raw - raw_lp) > margin:
+            out_of_margin.append(item)
+            continue
+        oov = 0
+        for tok in text.split():
+            core = tok.strip(_EDGE_PUNCT)
+            if not core:
+                continue
+            key = _is_lexicon_checkable_word(tok)
+            if key is None:
+                # Only exempt protected tokens if the acoustic winner itself produced them;
+                # otherwise a bogus mutation like `Klondykes` -> `KIondykes` or `tracher` -> `trache-`
+                # would evade the OOV penalty and falsely beat the acoustic winner.
+                if idx > 0 and core not in base_raw_tokens:
+                    stripped = core.rstrip("-").casefold()
+                    if not (core.isalpha() and stripped in lexicon):
+                        oov += 1
+                    elif stripped in base_keys or (len(core) >= 2 and any(c.isupper() for c in core[1:])):
+                        oov += 1
+                continue
+            if key not in lexicon and key not in sess:
+                oov += 1
+        adj = raw_lp - oov_penalty * oov
+        rescored.append((adj, raw_lp, item))
+
+    rescored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [x[2] for x in rescored] + out_of_margin

@@ -37,6 +37,7 @@ from . import (
     find,
     jobs,
     multilingual,
+    parallel_pages,
     review,
     runs,
     search_index,
@@ -198,6 +199,9 @@ def _options(raw: str | None) -> RunOptions:
     max_workers = o.get("max_workers")
     if max_workers is not None and (isinstance(max_workers, bool) or not isinstance(max_workers, int) or not 1 <= max_workers <= 8):
         raise InputError("max_workers must be an integer from 1 to 8")
+    page_workers = o.get("page_workers")
+    if page_workers is not None and (isinstance(page_workers, bool) or not isinstance(page_workers, int) or not 1 <= page_workers <= 4):
+        raise InputError("page_workers must be an integer from 1 to 4")
     coherence_backend = o.get("coherence_backend", "ngram")
     if coherence_backend not in ("ngram", "mlm_onnx"):
         raise InputError("coherence_backend must be ngram or mlm_onnx")
@@ -238,6 +242,7 @@ def _options(raw: str | None) -> RunOptions:
                       analyze_structure=bool(o.get("analyze_structure", True)),
                       detect_tables=bool(o.get("detect_tables", False)),
                       max_workers=max_workers,
+                      page_workers=page_workers,
                       profile=bool(o.get("profile", False)),
                       coherence_rescore=bool(o.get("coherence_rescore", False)),
                       coherence_backend=coherence_backend,
@@ -311,10 +316,14 @@ async def create_run(request: Request, stream: bool = False, file: UploadFile | 
                 if opts.writer_id and not opts.bypass_cache
                 else WriterProfile()
             )
-            pages = [
-                run_page(i, img, opts, emit, cancel_check=job.check, session_lexicon=sess_lex, writer_profile=wp)
-                for i, img in enumerate(pages_bgr)
-            ]
+            pages = parallel_pages.run_pages(
+                pages_bgr,
+                opts,
+                progress=emit,
+                cancel_check=job.check,
+                session_lexicon=sess_lex,
+                writer_profile=wp,
+            )
             job.check()
             runs.save_pages(run_id, pages)
             job.check()

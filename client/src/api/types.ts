@@ -37,6 +37,7 @@ export interface RunOptions {
   analyze_structure?: boolean;
   detect_tables?: boolean;
   max_workers?: number;
+  page_workers?: number;
   profile?: boolean;
   coherence_rescore?: boolean;
   coherence_backend?: 'ngram' | 'mlm_onnx';

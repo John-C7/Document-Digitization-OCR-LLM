@@ -152,9 +152,53 @@ def model_sha256(
         return None
 
 
-@lru_cache(maxsize=4)
-def _load_bundle_cached(providers: tuple[str, ...], resolved_precision: str):
-    """Load ONNX session and full reader.json metadata once per provider/precision pair."""
+def _default_cpu_ort_threads() -> int:
+    """Estimate physical cores (capped at 4) so ORT doesn't spin across hyperthreads on laptops."""
+    logical = os.cpu_count() or 4
+    physical_est = logical // 2 if logical >= 4 else logical
+    return max(1, min(4, physical_est))
+
+
+def _resolve_ort_threads(ort_threads: Optional[int] = None) -> int:
+    """Resolve ORT intra-op thread count from explicit arg or DOCDIGITIZE_ORT_THREADS."""
+    if ort_threads is not None:
+        val = int(ort_threads)
+        return val if val > 0 else _default_cpu_ort_threads()
+    raw = os.environ.get('DOCDIGITIZE_ORT_THREADS', '').strip()
+    if not raw:
+        return _default_cpu_ort_threads()
+    try:
+        val = int(raw)
+        return val if val > 0 else _default_cpu_ort_threads()
+    except ValueError:
+        return _default_cpu_ort_threads()
+
+
+def _build_session_options(
+    ort_threads: int,
+    allow_spinning: Optional[bool] = None,
+) -> ort.SessionOptions:
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.inter_op_num_threads = 1
+    if ort_threads > 0:
+        opts.intra_op_num_threads = ort_threads
+    if allow_spinning is not None:
+        opts.add_session_config_entry(
+            'session.intra_op.allow_spinning', '1' if allow_spinning else '0'
+        )
+    return opts
+
+
+@lru_cache(maxsize=8)
+def _load_bundle_cached(
+    providers: tuple[str, ...],
+    resolved_precision: str,
+    ort_threads: int = 0,
+    allow_spinning: Optional[bool] = None,
+):
+    """Load ONNX session and full reader.json metadata once per provider/precision/thread config."""
     meta_path = Path(model_path('reader.json'))
     meta = _read_reader_meta(meta_path)
     resolved_model_path = _resolve_reader_model_path(
@@ -162,13 +206,35 @@ def _load_bundle_cached(providers: tuple[str, ...], resolved_precision: str):
     )
     meta['loaded_model_file'] = resolved_model_path.name
     meta['loaded_model_path'] = str(resolved_model_path)
-    ort_session = ort.InferenceSession(str(resolved_model_path), providers=list(providers))
+    sess_opts = _build_session_options(ort_threads, allow_spinning=allow_spinning)
+    ort_session = ort.InferenceSession(
+        str(resolved_model_path), sess_options=sess_opts, providers=list(providers)
+    )
     return ort_session, meta
 
 
-def _load_bundle_for_providers(providers: tuple[str, ...], precision: Optional[str] = None):
-    """Load ONNX session and full reader.json metadata once per resolved provider tuple and precision."""
-    return _load_bundle_cached(providers, _resolve_reader_precision(precision))
+def _load_parallel_cpu_session(precision: Optional[str] = None):
+    """Return a cached shared CPU session tuned for concurrent line execution (1 thread, no spinning)."""
+    ort_session, _meta = _load_bundle_cached(
+        ('CPUExecutionProvider',),
+        _resolve_reader_precision(precision),
+        ort_threads=1,
+        allow_spinning=False,
+    )
+    return ort_session
+
+
+def _load_bundle_for_providers(
+    providers: tuple[str, ...],
+    precision: Optional[str] = None,
+    ort_threads: Optional[int] = None,
+):
+    """Load ONNX session and full reader.json metadata once per resolved provider tuple, precision, and threads."""
+    return _load_bundle_cached(
+        providers,
+        _resolve_reader_precision(precision),
+        _resolve_ort_threads(ort_threads),
+    )
 
 
 _load_bundle_for_providers.cache_clear = _load_bundle_cached.cache_clear  # type: ignore[attr-defined]

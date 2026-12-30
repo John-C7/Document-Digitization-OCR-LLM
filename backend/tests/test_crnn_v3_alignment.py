@@ -132,7 +132,7 @@ def test_SC_011_02_beam_conf_not_double_normalized_margin_and_span_fidelity(monk
         )],
     )
 
-    eng = crnn_mod.CRNNEngine(decoder="prefix_beam_search", top_k_beams=3)
+    eng = crnn_mod.CRNNEngine(decoder="prefix_beam_search", top_k_beams=3, beam_lexicon_rescore=False)
     eng.granularity = "line"
     eng.case_aware = True
     eng.spaced_punctuation = False

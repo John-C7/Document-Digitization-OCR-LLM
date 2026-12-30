@@ -13,8 +13,11 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +64,9 @@ class CRNNEngine(Engine):
         kenlm_path: str | Path | None = None,
         kenlm_alpha: float | None = None,
         kenlm_beta: float | None = None,
+        beam_lexicon_rescore: bool | None = None,
+        beam_lexicon_margin: float | None = None,
+        beam_lexicon_penalty: float | None = None,
     ) -> None:
         super().__init__()
         self._decoder_explicit = decoder is not None
@@ -89,6 +95,22 @@ class CRNNEngine(Engine):
             if self._kenlm_beta_override is not None
             else float(getattr(settings, "crnn_kenlm_beta", 1.0))
         )
+        self.beam_lexicon_rescore: bool = (
+            bool(beam_lexicon_rescore)
+            if beam_lexicon_rescore is not None
+            else bool(getattr(settings, "beam_lexicon_rescore", True))
+        )
+        self.beam_lexicon_margin: float = (
+            float(beam_lexicon_margin)
+            if beam_lexicon_margin is not None
+            else float(getattr(settings, "beam_lexicon_margin", 4.0))
+        )
+        self.beam_lexicon_penalty: float = (
+            float(beam_lexicon_penalty)
+            if beam_lexicon_penalty is not None
+            else float(getattr(settings, "beam_lexicon_penalty", 5.0))
+        )
+        self._beam_lexicon_cache: frozenset[str] | None = None
         self.model_hash: str | None = None
         self.providers: list[str] = []
         self.architecture: str = "crnn_ctc"
@@ -101,6 +123,7 @@ class CRNNEngine(Engine):
         self._read_word = None
         self._default_read = None
         self._session = None
+        self._parallel_session = None
         self._chars: list[str] = []
         self._transform = None
         self._lm = None
@@ -531,6 +554,19 @@ class CRNNEngine(Engine):
             tokens = detokenize_tokens(tokens)
         return " ".join(t.text for t in tokens), None, tokens, [], None, None
 
+    def _get_beam_lexicon(self) -> frozenset[str]:
+        if self._beam_lexicon_cache is None:
+            lex_path = self.lexicon_path if self.lexicon_path is not None else settings.lexicon_path
+            if lex_path.exists():
+                self._beam_lexicon_cache = frozenset(
+                    w.strip().casefold()
+                    for w in lex_path.read_text(encoding="utf-8", errors="ignore").split()
+                    if w.strip()
+                )
+            else:
+                self._beam_lexicon_cache = frozenset()
+        return self._beam_lexicon_cache
+
     def _decode_line_probs(
         self,
         probs: np.ndarray,
@@ -611,18 +647,40 @@ class CRNNEngine(Engine):
                     " ".join(t.text for t in tokens), line_conf, tokens, _maybe_detok_beams(norm_beams),
                     margin, "acoustic",
                 )
-            if self.top_k_beams > 1:
-                beams = ctc_prefix_beam_search(
-                    probs,
-                    self._chars,
-                    beam_width=max(self.beam_width, self.top_k_beams),
-                    return_top_k=self.top_k_beams,
-                )[0]
-                norm_beams = [
-                    (unicodedata.normalize("NFC", t.strip()), float(s))
-                    for t, s in beams
-                    if t.strip()
-                ]
+            if self.top_k_beams > 1 or (self.beam_lexicon_rescore and self.granularity == "line" and self.case_aware):
+                if self.beam_lexicon_rescore and self.granularity == "line" and self.case_aware:
+                    from htr_pipeline.reader.ctc import (
+                        ctc_prefix_beam_search_raw_top_k,
+                        rescore_beams_near_tie_lexicon,
+                    )
+
+                    eff_bw = max(self.beam_width, self.top_k_beams, 20)
+                    raw_beams = ctc_prefix_beam_search_raw_top_k(
+                        probs, self._chars, beam_width=eff_bw, top_k=eff_bw
+                    )[0]
+                    rescored = rescore_beams_near_tie_lexicon(
+                        raw_beams,
+                        self._get_beam_lexicon(),
+                        margin=self.beam_lexicon_margin,
+                        oov_penalty=self.beam_lexicon_penalty,
+                    )
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(norm_lp))
+                        for t, _raw_lp, norm_lp in rescored[: max(self.top_k_beams, 5)]
+                        if t.strip()
+                    ]
+                else:
+                    beams = ctc_prefix_beam_search(
+                        probs,
+                        self._chars,
+                        beam_width=max(self.beam_width, self.top_k_beams),
+                        return_top_k=self.top_k_beams,
+                    )[0]
+                    norm_beams = [
+                        (unicodedata.normalize("NFC", t.strip()), float(s))
+                        for t, s in beams
+                        if t.strip()
+                    ]
                 if not norm_beams:
                     return "", None, [], [], None, "acoustic"
                 top_text, top_lp = norm_beams[0]
@@ -720,6 +778,48 @@ class CRNNEngine(Engine):
             return page[y0:y1, x0:x1].copy()
         return crop_quad(page, np.asarray(line.quad), pad=pad_y, pad_x=pad_x, pad_y=pad_y)
 
+    def _resolve_line_workers(self, num_chunks: int) -> int:
+        """Select concurrent CPU line worker count coordinated with DOCDIGITIZE_ORT_THREADS."""
+        if num_chunks < 3 or self.providers != ["CPUExecutionProvider"] or self._lm is not None:
+            return 1
+        raw = os.environ.get("CRNN_LINE_WORKERS")
+        if raw is not None and raw.strip() != "":
+            try:
+                configured = max(0, int(raw.strip()))
+            except ValueError:
+                configured = 0
+        else:
+            configured = max(0, int(getattr(settings, "crnn_line_workers", 0)))
+        if configured == 1:
+            return 1
+        try:
+            from htr_pipeline import reader as reader_mod
+
+            budget = int(reader_mod._resolve_ort_threads())
+        except Exception:
+            logical = os.cpu_count() or 4
+            budget = max(1, min(4, logical // 2 if logical >= 4 else logical))
+        cap = min(configured, budget) if configured > 1 else budget
+        workers = min(cap, num_chunks)
+        return workers if workers >= 2 else 1
+
+    def _get_parallel_session(self):
+        """Return a shared 1-thread, non-spinning CPU ORT session for concurrent line reading."""
+        if self._parallel_session is not None:
+            return self._parallel_session
+        try:
+            import onnxruntime as ort
+
+            if not isinstance(self._session, ort.InferenceSession):
+                return None
+            from htr_pipeline import reader as reader_mod
+
+            self._parallel_session = reader_mod._load_parallel_cpu_session()
+            return self._parallel_session
+        except Exception as ex:
+            log.warning("Parallel CPU reader session unavailable (%s); reading sequentially", ex)
+            return None
+
     def _read_lines_batched(
         self,
         prep: Prepared,
@@ -732,6 +832,8 @@ class CRNNEngine(Engine):
 
         The network's attention, GroupNorm and squeeze-excite layers see the whole width and the
         ONNX graph has no padding mask, so padding a line would change its reading (SC-012-04).
+        When multiple shape chunks are present on CPU, dispatches them widest-first across a
+        bounded thread pool sharing a single 1-thread non-spinning ORT session (SC-018-07).
         """
         if not lines:
             return []
@@ -768,12 +870,71 @@ class CRNNEngine(Engine):
             arr = self._call_transform(crop).astype(np.float32)
             by_shape.setdefault(arr.shape, []).append((idx, line, arr))
 
+        chunks: list[list[tuple[int, Line, np.ndarray]]] = []
         for shape in sorted(by_shape):
             same_shape = by_shape[shape]
             for start in range(0, len(same_shape), eff_batch):
+                chunks.append(same_shape[start : start + eff_batch])
+
+        line_workers = self._resolve_line_workers(len(chunks))
+        parallel_sess = self._get_parallel_session() if line_workers >= 2 else None
+        if line_workers >= 2 and parallel_sess is not None:
+            from htr_pipeline.reader import run_model
+
+            if self.beam_lexicon_rescore:
+                self._get_beam_lexicon()
+            # Widest-first (LPT) dispatch avoids tail stragglers on wide lines.
+            dispatch = sorted(chunks, key=lambda ch: (-ch[0][2].shape[1], ch[0][0]))
+            cancel_event = threading.Event()
+
+            def _run_chunk(chunk: list[tuple[int, Line, np.ndarray]]) -> list[tuple[int, Hypothesis]]:
+                if cancel_event.is_set():
+                    return []
+                batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
+                probs_batch = run_model(parallel_sess, batch)
+                out_items: list[tuple[int, Hypothesis]] = []
+                for bi, (idx, line, _arr) in enumerate(chunk):
+                    if cancel_event.is_set():
+                        return out_items
+                    text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(
+                        probs_batch[:, bi : bi + 1, :], line.box
+                    )
+                    out_items.append((
+                        idx,
+                        Hypothesis(
+                            self.name, text, hyp_conf, tokens,
+                            alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
+                        ),
+                    ))
+                return out_items
+
+            pool = ThreadPoolExecutor(max_workers=line_workers)
+            futures = []
+            aborted = False
+            try:
+                for chunk in dispatch:
+                    if cancel_check is not None:
+                        cancel_check()
+                    futures.append(pool.submit(_run_chunk, chunk))
+                for fut in as_completed(futures):
+                    if cancel_check is not None:
+                        cancel_check()
+                    for idx, hyp in fut.result():
+                        results[idx] = hyp
+            except BaseException:
+                aborted = True
+                cancel_event.set()
+                for f in futures:
+                    f.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not aborted:
+                    pool.shutdown(wait=True)
+        else:
+            for chunk in chunks:
                 if cancel_check is not None:
                     cancel_check()
-                chunk = same_shape[start : start + eff_batch]
                 batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
                 probs_batch = self._run(batch)
                 for bi, (idx, line, _arr) in enumerate(chunk):
