@@ -580,3 +580,23 @@ Tested right-padded masked batching (`key_padding_mask`, fill `0.5`, `max_pad_ra
 - **`sample_2` (11 lines):** baseline `batch_size=1` **`82.53 ms/line`**; **all 9 bucketed configs were slower**, ranging from `87.56 ms/line` (`−6.10%`, `r1.35_b2`) to `101.99 ms/line` (`−23.57%`, `r1.20_b8`).
 - **Dynamic-INT8 batch drift:** Unlike FP32 (`max_abs_diff < 1e-4`), dynamic INT8 quantization computes activation scale/zero-point across the whole batch tensor, yielding `max_abs_diff` **`0.302–0.999`** (and `1` greedy text change on 5 of the 9 configs on `iam_val_b`).
 - **Decision:** Kept `CRNNEngine._read_lines_batched` unchanged (exact-shape batching only). Do not enable masked width-bucketed batching for CPU dynamic INT8.
+
+## Spec 019 — Fast Pruned CTC Beam Search, Wide-Angle Deskew & Diagrams (2026-12-30, 0 CU)
+
+- **`SC-019-01` Fast pruned & blank-run-collapsed CTC prefix beam search (`HTRPipeline/htr_pipeline/reader/ctc.py`):**
+  - Tuned `(char_rel_prune, beam_rel_prune)` strictly on **all 488 `iam_val_a` lines** against `b0fa079` (`20.690 ms` median / `21.913 ms` mean, `res_cer=2.2624%`, `res_wer=9.7211%`):
+    - `(None, None)` blank-run collapse only: `16.773 ms` (`1.23×`), `488/488` exact.
+    - `(7.0, 7.0)`: `3.564 ms` (`5.81×`), `488/488` exact.
+    - `(6.0, 6.0)`: `2.162 ms` (`9.57×`), `+0.0098 pp` CER, `486/488` exact.
+    - **`(6.0, 7.0)` (locked):** **`2.082 ms` median / `2.155 ms` mean (`9.94×` vs `b0fa079`), `d_cer=+0.0000 pp`, `d_wer=+0.0000 pp`, `488/488` exact.**
+  - Validated **once** on `iam_val_b` (488 lines, **reused split disclosed**) and `hard_ascii_val` (200 lines):
+    - `iam_val_b`: `12.763 ms` (collapsed unpruned) → **`2.234 ms` median** (`5.71×` vs collapsed unpruned), **`488/488` exact top-1 & rescored**, `d_res_cer=0.0000 pp [0.0, 0.0]`, `d_res_wer=0.0000 pp`.
+    - `hard_ascii_val`: `4.701 ms` (collapsed unpruned) → **`0.595 ms` median** (`7.90×` vs collapsed unpruned), **`200/200` exact top-1 & rescored**, `d_res_cer=0.0000 pp [0.0, 0.0]`, `d_res_wer=0.0000 pp`.
+  - End-to-end `CRNNEngine.read()` (`reader_int8.onnx` + beam-20 near-tie lexicon, 3 interleaved rounds, `all_exact_parity: true`):
+    - `sample_1` (5 lines): `seq 327.1 ms (65.4 ms/l)`, `par 275.1 ms (55.0 ms/l)`, `1.189×` (`1.64×` faster than Wave A `par 451.3 ms`, `2.36×` faster than Wave A `seq 647.9 ms`).
+    - `sample_2` (11 lines): `seq 932.0 ms (84.7 ms/l)`, `par 888.5 ms (80.8 ms/l)`, `1.049×` (`1.62×` faster than Wave A `par 1,439.3 ms`, `2.28×` faster than Wave A `seq 2,021.6 ms`).
+    - `python_notes` (26 lines): `seq 2,903.2 ms (111.7 ms/l)`, `par 2,129.9 ms (81.9 ms/l)`, `1.363×` (`1.71×` faster than Wave A `par 3,645.5 ms`, `2.50×` faster than Wave A `seq 5,317.0 ms`).
+  - 6-page throughput (`PAGE_WORKERS=1`, 84 lines): **`18.484 s` (`19.48 ppm`, `2,033.8 MB` RSS)** vs Wave A `19.559 s` (`18.41 ppm`, `2,025.1 MB` RSS) and pre-`SC-018-07` `28.054 s` (`12.83 ppm`).
+- **`SC-019-02` Wide-angle 3-stage projection deskew (`backend/docdigitize/imaging.py`):**
+  - `estimate_skew(..., max_deg=28.0)` recovered `[-24.0, -16.0, -6.0, 0.0, +7.5, +15.0, +23.0]` degrees with **`0.0°` error** (101.8–151.3 ms/page) and kept `0.0°` on clean upright `sample_1.png` (74.0 ms) and `sample_2.png` (133.6 ms).
+- **`SC-019-03` Architecture & model diagrams:** Added `docs/architecture.md` (4 Mermaid diagrams) and `docs/models.md` (3 Mermaid diagrams + verified benchmarks), modernized `README.md` with a Mermaid overview, and updated the Project Page (`Method.tsx`, `ProjectPage.tsx`, `page.css`) with updated Figure 2 and new Figure 3 core model schematic.

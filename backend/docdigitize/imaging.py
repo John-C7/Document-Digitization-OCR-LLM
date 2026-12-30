@@ -397,11 +397,14 @@ def analyze_image_quality(bgr: np.ndarray) -> ImageQualityReport:
     return _analyze_image_quality(bgr)
 
 
-def estimate_skew(gray: np.ndarray, max_deg: float = 10.0) -> float:
-    """Skew angle by projection profiles: rotate the ink mask and keep the angle whose row sums
-    are the most peaked (text lines line up with pixel rows). Coarse 0.5° search, then 0.1°.
-    Robust where minAreaRect-of-contours is not: it doesn't depend on OpenCV's angle convention
-    and isn't thrown off by a single long stroke or a ruled margin."""
+def estimate_skew(gray: np.ndarray, max_deg: float = 28.0) -> float:
+    """Wide-angle 3-stage projection-profile skew estimator (coarse 2° -> medium 0.5° -> fine 0.1°).
+
+    Recovers tilted phone photos up to ``±max_deg`` (default ±28°) faster than a flat 0.5° sweep
+    at 1000 px by screening candidates on a 600 px ink mask and keeping the top two well-separated
+    local peaks (>= 4° apart) before refining at 1000 px. Preserves strict peak-ratio rejection on
+    upright, blank, single-line, and unstructured pages.
+    """
     small = _limit(gray, 1000)
     h, w = small.shape[:2]
     # Guard against single-line or low-height strip crops where projection profiles are noisy.
@@ -410,26 +413,65 @@ def estimate_skew(gray: np.ndarray, max_deg: float = 10.0) -> float:
     ink = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
     if ink.mean() < 0.5:  # blank page
         return 0.0
-    centre = (w / 2, h / 2)
 
-    def score(deg: float) -> float:
-        m = cv2.getRotationMatrix2D(centre, deg, 1.0)
-        rows = cv2.warpAffine(ink, m, (w, h), flags=cv2.INTER_NEAREST).sum(axis=1, dtype=np.float64)
-        return float(np.sum(np.diff(rows) ** 2))
+    def _make_scorer(mask: np.ndarray):
+        mh, mw = mask.shape[:2]
+        centre = (mw / 2.0, mh / 2.0)
 
-    coarse_angles = np.arange(-max_deg, max_deg + 0.01, 0.5)
-    coarse_scores = [score(float(a)) for a in coarse_angles]
-    best_idx = int(np.argmax(coarse_scores))
-    coarse = float(coarse_angles[best_idx])
-    best_score = coarse_scores[best_idx]
-    zero_score = score(0.0)
-    median_score = float(np.median(coarse_scores))
-    # Require a clear peak over both 0° and the median profile before committing to a rotation.
-    if zero_score <= 0.0 or median_score <= 0.0:
+        def _score(deg: float) -> float:
+            m = cv2.getRotationMatrix2D(centre, deg, 1.0)
+            rows = cv2.warpAffine(mask, m, (mw, mh), flags=cv2.INTER_NEAREST).sum(axis=1, dtype=np.float64)
+            return float(np.sum(np.diff(rows) ** 2))
+
+        return _score
+
+    # Stage 1: coarse 2.0° sweep on a 600 px mask (at most 29 warps for ±28°).
+    coarse_mask = _limit(ink, 600)
+    score_coarse = _make_scorer(coarse_mask)
+    coarse_angles = np.arange(-max_deg, max_deg + 0.01, 2.0)
+    coarse_scores = [score_coarse(float(a)) for a in coarse_angles]
+    coarse_median = float(np.median(coarse_scores))
+    coarse_zero = score_coarse(0.0)
+    if coarse_zero <= 0.0 or coarse_median <= 0.0:
         return 0.0
-    if best_score / zero_score < 1.5 or best_score / median_score < 2.0:
+
+    ranked_indices = np.argsort(coarse_scores)[::-1]
+    top_candidates: list[float] = []
+    for idx in ranked_indices:
+        ang = float(coarse_angles[int(idx)])
+        if all(abs(ang - prev) >= 4.0 for prev in top_candidates):
+            top_candidates.append(ang)
+            if len(top_candidates) == 2:
+                break
+
+    # Stage 2: medium 0.5° refinement at 1000 px around the top 2 separated coarse peaks.
+    score_full = _make_scorer(ink)
+    zero_score = score_full(0.0)
+    if zero_score <= 0.0:
         return 0.0
-    fine = max(np.arange(coarse - 0.5, coarse + 0.51, 0.1), key=lambda a: score(float(a)))
+
+    med_angles_set: set[float] = set()
+    for peak in top_candidates:
+        lo = max(-max_deg, peak - 2.0)
+        hi = min(max_deg, peak + 2.0)
+        for a in np.arange(lo, hi + 0.01, 0.5):
+            med_angles_set.add(round(float(a), 2))
+    med_angles = sorted(med_angles_set)
+    med_scores = [score_full(a) for a in med_angles]
+    best_med_idx = int(np.argmax(med_scores))
+    best_med = float(med_angles[best_med_idx])
+    best_score = float(med_scores[best_med_idx])
+
+    # Baseline median from the coarse full-range sweep scaled to full-res 0° prevents false rotations.
+    scale_ratio = zero_score / coarse_zero
+    full_median_est = coarse_median * scale_ratio
+    if best_score / zero_score < 1.5 or best_score / max(full_median_est, 1e-6) < 2.0:
+        return 0.0
+
+    # Stage 3: fine 0.1° refinement around the winning medium angle.
+    fine_lo = max(-max_deg, best_med - 0.5)
+    fine_hi = min(max_deg, best_med + 0.5)
+    fine = max(np.arange(fine_lo, fine_hi + 0.01, 0.1), key=lambda a: score_full(float(a)))
     return round(float(fine), 1)
 
 

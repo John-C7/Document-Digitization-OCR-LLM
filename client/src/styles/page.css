@@ -334,6 +334,106 @@ table.readings tr.consensus .reading {
   display: none;
 }
 
+/* Figure 3: core model architecture cards */
+
+.arch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.arch-card {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-top: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.arch-card.arch-det {
+  border-top-color: var(--eng-paddle);
+}
+
+.arch-card.arch-router {
+  border-top-color: var(--conf-high);
+}
+
+.arch-card.arch-htr {
+  border-top-color: var(--eng-crnn);
+}
+
+.arch-card.arch-wide {
+  grid-column: 1 / -1;
+}
+
+.arch-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.arch-head h3 {
+  font-family: var(--font-serif);
+  font-size: var(--fs-base);
+  font-weight: 600;
+  margin: 0;
+}
+
+.arch-tag {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 1px 6px;
+}
+
+.arch-blocks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.arch-blocks-htr {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.arch-blocks li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  background: var(--subtle);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  min-width: 0;
+}
+
+.arch-step {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.arch-spec {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .stages {
   margin: 0;
   padding: 0 0 0 1.6em;
@@ -720,6 +820,11 @@ table.readings tr.consensus .reading {
 
   .flow-readers {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .arch-grid,
+  .arch-blocks-htr {
+    grid-template-columns: 1fr;
   }
 
   .figure-split {
