@@ -334,3 +334,175 @@ def test_SC_018_06_wave_b_preresize_gnhk_crops_and_v42_synthetic():
             assert rec["image"].shape[1] >= 4 * (2 * len(rec["text"]) + 1)
             short_checked += 1
     assert short_checked >= 5
+
+
+def test_SC_018_07_parallel_line_workers_exact_parity_and_order(monkeypatch):
+    import threading
+    import time
+    from docdigitize.engines.crnn import CRNNEngine
+    from docdigitize.model import Line
+
+    def _make_engine():
+        eng = CRNNEngine(decoder="best_path")
+        eng.granularity = "line"
+        eng.case_aware = True
+        eng.providers = ["CPUExecutionProvider"]
+        eng.input_height = 64
+        eng.beam_lexicon_rescore = False
+        eng._chars = ["a", "b", "c", " "]
+        eng._transform = lambda img, target_height=64: np.zeros((target_height, img.shape[1]), dtype=np.float32)
+        eng._read_word = eng._default_read
+        return eng
+
+    widths = [120, 480, 200, 360, 160, 520]
+    prep_img = np.full((600, 600), 255, dtype=np.uint8)
+    prep = _make_prep(np.stack([prep_img] * 3, axis=-1))
+    lines = [
+        Line(
+            id=i,
+            box=(10, i * 80 + 10, 10 + w, i * 80 + 60),
+            quad=[[10, i * 80 + 10], [10 + w, i * 80 + 10], [10 + w, i * 80 + 60], [10, i * 80 + 60]],
+            segments=[],
+        )
+        for i, w in enumerate(widths)
+    ]
+
+    dispatch_widths: list[int] = []
+    dispatch_lock = threading.Lock()
+
+    class _ThreadSafeFakeSession:
+        def get_inputs(self):
+            class _In:
+                name = "input"
+            return [_In()]
+
+        def run(self, _outputs, feed):
+            batch = feed["input"]
+            w = int(batch.shape[3])
+            with dispatch_lock:
+                dispatch_widths.append(w)
+            time.sleep(0.005)
+            b = int(batch.shape[0])
+            t = max(8, w // 40)
+            # Deterministic width-dependent logits for exact parity comparison.
+            probs = np.full((t, b, 5), 0.01, dtype=np.float32)
+            probs[:, :, 4] = 0.85  # blank
+            probs[1, :, (w // 40) % 3] = 0.90
+            probs[1, :, 4] = 0.05
+            probs[3, :, (w // 80) % 3] = 0.88
+            probs[3, :, 4] = 0.05
+            return [probs]
+
+    fake_sess = _ThreadSafeFakeSession()
+    eng_seq = _make_engine()
+    eng_seq._session = fake_sess
+    monkeypatch.setenv("CRNN_LINE_WORKERS", "1")
+    seq_out = eng_seq.read(prep, lines)
+
+    dispatch_widths.clear()
+    eng_par = _make_engine()
+    eng_par._session = fake_sess
+    eng_par._parallel_session = fake_sess
+    monkeypatch.setenv("CRNN_LINE_WORKERS", "4")
+    monkeypatch.setenv("DOCDIGITIZE_ORT_THREADS", "4")
+    par_out = eng_par.read(prep, lines)
+
+    assert len(par_out) == len(seq_out) == len(lines)
+    # Widest line must be dispatched before the narrowest line (LPT scheduling).
+    assert dispatch_widths[0] >= dispatch_widths[-1]
+    assert max(dispatch_widths) == dispatch_widths[0]
+    for s_h, p_h in zip(seq_out, par_out):
+        assert p_h.text == s_h.text
+        assert p_h.conf == s_h.conf
+        assert [(t.text, t.conf, t.box) for t in p_h.tokens] == [(t.text, t.conf, t.box) for t in s_h.tokens]
+
+
+def test_SC_018_07_parallel_line_workers_budget_threshold_and_cancel(monkeypatch):
+    import threading
+    from docdigitize.engines.crnn import CRNNEngine
+    from docdigitize.model import Line
+
+    eng = CRNNEngine(decoder="best_path")
+    eng.granularity = "line"
+    eng.case_aware = True
+    eng.providers = ["CPUExecutionProvider"]
+    eng.input_height = 64
+    eng.beam_lexicon_rescore = False
+    eng._chars = ["a", "b", " "]
+    eng._transform = lambda img, target_height=64: np.zeros((target_height, img.shape[1]), dtype=np.float32)
+    eng._read_word = eng._default_read
+
+    monkeypatch.setenv("CRNN_LINE_WORKERS", "0")
+    monkeypatch.setenv("DOCDIGITIZE_ORT_THREADS", "4")
+    assert eng._resolve_line_workers(1) == 1
+    assert eng._resolve_line_workers(2) == 1
+    assert eng._resolve_line_workers(6) == 4
+
+    # parallel_pages.py sets DOCDIGITIZE_ORT_THREADS=2 -> caps line workers to 2.
+    monkeypatch.setenv("DOCDIGITIZE_ORT_THREADS", "2")
+    assert eng._resolve_line_workers(6) == 2
+
+    # Multi-page worker initializer disables nested line concurrency to avoid duplicate ORT sessions / RAM pressure.
+    monkeypatch.setenv("CRNN_LINE_WORKERS", "0")
+    monkeypatch.setenv("DOCDIGITIZE_ORT_THREADS", "4")
+    parallel_pages._init_page_worker(2, {})
+    assert os.environ["DOCDIGITIZE_ORT_THREADS"] == "2"
+    assert os.environ["CRNN_LINE_WORKERS"] == "1"
+    assert eng._resolve_line_workers(6) == 1
+
+    # Explicit opt-out forces sequential.
+    monkeypatch.setenv("CRNN_LINE_WORKERS", "1")
+    monkeypatch.setenv("DOCDIGITIZE_ORT_THREADS", "4")
+    assert eng._resolve_line_workers(6) == 1
+
+    # Non-CPU provider stays sequential.
+    monkeypatch.setenv("CRNN_LINE_WORKERS", "0")
+    eng.providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert eng._resolve_line_workers(6) == 1
+
+    # Cooperative cancellation propagates Cancelled cleanly.
+    eng.providers = ["CPUExecutionProvider"]
+    calls = 0
+    call_lock = threading.Lock()
+
+    class _SlowFakeSession:
+        def get_inputs(self):
+            class _In:
+                name = "input"
+            return [_In()]
+
+        def run(self, _outputs, feed):
+            nonlocal calls
+            with call_lock:
+                calls += 1
+            import time
+            time.sleep(0.01)
+            b = int(feed["input"].shape[0])
+            probs = np.full((8, b, 4), 0.01, dtype=np.float32)
+            probs[:, :, 3] = 0.9
+            return [probs]
+
+    eng._session = _SlowFakeSession()
+    eng._parallel_session = _SlowFakeSession()
+    prep_img = np.full((400, 600), 255, dtype=np.uint8)
+    prep = _make_prep(np.stack([prep_img] * 3, axis=-1))
+    lines = [
+        Line(
+            id=i,
+            box=(10, i * 60 + 10, 10 + (120 + i * 60), i * 60 + 50),
+            quad=[[10, i * 60 + 10], [10 + (120 + i * 60), i * 60 + 10], [10 + (120 + i * 60), i * 60 + 50], [10, i * 60 + 50]],
+            segments=[],
+        )
+        for i in range(6)
+    ]
+
+    checks = 0
+
+    def _cancel_after_first():
+        nonlocal checks
+        checks += 1
+        if checks >= 3:
+            raise Cancelled("stop line batch")
+
+    with pytest.raises(Cancelled):
+        eng.read(prep, lines, cancel_check=_cancel_after_first)

@@ -33,3 +33,18 @@ Status: complete (0 CU, PR open) · Tests: `backend/tests/test_spec_018_wave_a_m
 - Pre-resize tall images (`h > 1.25 * target_height`) via `cv2.INTER_AREA` inside `augment_handwriting_v3(..., target_height=...)` and pass `target_height=target_height` from `HTRLineDataset.__getitem__` in `models/train_htr.py`.
 - Add `build_gnhk_line_crops()` in `models/htr_datasets.py` grouping word polygons by `line_index`, sorting by min-x, dropping `%math%`, `%SC%`, `%NA%`, newlines, and printed-only lines, baseline-rotating (clamped `±25°`), and cropping with 12% height padding.
 - Add `_add_paper_lines_v2()` (35% ruled, 15% grid, 50% plain, skew/breaks/descender crossings) and `SyntheticHandwritingDataset(..., v42_mix=True, sentences=...)` enforcing `HOLDOUT_TECH_TOKENS = frozenset({"AngularJS", "m/s"})` and CTC-safe short-cell width padding (`>= 4 * (2 * len + 1)` px).
+
+### SC-018-07 Single-page post-detection concurrent line reading
+- **Why image-space quadrant splitting was rejected:** Measured on `PP-OCRv6_small_det` (`2016×1408` synthetic input, zero overlap ideal bound), splitting a page into 2 halves (`2w × 2t`) achieved only `1.09×` (`2,243.4 ms` -> `2,061.5 ms`) and 4 quadrants (`4w × 1t`) achieved only `1.14×` (`2,243.4 ms` -> `1,973.1 ms`). With realistic border overlap needed to avoid slicing words, descenders, and tables across seams, quadrant splitting drops below `1.0×` while harming accuracy.
+- **What we run instead:** Post-detection concurrent line execution inside `CRNNEngine._read_lines_batched()` using a single shared `intra_op=1, allow_spinning=0` CPU `onnxruntime.InferenceSession` (`_load_parallel_cpu_session`) and a `ThreadPoolExecutor` with widest-first (LPT) chunk scheduling.
+- **Thread-budget coordination:** Single-page runs coordinate with `htr_pipeline.reader._resolve_ort_threads()` (`DOCDIGITIZE_ORT_THREADS` or physical cores capped at 4, up to `4` workers × `1` intra-op thread). Multi-page worker processes (`parallel_pages._init_page_worker()`) explicitly set `CRNN_LINE_WORKERS=1` so 2-process runs avoid nested thread pools and duplicate ORT session RAM.
+- **Controls & safety:** Activates only when `len(chunks) >= 3`, provider is `CPUExecutionProvider`, no KenLM model is attached, and a real `ort.InferenceSession` (or explicit `_parallel_session` in tests) is available. Controlled via `CRNN_LINE_WORKERS` (`0` = auto, `1` = sequential opt-out, `2..4` = explicit cap). Preserves exact output order, cooperative `Cancelled` propagation, and bit-for-bit parity (`max_abs_diff = 0.0`).
+- **Measured results:**
+  - Single-page `CRNNEngine.read()` (`reader_int8.onnx`, beam-20 near-tie lexicon, 3 interleaved rounds, `all_exact_parity: true`):
+    - `sample_1` (5 lines): `647.9 ms` (`129.6 ms/line`) → `451.3 ms` (`90.3 ms/line`), **`1.44×`** (`1.436×`)
+    - `sample_2` (11 lines): `2,021.6 ms` (`183.8 ms/line`) → `1,439.3 ms` (`130.8 ms/line`), **`1.40×`** (`1.405×`)
+    - `python_notes` (26 lines): `5,317.0 ms` (`204.5 ms/line`) → `3,645.5 ms` (`140.2 ms/line`), **`1.46×`** (`1.459×`)
+  - 6-page throughput (`bench_parallel_pages.py`, `exact_text_parity: true`, `available_ram_mb_start=3741.4`):
+    - Default single-process (`PAGE_WORKERS=1` + `SC-018-07`): improved from `28.054 s` (`12.83 ppm`, `1.94 GB` RSS) to **`17.813–19.559 s` (`18.41–20.21 ppm`, `~2.02 GB` RSS, `1.43–1.57×` faster end-to-end)** — now faster than cold-spawn `2×2` at less than half the RAM.
+    - `parallel_cold_2x2`: `23.011 s` (`15.64 ppm`, `4.94 GB` RSS; recovered from `27.238 s` before `CRNN_LINE_WORKERS=1` worker isolation).
+    - `parallel_warm_2x2`: `15.743 s` (`22.87 ppm`, `1.242×` over new seq, `5.04 GB` RSS under `3.74 GB` free host RAM).

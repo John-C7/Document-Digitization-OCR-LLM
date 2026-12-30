@@ -95,6 +95,7 @@ class Settings:
     beam_lexicon_margin: float = field(default_factory=lambda: float(_env("BEAM_LEXICON_MARGIN", "4.0")))
     beam_lexicon_penalty: float = field(default_factory=lambda: float(_env("BEAM_LEXICON_PENALTY", "5.0")))
     crnn_batch_size: int = field(default_factory=lambda: max(1, int(_env("CRNN_BATCH_SIZE", "8"))))
+    crnn_line_workers: int = field(default_factory=lambda: max(0, int(_env("CRNN_LINE_WORKERS", "0"))))
     tesseract_cmd: str = field(default_factory=lambda: _env("TESSERACT_CMD"))
     trocr_model: str = field(default_factory=lambda: _env("TROCR_MODEL", "microsoft/trocr-base-handwritten"))
     trocr_max_new_tokens: int = field(default_factory=lambda: int(_env("TROCR_MAX_NEW_TOKENS", "64")))

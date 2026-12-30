@@ -13,8 +13,11 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -120,6 +123,7 @@ class CRNNEngine(Engine):
         self._read_word = None
         self._default_read = None
         self._session = None
+        self._parallel_session = None
         self._chars: list[str] = []
         self._transform = None
         self._lm = None
@@ -774,6 +778,48 @@ class CRNNEngine(Engine):
             return page[y0:y1, x0:x1].copy()
         return crop_quad(page, np.asarray(line.quad), pad=pad_y, pad_x=pad_x, pad_y=pad_y)
 
+    def _resolve_line_workers(self, num_chunks: int) -> int:
+        """Select concurrent CPU line worker count coordinated with DOCDIGITIZE_ORT_THREADS."""
+        if num_chunks < 3 or self.providers != ["CPUExecutionProvider"] or self._lm is not None:
+            return 1
+        raw = os.environ.get("CRNN_LINE_WORKERS")
+        if raw is not None and raw.strip() != "":
+            try:
+                configured = max(0, int(raw.strip()))
+            except ValueError:
+                configured = 0
+        else:
+            configured = max(0, int(getattr(settings, "crnn_line_workers", 0)))
+        if configured == 1:
+            return 1
+        try:
+            from htr_pipeline import reader as reader_mod
+
+            budget = int(reader_mod._resolve_ort_threads())
+        except Exception:
+            logical = os.cpu_count() or 4
+            budget = max(1, min(4, logical // 2 if logical >= 4 else logical))
+        cap = min(configured, budget) if configured > 1 else budget
+        workers = min(cap, num_chunks)
+        return workers if workers >= 2 else 1
+
+    def _get_parallel_session(self):
+        """Return a shared 1-thread, non-spinning CPU ORT session for concurrent line reading."""
+        if self._parallel_session is not None:
+            return self._parallel_session
+        try:
+            import onnxruntime as ort
+
+            if not isinstance(self._session, ort.InferenceSession):
+                return None
+            from htr_pipeline import reader as reader_mod
+
+            self._parallel_session = reader_mod._load_parallel_cpu_session()
+            return self._parallel_session
+        except Exception as ex:
+            log.warning("Parallel CPU reader session unavailable (%s); reading sequentially", ex)
+            return None
+
     def _read_lines_batched(
         self,
         prep: Prepared,
@@ -786,6 +832,8 @@ class CRNNEngine(Engine):
 
         The network's attention, GroupNorm and squeeze-excite layers see the whole width and the
         ONNX graph has no padding mask, so padding a line would change its reading (SC-012-04).
+        When multiple shape chunks are present on CPU, dispatches them widest-first across a
+        bounded thread pool sharing a single 1-thread non-spinning ORT session (SC-018-07).
         """
         if not lines:
             return []
@@ -822,12 +870,71 @@ class CRNNEngine(Engine):
             arr = self._call_transform(crop).astype(np.float32)
             by_shape.setdefault(arr.shape, []).append((idx, line, arr))
 
+        chunks: list[list[tuple[int, Line, np.ndarray]]] = []
         for shape in sorted(by_shape):
             same_shape = by_shape[shape]
             for start in range(0, len(same_shape), eff_batch):
+                chunks.append(same_shape[start : start + eff_batch])
+
+        line_workers = self._resolve_line_workers(len(chunks))
+        parallel_sess = self._get_parallel_session() if line_workers >= 2 else None
+        if line_workers >= 2 and parallel_sess is not None:
+            from htr_pipeline.reader import run_model
+
+            if self.beam_lexicon_rescore:
+                self._get_beam_lexicon()
+            # Widest-first (LPT) dispatch avoids tail stragglers on wide lines.
+            dispatch = sorted(chunks, key=lambda ch: (-ch[0][2].shape[1], ch[0][0]))
+            cancel_event = threading.Event()
+
+            def _run_chunk(chunk: list[tuple[int, Line, np.ndarray]]) -> list[tuple[int, Hypothesis]]:
+                if cancel_event.is_set():
+                    return []
+                batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
+                probs_batch = run_model(parallel_sess, batch)
+                out_items: list[tuple[int, Hypothesis]] = []
+                for bi, (idx, line, _arr) in enumerate(chunk):
+                    if cancel_event.is_set():
+                        return out_items
+                    text, hyp_conf, tokens, alternatives, margin, scale = self._decode_line_probs(
+                        probs_batch[:, bi : bi + 1, :], line.box
+                    )
+                    out_items.append((
+                        idx,
+                        Hypothesis(
+                            self.name, text, hyp_conf, tokens,
+                            alternatives=alternatives, beam_margin=margin, beam_margin_scale=scale,
+                        ),
+                    ))
+                return out_items
+
+            pool = ThreadPoolExecutor(max_workers=line_workers)
+            futures = []
+            aborted = False
+            try:
+                for chunk in dispatch:
+                    if cancel_check is not None:
+                        cancel_check()
+                    futures.append(pool.submit(_run_chunk, chunk))
+                for fut in as_completed(futures):
+                    if cancel_check is not None:
+                        cancel_check()
+                    for idx, hyp in fut.result():
+                        results[idx] = hyp
+            except BaseException:
+                aborted = True
+                cancel_event.set()
+                for f in futures:
+                    f.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not aborted:
+                    pool.shutdown(wait=True)
+        else:
+            for chunk in chunks:
                 if cancel_check is not None:
                     cancel_check()
-                chunk = same_shape[start : start + eff_batch]
                 batch = np.stack([arr for _idx, _line, arr in chunk])[:, None]
                 probs_batch = self._run(batch)
                 for bi, (idx, line, _arr) in enumerate(chunk):

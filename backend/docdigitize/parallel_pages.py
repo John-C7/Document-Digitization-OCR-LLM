@@ -81,6 +81,7 @@ def _init_page_worker(threads_per_worker: int, env_map: dict[str, str]) -> None:
             os.environ[key] = val
     t_str = str(max(1, int(threads_per_worker)))
     os.environ["DOCDIGITIZE_ORT_THREADS"] = t_str
+    os.environ["CRNN_LINE_WORKERS"] = "1"
     os.environ["PADDLE_CPU_THREADS"] = t_str
     os.environ["OMP_NUM_THREADS"] = t_str
     os.environ["MKL_NUM_THREADS"] = t_str
