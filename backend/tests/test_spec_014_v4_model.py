@@ -302,7 +302,7 @@ def test_SC_014_24_cpu_auto_prefers_int8_with_safe_fallbacks(tmp_path, monkeypat
     loaded: list[tuple[str, list[str]]] = []
 
     class FakeSession:
-        def __init__(self, path, providers):
+        def __init__(self, path, providers, sess_options=None):
             loaded.append((path, list(providers)))
             self._providers = list(providers)
 
@@ -377,7 +377,7 @@ def test_SC_014_24_crnn_engine_reports_loaded_int8_model(tmp_path, monkeypatch):
     )
 
     class FakeSession:
-        def __init__(self, path, providers):
+        def __init__(self, path, providers, sess_options=None):
             self._path = path
             self._providers = list(providers)
 

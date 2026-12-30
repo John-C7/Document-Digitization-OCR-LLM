@@ -209,6 +209,46 @@ export function SettingsPanel({ settings, update, health, groundTruth, onGroundT
         </label>
       </section>
 
+      <section className="panel-section" aria-labelledby="h-speed">
+        <h2 id="h-speed" className="panel-title">
+          Speed &amp; routing
+        </h2>
+        <label className="switch">
+          <span>Smart 3-way cascade routing</span>
+          <input
+            type="checkbox"
+            checked={settings.routing_mode === 'cascade'}
+            onChange={(ev) => update((s) => ({ ...s, routing_mode: ev.target.checked ? 'cascade' : 'all' }))}
+            disabled={disabled}
+          />
+        </label>
+        <div className="field-row">
+          <span className="field-label" id="page-workers-label">
+            Parallel pages
+          </span>
+          <div className="seg" role="radiogroup" aria-labelledby="page-workers-label">
+            {([
+              { value: 1 as const, label: '1' },
+              { value: 2 as const, label: '2' },
+            ]).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                role="radio"
+                aria-checked={settings.page_workers === opt.value}
+                onClick={() => update((s) => ({ ...s, page_workers: opt.value }))}
+                disabled={disabled}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <p className="hint">
+          Cascade routes printed vs handwritten lines visually and skips redundant second-engine reads on high-confidence lines (~35% faster, 0% HW misroutes). Parallel pages speeds up multi-page PDFs/batches (~2.3× warm throughput; uses extra RAM).
+        </p>
+      </section>
+
       <section className="panel-section" aria-labelledby="h-tables">
         <h2 id="h-tables" className="panel-title">
           Tables

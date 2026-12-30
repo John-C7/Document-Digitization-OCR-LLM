@@ -1,6 +1,6 @@
 # 018 — Visual Line Router, Word-Level ROVER Refit, Parallel Pages, ORT Tuning & Wave B Data Prep
 
-Status: in progress · Tests: `backend/tests/test_spec_018_wave_a_m2.py`
+Status: complete (0 CU, PR open) · Tests: `backend/tests/test_spec_018_wave_a_m2.py`, `client/src/studio/settings.test.ts`
 
 ## What
 
@@ -24,6 +24,7 @@ Status: in progress · Tests: `backend/tests/test_spec_018_wave_a_m2.py`
 ### SC-018-04 ORT CPU session thread and execution tuning
 - Add `_resolve_ort_threads()` reading `DOCDIGITIZE_ORT_THREADS` in both `HTRPipeline/htr_pipeline/reader/__init__.py` and `backend/docdigitize/onnx_det.py`, configuring `ort.SessionOptions()` (`ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, `inter_op_num_threads=1`, `intra_op_num_threads`).
 - Benchmark `reader_int8.onnx` on 100 real `iam_val_a` lines across `intra_op_num_threads` in `[1, 2, 3, 4, 6, 8]` and `allow_spinning` in `["0", "1"]`, verifying batch-1 vs batch-8 numerical parity (`max_abs_diff < 1e-5`, identical text).
+- **OpenVINO CPU trial (isolated scratch venv, dropped):** Tested `openvino 2026.5.1` (`INFERENCE_NUM_THREADS=4`, `PERFORMANCE_HINT="LATENCY"`) on the same 100 `iam_val_a` lines back-to-back against ORT INT8 (`t=4, allow_spinning=1`: `160.23 ms` median under host load; `82.87 ms` uncontended). FP32 `reader.onnx` measured `229.14 ms` median (`-43.01%` slower, `compile=3.97s`, `98/100` exact text match, `b1_vs_b8_text_match=true`) and INT8 `reader_int8.onnx` measured `382.75 ms` median (`-138.88%` slower, `compile=5.17s`, `99/100` match, `b1_vs_b8_text_match=false`, `b1_vs_b8_max_diff=0.1592`). Dropped OpenVINO — did not meet `>= 20%` speedup gate and INT8 failed batch-1 vs batch-8 parity. No `openvino` dependency added.
 
 ### SC-018-05 Verified SHA-256 detector download automation
 - Extend `scripts/download_models.py` with `DET_MODELS["small"]` (`PP-OCRv6_small_det_onnx/inference.onnx` -> `models/pp_ocrv6_small_det.onnx`, verified SHA-256) and CLI flags `--crnn` (default), `--det`, and `--all`, deleting any file whose checksum mismatches and keeping zero-arg invocation backward compatible.

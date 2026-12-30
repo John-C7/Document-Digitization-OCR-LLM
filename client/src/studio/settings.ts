@@ -11,6 +11,8 @@ export interface StudioSettings {
   /** The weights the reader moved. The backend picks the others for the CRNN it loaded. */
   custom_weights: Partial<Record<EngineName, number>>;
   run_zero_weight?: boolean;
+  routing_mode: 'all' | 'cascade';
+  page_workers: 1 | 2;
   coherence_rescore: boolean;
   coherence_backend: 'ngram' | 'mlm_onnx';
   coherence_lambda: number;
@@ -33,6 +35,8 @@ export function defaults(weights: Partial<Record<EngineName, number>> = FALLBACK
     weights: { ...FALLBACK_WEIGHTS, ...weights },
     custom_weights: {},
     run_zero_weight: false,
+    routing_mode: 'all',
+    page_workers: 1,
     coherence_rescore: false,
     coherence_backend: 'ngram',
     coherence_lambda: 0.35,
@@ -56,6 +60,10 @@ export function load(): StudioSettings | null {
     const dictScope = s.dictionary_scope === 'all' || s.dictionary_scope === 'uncertain'
       ? s.dictionary_scope
       : d.dictionary_scope;
+    const routingMode = s.routing_mode === 'cascade' || s.routing_mode === 'all'
+      ? s.routing_mode
+      : d.routing_mode;
+    const pageWorkers: 1 | 2 = s.page_workers === 2 ? 2 : 1;
     return {
       preprocess: { ...d.preprocess, ...s.preprocess },
       enabled: { ...d.enabled, ...s.enabled },
@@ -63,6 +71,8 @@ export function load(): StudioSettings | null {
       weights: { ...d.weights, ...s.custom_weights },
       custom_weights: { ...s.custom_weights },
       run_zero_weight: s.run_zero_weight ?? d.run_zero_weight,
+      routing_mode: routingMode,
+      page_workers: pageWorkers,
       coherence_rescore: typeof s.coherence_rescore === 'boolean' ? s.coherence_rescore : d.coherence_rescore,
       coherence_backend: backend,
       coherence_lambda: typeof s.coherence_lambda === 'number' && Number.isFinite(s.coherence_lambda)
@@ -127,6 +137,12 @@ export function toOptions(s: StudioSettings): RunRequestOptions {
   };
   const moved = engines.filter((e) => s.custom_weights[e] !== undefined);
   if (moved.length) opts.weights = Object.fromEntries(moved.map((e) => [e, s.custom_weights[e]]));
+  if (s.routing_mode === 'cascade') {
+    opts.routing_mode = 'cascade';
+  }
+  if (s.page_workers === 2) {
+    opts.page_workers = 2;
+  }
   if (s.detect_tables) {
     opts.detect_tables = true;
   }
