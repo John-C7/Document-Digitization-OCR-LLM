@@ -8,7 +8,6 @@ strokes on notebook pages are never lost to 960/1280 downscaling).
 from __future__ import annotations
 
 import logging
-import math
 import threading
 from pathlib import Path
 

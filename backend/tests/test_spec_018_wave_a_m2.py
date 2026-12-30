@@ -339,6 +339,7 @@ def test_SC_018_06_wave_b_preresize_gnhk_crops_and_v42_synthetic():
 def test_SC_018_07_parallel_line_workers_exact_parity_and_order(monkeypatch):
     import threading
     import time
+
     from docdigitize.engines.crnn import CRNNEngine
     from docdigitize.model import Line
 
@@ -419,6 +420,7 @@ def test_SC_018_07_parallel_line_workers_exact_parity_and_order(monkeypatch):
 
 def test_SC_018_07_parallel_line_workers_budget_threshold_and_cancel(monkeypatch):
     import threading
+
     from docdigitize.engines.crnn import CRNNEngine
     from docdigitize.model import Line
 
