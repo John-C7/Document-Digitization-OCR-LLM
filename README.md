@@ -21,33 +21,29 @@ export to **TXT**, **Markdown**, **JSON**, **CSV** (detected tables), **ALTO XML
 
 ## Architecture
 
-```text
-image / PDF (validated uploads)
-  └─► adaptive preprocessing (imaging.py)
-        quality report, deskew, perspective heuristic, illumination norm, conservative denoise, CLAHE, Sauvola/Otsu
-  └─► line detection & validation (layout.py)
-        PP-OCRv6_medium_det (or projection fallback) → shared line crops + DetectionReport flags
-  └─► structure & tables (structure.py, tables.py)
-        gutter-based multi-column reading order + bordered/borderless table recognition (opt-in)
-  └─► multi-engine OCR on shared crops (engines/)
-        PP-OCRv6_medium_rec · Custom CRNN-CTC (IAM, ONNX) · Tesseract 5 · EasyOCR
-  └─► ROVER consensus & calibration (rover.py)
-        case-insensitive Levenshtein alignment, null votes, lexicon bonus, agreement, calibrated conf, risk_score
-  └─► optional AI post-processing (correct.py, vlm.py)
-        constrained LLM correction (locked reviewed words, audit trail) · selective VLM fallback (consent/local-only guards)
-  └─► human-in-the-loop studio & downstream (review.py, extract.py, search_index.py, export.py)
-        Review tab · Word Inspector · inline editing + Undo/Redo · extraction · collection search · exports
+Detailed Mermaid diagrams for the full application flow, 4-tier SQLite cache, CPU thread partitioning, and layer-by-layer neural network architectures live in [docs/architecture.md](docs/architecture.md) and [docs/models.md](docs/models.md).
+
+```mermaid
+flowchart LR
+    In["Image / PDF\n(200 DPI)"] --> Pre["Preprocessing\n(±28° deskew,\nillumination, Sauvola)"]
+    Pre --> Det["ONNX PP-OCRv6_small_det\n(edge filter + Sobel rescue)"]
+    Det --> Struct["Layout & Tables\n(multi-col + row-voting)"]
+    Struct --> Route["Visual Line Router\n(5 features, 3-way)"]
+    Route --> Read["Shared-Crop Readers\n(HTR v4.1 INT8 LPT,\nPP-OCRv6, Tess, EasyOCR)"]
+    Read --> Rover["ROVER Consensus\n(calibrated conf + risk)"]
+    Rover --> Post["Post-Processing\n(Dict / Coherence /\nConstrained LLM / VLM)"]
+    Post --> Review["Studio Review\n(review.final_lines)"]
+    Review --> Out["Exports\n(TXT, MD, JSON, CSV,\nALTO, PAGE, PDF)"]
+    Read <--> Cache["4-Tier WAL Cache\n(exact, template, writer)"]
+    Post <--> Cache
 ```
 
 ## Key capabilities (Phases 1–4 + Wave 2 Polish)
 
-- **Adaptive preprocessing (`imaging.py`).** Quality diagnostics (noise, blur, exposure, illumination,
-  skew, perspective), clean-scan fast paths, conservative denoising, perspective correction, and
-  multi-stage visual views (`original`, `deskewed`, `binary`, `enhanced`).
-- **Structure, reading order & tables (`structure.py`, `tables.py`).** Gutter-based multi-column
-  reading order (`top headings → left-to-right columns → footnotes → marginals`), paragraph/region
-  hierarchy, and opt-in bordered/borderless table recognition with merged-cell handling and Markdown/CSV
-  export.
+- **Fast ONNX line detection & adaptive preprocessing (`onnx_det.py`, `imaging.py`, `layout.py`).** Quality diagnostics, perspective warp, wide-angle 3-stage `±28°` projection deskew, illumination norm, conservative denoise, CLAHE, and Sauvola/Otsu views. Line detection runs via a cached native ONNX Runtime `PP-OCRv6_small_det` session (long side ≤ 2048 px) with 3-condition `reject_edge_marks()` and `<30%` coverage-gated Sobel rescue.
+- **HTR v4.1 Masked Conformer-CTC & visual routing (`models/htr_v4.py`, `router.py`, `parallel_pages.py`).** Padding-invariant 95-symbol mixed-case line reader (`MaskedGroupNorm2d` + 6× RoPE Conformer + self-conditioned CTC, hybrid dynamic INT8 `15.9 MB` ONNX) paired with a fast pruned beam-20 near-tie lexicon decoder (`ctc.py`), a 5-feature OpenCV/NumPy printed-vs-handwritten line router (3-way cascade), post-detection concurrent LPT line reading (`SC-018-07`), and optional RAM-guarded multi-process page execution (`PAGE_WORKERS`).
+- **4-tier local SQLite WAL cache (`cache.py`).** Exact SHA-256 detection/hypothesis caching (Tier 1), verified static-boilerplate region reuse (Tier 2), secret-guarded decision caching (Tier 3), and per-writer lexicon/bigram/prototype adaptation (Tier 4).
+- **Structure, reading order & tables (`structure.py`, `tables.py`).** Gutter-based multi-column reading order (`top headings → left-to-right columns → footnotes → marginals`), paragraph/region hierarchy, and opt-in bordered/borderless table recognition with row-voting column gutters and merged-cell spans (`col_span > 1`).
 - **ROVER ensemble & uncertainty (`rover.py`, `metrics.py`).** Shared line crops prevent cross-engine
   line misalignment. Null votes suppress single-engine insertions, case-insensitive matching lets the
   uppercase IAM CRNN vote, and a lexicon bonus resolves spelling disagreements. Every word carries
@@ -195,7 +191,7 @@ make eval-fresh    # fresh OCR run on every item
 | `client/` | Academic project page (`/`) and Studio (`/studio`): React 19 + TypeScript + Vite 7 |
 | `eval/` | Sample ground truth, IAM fetcher, evaluation runner, `RESULTS.md`, `results.json` |
 | `specs/` | Behavioural specifications and scenario IDs (`SC-NNN-NN`) verified by tests |
-| `docs/` | `findings.md`, ADRs, and Studio screenshots |
+| `docs/` | `architecture.md`, `models.md`, `findings.md`, ADRs, and Studio screenshots |
 
 ## Limitations
 
@@ -205,19 +201,10 @@ make eval-fresh    # fresh OCR run on every item
 - **PDF invisible text layer.** Searchable PDF export currently uses WinAnsi Helvetica, so non-Latin
   scripts cannot render inside the invisible PDF text layer without bundled Unicode fonts (plain text,
   Markdown, JSON, ALTO XML, and PAGE XML support UTF-8 non-Latin round-trips).
-- **CPU detection latency.** `PP-OCRv6_medium_det` defaults to full-resolution CPU inference
-  (`limit_type=min, limit_side_len=64`) and accounts for **71%–95%** of per-page latency on real-world
-  high-resolution images (total page time `26.6–134.7 s`, `detect` `19.8–112.1 s`). Opt-in
-  `PADDLE_DET_LIMIT_TYPE=max` speeds this up 2×–2.6× but reduces recall on dense historical handwriting.
-- **2-engine flag recall.** With only `paddle` and `crnn` receiving non-zero weights, `FLAG_BELOW=0.6`
-  yields low error recall (`0.0%` on bundled samples, `7.0%` on IAM, `11.0%` on a tested 1746 cursive
-  letter) because single-engine disagreements often score `0.62–0.73` confidence. `flag_reasons` and
-  `risk_score` surface those disagreements; see [docs/findings.md](docs/findings.md).
-- **Layout edge cases.** Strongly tilted open-book photos (without unwarping), narrow-spine 2-page
-  ledger spreads, and non-Latin manuscripts with marginalia can still collapse into merged lines or a
-  single region.
-- **CRNN vocabulary.** The IAM CRNN knows capitals, digits, `ÄÖÜ`, `'`, `-`, and `’` only (42 symbols,
-  no lowercase or whitespace).
+- **CPU detection latency (legacy Paddle path vs ONNX).** The default PaddlePaddle `PP-OCRv6_medium_det` CPU path (`limit_type=min, limit_side_len=64`) dominates page latency (`26.6–134.7 s`, `detect` `19.8–112.1 s`). Enabling the cached native ONNX Runtime `PP-OCRv6_small_det` detector (`ONNX_DET_MODEL_PATH`, `FAST_DETECTOR=onnx_db`) cuts median detection latency to **`908.2 ms/page`** (`9.5×` faster, p95 `1,473.8 ms`; see [docs/models.md](docs/models.md)).
+- **2-engine flag recall.** With only `paddle` and `crnn` receiving non-zero weights, `FLAG_BELOW=0.6` yields low error recall on single-engine disagreements that score `0.62–0.73` confidence. `flag_reasons` and `risk_score` surface those disagreements; see [docs/findings.md](docs/findings.md).
+- **Layout edge cases.** Strongly curved open-book photos (beyond planar perspective/deskew), narrow-spine 2-page ledger spreads, and non-Latin manuscripts with marginalia can still collapse into merged lines or a single region.
+- **CRNN / HTR vocabulary.** The legacy bundled v1 CRNN (`models/reader.json`) knows capitals, digits, `ÄÖÜ`, `'`, `-`, and `’` only (42 symbols). Installing HTR v4.1 (`MaskedConformerHTR`, 95 printable ASCII symbols, mixed-case, line-level) removes this limitation; see [docs/models.md](docs/models.md).
 - **LLM/VLM evaluation.** Constrained LLM correction and selective VLM fallback are implemented with
   audit trails and policy guards, but accuracy deltas remain unmeasured without an API key or local
   Ollama server.

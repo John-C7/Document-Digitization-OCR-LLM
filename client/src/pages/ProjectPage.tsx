@@ -177,16 +177,16 @@ export function ProjectPage() {
             <span className="sec-n">4</span> Limitations
           </h2>
           <ul className="limits">
-            <li>English only. The recognisers, the lexicon and the correction prompts all assume English.</li>
-            <li>One column. Lines are ordered top to bottom, so a multi-column page comes out with its columns interleaved.</li>
-            <li>The CRNN only knows capitals, so its raw error rates are high; the normalised columns show what it reads.</li>
+            <li>English-focused. Default production models and benchmarks target English handwriting; multilingual packs are experimental.</li>
+            <li>Curved books and severe perspective. Planar deskew (±28°) handles tilted phone photos, but strongly curved spines can still merge lines.</li>
+            <li>Legacy vs. v4.1 reader. The bundled v1 CRNN is uppercase-only; the HTR v4.1 Masked Conformer-CTC adds full mixed-case 95-symbol ASCII line reading.</li>
             <li>
               LLM correction can still invent words. That is why constrained mode exists and is the default: only flagged words
               may change, and edits elsewhere are reverted and counted.
             </li>
             <li>
-              The IAM evaluation uses a subset{iamItems ? ` of ${iamItems} lines` : ''}, so differences of a point or two between
-              systems are within noise.
+              The published project-page evaluation uses a subset{iamItems ? ` of ${iamItems} lines` : ''}, so small differences
+              between systems are within noise; full validation splits are tracked in <code>docs/models.md</code>.
             </li>
           </ul>
         </section>
