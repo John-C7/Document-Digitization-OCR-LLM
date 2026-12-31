@@ -61,10 +61,10 @@ v4.0 used per-pixel `ChannelNorm` inside the ResNet stem, which erased relative 
 flowchart LR
     Page["Deskewed BGR Page\n(H, W, 3)"] --> Resize["Aspect-Preserving Resize\nlong side <= 2048 px,\nrounded to mult of 32,\nno upscaling of small pages"]
     Resize --> Norm["ImageNet Normalize\nmean=(0.485,0.456,0.406)\nstd=(0.229,0.224,0.225)\n(1, 3, H32, W32) float32"]
-    Norm --> ORT["Cached Singleton ORT Session\nPP-OCRv6_small_det\nORT_ENABLE_ALL, ORT_SEQUENTIAL"]
+    Norm --> ORT["Cached Singleton ORT Session\nPP-OCRv6_small_det (allow_spinning=0)\nORT_ENABLE_ALL, ORT_SEQUENTIAL"]
     ORT --> DB["db_postprocess()\nthresh=0.2, box_thresh=0.45,\nunclip_ratio=1.6, pyclipper"]
     DB --> Edge["reject_edge_marks()\nReject ONLY if ALL 3 hold:\ntouches border + h<0.35*med + ink<3%"]
-    Edge --> Group["group_lines()\n+ coverage-gated Sobel rescue\n(< 30% ink band coverage)"]
+    Edge --> Group["group_lines()\n+ zone-sliced Sobel rescue\n(< 30% ink band coverage)"]
 ```
 
 - **Measured CPU speedup (`bench_onnx_det_results.json`):** Session load **8,617 ms → 252.0 ms (`34.2×`)**; median page detect **8,647 ms → 908.2 ms (`9.5×`, p95 1,473.8 ms)**; `iam_val_b` false multi-lines **13/488 → 0/488**.
@@ -127,6 +127,11 @@ flowchart LR
   - `sample_1` (5 lines): Wave A `451.3 ms` (`90.3 ms/l`) → **`275.1 ms` (`55.0 ms/l`, `1.64×` vs Wave A par / `2.36×` vs Wave A seq)**
   - `sample_2` (11 lines): Wave A `1,439.3 ms` (`130.8 ms/l`) → **`888.5 ms` (`80.8 ms/l`, `1.62×` vs Wave A par / `2.28×` vs Wave A seq)**
   - `python_notes` (26 lines): Wave A `3,645.5 ms` (`140.2 ms/l`) → **`2,129.9 ms` (`81.9 ms/l`, `1.71×` vs Wave A par / `2.50×` vs Wave A seq)**
+
+### Spec 020 Fast Preprocessing, Detector Tuning & Opt-In 3-gram + Char 5-gram LM
+
+- **Lossless CPU speedups (7 pages, `177/177` exact line counts & GT parity):** `preprocess` `2,646.8 → 1,094.4 ms` (**`2.42×`**), `db_total` `4,361.0 → 3,453.0 ms` (**`1.26×`**, `db_preprocess` **`4.42×`**, `allow_spinning=0`), `rescue_missing_lines` `443.1 → 143.0 ms` (**`3.10×`**), total `23.74 s → 17.33 s` (**`1.37×`**, `17.69 → 24.24 ppm`). `ONNX_DET_MAX_SIDE_LEN` defaults to `2048` (clamped `[1600, 2048]`).
+- **Opt-in word 3-gram + char 5-gram LM (`24.8M` open-licence words, `vocab=86,698`):** Pruned `ctc_lm_beam_search` runs **`4.62×` faster** at `beam_width=10` (`12.15 → 2.63 ms`) and **`7.56×` faster** at `beam_width=25` (`25.64 → 3.39 ms`). N-best rescoring + char 5-gram lowered `iam_val_b` CER (`2.610% → 2.456%`, `−0.153 pp [−0.283, −0.029]`, `+0.27 ms/line`), but **Gate 1 failed** on `hard_ascii_val` (`+0.499 pp CER / +5.987 pp WER`), `stress_200` (`+0.174 pp / +0.746 pp`), and `iam_val_b` WER CI (`[−1.086, +0.109]`) — so the LM stays **off by default** (`CRNN_KENLM_PATH` unset). See [docs/findings.md](findings.md).
 
 ### Planned Next Training Wave (Wave B — 0 CU spent, strictly held)
 Wave B (`v4.2`, ~35 CU L4 / hard stop 50 CU) is **held** until a fresh 300+ line hand-checked real-notes set is frozen and GPU spend is explicitly approved. Zero-GPU prep already merged in `SC-018-06`:

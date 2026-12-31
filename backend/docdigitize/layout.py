@@ -1281,10 +1281,6 @@ def rescue_missing_lines(
     if float(gray_2d.std()) < 3.0:
         return lines, 0
 
-    page_bg = float(np.percentile(gray_2d, 90))
-    v_mask = _vertical_rule_mask(gray_2d)
-    fg_raw = (gray_2d.astype(np.float32) < (page_bg - 35.0)).astype(np.uint8)
-
     if lines:
         heights = [max(1, ln.box[3] - ln.box[1]) for ln in lines]
         med_h = float(min(140.0, max(24.0, float(np.median(heights)))))
@@ -1314,31 +1310,45 @@ def rescue_missing_lines(
     if not zones:
         return lines, 0
 
+    page_bg = float(np.percentile(gray_2d, 90))
     excl_boxes: list[Box] = [ln.box for ln in lines] + list(table_boxes or [])
-    covered_mask = np.zeros((h, w), dtype=np.uint8)
-    for ex in excl_boxes:
-        ex0, ey0, ex1, ey1 = max(0, ex[0]), max(0, ex[1]), min(w, ex[2]), min(h, ex[3])
-        if ex1 > ex0 and ey1 > ey0:
-            covered_mask[ey0:ey1, ex0:ex1] = 1
+    covered_mask: np.ndarray | None = None
+    min_zone_dark = max(30, int(0.015 * w))
+    dark_thresh = page_bg - 35.0
 
     rescued_boxes: list[Box] = []
     min_line_h = max(16, int(round(0.32 * med_h)))
     for z0, z1 in zones:
-        cands = detect_ruling_blind_bands(
-            gray_2d,
-            y_min=z0,
-            y_max=z1,
+        zone_gray = gray_2d[z0:z1, :]
+        # Fast-skip blank margin/gap zones before computing vertical rules or Sobel edges.
+        zone_fg = zone_gray < dark_thresh
+        if int(zone_fg.sum()) < min_zone_dark:
+            continue
+        zone_v_mask = _vertical_rule_mask(zone_gray)
+        cands_local = detect_ruling_blind_bands(
+            zone_gray,
+            y_min=0,
+            y_max=zone_gray.shape[0],
             min_line_h=min_line_h,
             ref_line_h=med_h,
             page_bg=page_bg,
-            v_rule_mask=v_mask,
+            v_rule_mask=zone_v_mask,
         )
-        for box in cands:
+        if not cands_local:
+            continue
+        if covered_mask is None:
+            covered_mask = np.zeros((h, w), dtype=np.uint8)
+            for ex in excl_boxes:
+                ex0, ey0, ex1, ey1 = max(0, ex[0]), max(0, ex[1]), min(w, ex[2]), min(h, ex[3])
+                if ex1 > ex0 and ey1 > ey0:
+                    covered_mask[ey0:ey1, ex0:ex1] = 1
+        for lx0, ly0, lx1, ly1 in cands_local:
+            box = (lx0, z0 + ly0, lx1, z0 + ly1)
             bx0, by0, bx1, by1 = max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3])
-            fg_band = fg_raw[by0:by1, bx0:bx1]
+            fg_band = zone_fg[by0 - z0 : by1 - z0, bx0:bx1]
             fg_count = int(fg_band.sum())
             if fg_count > 0:
-                cov_count = int((fg_band & covered_mask[by0:by1, bx0:bx1]).sum())
+                cov_count = int((fg_band & (covered_mask[by0:by1, bx0:bx1] > 0)).sum())
                 if (cov_count / float(fg_count)) >= max_box_coverage:
                     continue
             if not _overlaps_any_box(box, excl_boxes) and not _overlaps_any_box(box, rescued_boxes):

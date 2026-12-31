@@ -197,11 +197,136 @@ def encode(sents: Iterable[str], held_out: HeldOut, *, min_count: int, max_words
     return remap[arr], ["<unk>", *(names[i] for i in keep.tolist())], stats
 
 
+def build_char_ngram(
+    words: list[str],
+    *,
+    order: int = 5,
+    min_count: int = 2,
+    alpha: float = 0.05,
+    bos: str = "^",
+    eos: str = "$",
+) -> dict:
+    """Build a compact back-off character n-gram model over unique alphabetic corpus words.
+
+    Using word types (case-folded) prevents frequent function words from dominating OOV
+    morphology/name scoring. Returns a JSON-serialisable dict consumable by ``CharNgramModel``.
+    """
+    import math
+    from collections import Counter
+
+    order = max(2, int(order))
+    pad = bos * (order - 1)
+    # Count n-grams across unique alphabetic words (excluding special tokens).
+    ng_counts: dict[str, int] = {}
+    ctx_totals: dict[str, int] = {}
+    uni_counts: Counter[str] = Counter()
+
+    eligible = []
+    for w in words:
+        if w in ("<unk>", "<num>", "<code>", "<s>", "</s>"):
+            continue
+        wf = w.casefold()
+        if len(wf) < 2 or not any(ch.isalpha() for ch in wf):
+            continue
+        eligible.append(wf)
+        seq = pad + wf + eos
+        for i in range(order - 1, len(seq)):
+            ch = seq[i]
+            uni_counts[ch] += 1
+            for n in range(2, order + 1):
+                gram = seq[i - n + 1:i + 1]
+                ctx = gram[:-1]
+                ng_counts[gram] = ng_counts.get(gram, 0) + 1
+                ctx_totals[ctx] = ctx_totals.get(ctx, 0) + 1
+
+    vocab_size = max(26, len(uni_counts) + 1)
+    total_uni = sum(uni_counts.values())
+    uni_probs = {
+        ch: round(math.log10((cnt + alpha) / (total_uni + alpha * vocab_size)), 4)
+        for ch, cnt in uni_counts.items()
+    }
+    unk_lp = round(math.log10(alpha / (total_uni + alpha * vocab_size)), 4)
+
+    # Discounted back-off probabilities (kept only when count >= min_count).
+    # Compute proper backoff weight per context from remaining probability mass.
+    kept_ngrams: dict[str, float] = {}
+    ctx_kept_mass: dict[str, float] = {}
+    ctx_child_count: dict[str, int] = {}
+    disc = 0.65
+    for gram, cnt in ng_counts.items():
+        if cnt < min_count:
+            continue
+        ctx = gram[:-1]
+        tot = ctx_totals[ctx]
+        p = max(1e-8, (cnt - disc) / tot)
+        kept_ngrams[gram] = round(math.log10(p), 4)
+        ctx_kept_mass[ctx] = ctx_kept_mass.get(ctx, 0.0) + p
+        ctx_child_count[ctx] = ctx_child_count.get(ctx, 0) + 1
+
+    backoff: dict[str, float] = {}
+    for ctx, mass in ctx_kept_mass.items():
+        rem = max(0.02, min(0.99, 1.0 - mass))
+        backoff[ctx] = round(math.log10(rem), 4)
+
+    # Compute empirical mean log10 prob on a deterministic slice of known words as reference.
+    sample = eligible[: min(len(eligible), 5000)]
+    if sample:
+        mean_sum = 0.0
+        max_ctx = order - 1
+        for wf in sample:
+            seq = pad + wf + eos
+            tot_lp = 0.0
+            for i in range(max_ctx, len(seq)):
+                ch = seq[i]
+                ctx = seq[i - max_ctx:i]
+                bo_acc = 0.0
+                lp = None
+                while ctx:
+                    hit = kept_ngrams.get(ctx + ch)
+                    if hit is not None:
+                        lp = bo_acc + hit
+                        break
+                    bo_acc += backoff.get(ctx, -0.4)
+                    ctx = ctx[1:]
+                tot_lp += lp if lp is not None else (bo_acc + uni_probs.get(ch, unk_lp))
+            mean_sum += tot_lp / (len(wf) + 1)
+        ref_mean = round(mean_sum / len(sample), 4)
+    else:
+        ref_mean = -1.15
+
+    return {
+        "order": order,
+        "bos": bos,
+        "eos": eos,
+        "unk_lp": unk_lp,
+        "ref_mean_lp": ref_mean,
+        "scale": 1.2,
+        "min_delta": -2.5,
+        "max_delta": 1.5,
+        "words_used": len(eligible),
+        "ngram_count": len(kept_ngrams),
+        "uni": uni_probs,
+        "ngrams": kept_ngrams,
+        "backoff": backoff,
+    }
+
+
+def write_char_ngram(path: Path, model: dict) -> dict[str, int]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "wt", encoding="utf-8") as f:
+        json.dump(model, f, separators=(",", ":"))
+    return {"order": model["order"], "words_used": model["words_used"], "ngrams": model["ngram_count"]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--text", nargs="+", type=Path, required=True)
     ap.add_argument("--held-out", nargs="+", type=Path, required=True, help="folders of evaluation transcripts (.txt)")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--char-out", type=Path, default=None, help="optional gzipped JSON character n-gram OOV model")
+    ap.add_argument("--char-order", type=int, default=5)
+    ap.add_argument("--char-min-count", type=int, default=2)
     ap.add_argument("--min-count", type=int, default=3)
     ap.add_argument("--prune", nargs=2, type=int, default=(1, 2), metavar=("PAIRS", "TRIPLES"),
                     help="drop pairs and triples seen this often or less")
@@ -217,6 +342,9 @@ def main() -> int:
     sizes = write_arpa(args.out, words, estimate(ids, len(words) - 1, tuple(args.prune)))
     info = {"sources": [p.name for p in args.text], "held_out_transcripts": len(transcripts), "min_count": args.min_count,
             "prune": list(args.prune), **stats, "ngrams": sizes}
+    if args.char_out is not None:
+        char_model = build_char_ngram(words, order=args.char_order, min_count=args.char_min_count)
+        info["char_lm"] = write_char_ngram(args.char_out, char_model)
     args.out.with_name(args.out.name + ".json").write_text(json.dumps(info, indent=1), encoding="utf-8")
     print(json.dumps(info, indent=1))
     return 0

@@ -319,6 +319,8 @@ def _analyze_image_quality(
     quad: np.ndarray | None = None,
     detect_quad: bool = True,
     skew_deg: float | None = None,
+    small: np.ndarray | None = None,
+    bg_stats: tuple[float, float, float] | None = None,
 ) -> ImageQualityReport:
     if bgr.size == 0:
         return ImageQualityReport(
@@ -333,14 +335,14 @@ def _analyze_image_quality(
         )
     h, w = bgr.shape[:2]
     gray_full = gray if gray is not None else _to_gray(bgr)
-    small = _limit(gray_full, 1000)
+    small = _limit(gray_full, 1000) if small is None else small
 
     low_res = min(w, h) < 400 or max(w, h) < 600
     lap_var = float(cv2.Laplacian(small, cv2.CV_64F).var()) if small.size else 0.0
     p1, p5, p95, p99 = (float(v) for v in np.percentile(small, [1, 5, 95, 99])) if small.size else (0.0, 0.0, 0.0, 0.0)
     contrast_score = max(0.0, p95 - p5)
     noise_sigma = _estimate_noise_sigma(small)
-    bg_std, bg_range, bg_median = _background_stats(small)
+    bg_std, bg_range, bg_median = _background_stats(small) if bg_stats is None else bg_stats
     uneven_illum = bg_std >= 8.0 or bg_range >= 25.0
 
     # Sparse clean scans (<5% ink on white paper) have p5 == p95 == 255; check p1/p99 and ink pixels.
@@ -400,9 +402,9 @@ def analyze_image_quality(bgr: np.ndarray) -> ImageQualityReport:
 def estimate_skew(gray: np.ndarray, max_deg: float = 28.0) -> float:
     """Wide-angle 3-stage projection-profile skew estimator (coarse 2° -> medium 0.5° -> fine 0.1°).
 
-    Recovers tilted phone photos up to ``±max_deg`` (default ±28°) faster than a flat 0.5° sweep
-    at 1000 px by screening candidates on a 600 px ink mask and keeping the top two well-separated
-    local peaks (>= 4° apart) before refining at 1000 px. Preserves strict peak-ratio rejection on
+    Uses backward-mapped ``cv2.warpAffine`` + ``cv2.reduce`` on a compact ``{0, 1}`` ink mask
+    (360 px coarse -> 700 px medium -> 1000 px fine) to avoid rational-slope lattice aliasing
+    on dark-bordered photos while staying fast and preserving strict peak-ratio rejection on
     upright, blank, single-line, and unstructured pages.
     """
     small = _limit(gray, 1000)
@@ -410,23 +412,30 @@ def estimate_skew(gray: np.ndarray, max_deg: float = 28.0) -> float:
     # Guard against single-line or low-height strip crops where projection profiles are noisy.
     if h < 160 or (h < 300 and w / max(h, 1) >= 4.0):
         return 0.0
-    ink = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
-    if ink.mean() < 0.5:  # blank page
+    ink = cv2.threshold(small, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    if float(ink.mean()) < (0.5 / 255.0):  # blank page
         return 0.0
 
     def _make_scorer(mask: np.ndarray):
         mh, mw = mask.shape[:2]
         centre = (mw / 2.0, mh / 2.0)
+        warped_buf = np.empty((mh, mw), dtype=np.uint8)
 
         def _score(deg: float) -> float:
-            m = cv2.getRotationMatrix2D(centre, deg, 1.0)
-            rows = cv2.warpAffine(mask, m, (mw, mh), flags=cv2.INTER_NEAREST).sum(axis=1, dtype=np.float64)
-            return float(np.sum(np.diff(rows) ** 2))
+            if deg == 0.0:
+                src = mask
+            else:
+                m = cv2.getRotationMatrix2D(centre, deg, 1.0)
+                cv2.warpAffine(mask, m, (mw, mh), dst=warped_buf, flags=cv2.INTER_NEAREST)
+                src = warped_buf
+            rows = cv2.reduce(src, 1, cv2.REDUCE_SUM, dtype=cv2.CV_32S).ravel()
+            diff = np.diff(rows).astype(np.float64)
+            return float(np.dot(diff, diff))
 
         return _score
 
-    # Stage 1: coarse 2.0° sweep on a 600 px mask (at most 29 warps for ±28°).
-    coarse_mask = _limit(ink, 600)
+    # Stage 1: coarse 2.0° sweep on a 360 px mask (at most 29 small warps for ±28°).
+    coarse_mask = _limit(ink, 360)
     score_coarse = _make_scorer(coarse_mask)
     coarse_angles = np.arange(-max_deg, max_deg + 0.01, 2.0)
     coarse_scores = [score_coarse(float(a)) for a in coarse_angles]
@@ -444,9 +453,10 @@ def estimate_skew(gray: np.ndarray, max_deg: float = 28.0) -> float:
             if len(top_candidates) == 2:
                 break
 
-    # Stage 2: medium 0.5° refinement at 1000 px around the top 2 separated coarse peaks.
-    score_full = _make_scorer(ink)
-    zero_score = score_full(0.0)
+    # Stage 2: medium 0.5° refinement at 700 px around the top 2 separated coarse peaks.
+    med_mask = _limit(ink, 700)
+    score_med = _make_scorer(med_mask)
+    zero_score = score_med(0.0)
     if zero_score <= 0.0:
         return 0.0
 
@@ -457,21 +467,22 @@ def estimate_skew(gray: np.ndarray, max_deg: float = 28.0) -> float:
         for a in np.arange(lo, hi + 0.01, 0.5):
             med_angles_set.add(round(float(a), 2))
     med_angles = sorted(med_angles_set)
-    med_scores = [score_full(a) for a in med_angles]
+    med_scores = [score_med(a) for a in med_angles]
     best_med_idx = int(np.argmax(med_scores))
     best_med = float(med_angles[best_med_idx])
     best_score = float(med_scores[best_med_idx])
 
-    # Baseline median from the coarse full-range sweep scaled to full-res 0° prevents false rotations.
+    # Baseline median from the coarse full-range sweep scaled to medium 0° prevents false rotations.
     scale_ratio = zero_score / coarse_zero
-    full_median_est = coarse_median * scale_ratio
-    if best_score / zero_score < 1.5 or best_score / max(full_median_est, 1e-6) < 2.0:
+    med_median_est = coarse_median * scale_ratio
+    if best_score / zero_score < 1.5 or best_score / max(med_median_est, 1e-6) < 2.0:
         return 0.0
 
-    # Stage 3: fine 0.1° refinement around the winning medium angle.
+    # Stage 3: fine 0.1° refinement at 1000 px around the winning medium angle.
+    score_fine = _make_scorer(ink)
     fine_lo = max(-max_deg, best_med - 0.5)
     fine_hi = min(max_deg, best_med + 0.5)
-    fine = max(np.arange(fine_lo, fine_hi + 0.01, 0.1), key=lambda a: score_full(float(a)))
+    fine = max(np.arange(fine_lo, fine_hi + 0.01, 0.1), key=lambda a: score_fine(float(a)))
     return round(float(fine), 1)
 
 
@@ -516,17 +527,24 @@ def _illumination_kernel(h: int, w: int) -> int:
     return k
 
 
-def normalize_illumination(gray: np.ndarray) -> np.ndarray:
+def normalize_illumination(
+    gray: np.ndarray,
+    *,
+    bg_stats: tuple[float, float, float] | None = None,
+) -> np.ndarray:
     """Divide by an estimate of the paper (a large closing removes the ink, a blur smooths it).
     Flattens shadows, gradients from phone flash and yellowed paper while keeping stroke contrast.
     Skips clean, evenly lit pages to avoid degrading crisp scans."""
     h, w = gray.shape[:2]
     if min(h, w) < 16:
         return gray.copy()
-    bg_std, bg_range, bg_median = _background_stats(gray)
+    bg_std, bg_range, bg_median = _background_stats(gray) if bg_stats is None else bg_stats
     if bg_std < 8.0 and bg_range < 25.0 and bg_median >= 200.0:
         return gray.copy()
-    small = _limit(gray, 1000)
+    # Low-frequency paper illumination is accurately captured at 500 px for full pages
+    # (line/strip crops keep native height / 1000 px cap to avoid halos).
+    work_max = 500 if min(h, w) >= 400 and max(h, w) >= 600 else 1000
+    small = _limit(gray, work_max)
     sh, sw = small.shape[:2]
     k = _illumination_kernel(sh, sw)
     background = cv2.morphologyEx(small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
@@ -550,22 +568,31 @@ def _needs_clahe(gray: np.ndarray) -> bool:
 
 
 def sauvola(gray: np.ndarray, window: int = 31, k: float = 0.2) -> np.ndarray:
-    """Sauvola thresholding (T = m * (1 + k (s/R - 1))), computed with box filters. Handles uneven
-    ink density better than one global Otsu threshold."""
-    g = gray.astype(np.float64)
-    mean = cv2.boxFilter(g, -1, (window, window))
-    sq = cv2.boxFilter(g * g, -1, (window, window))
-    std = np.sqrt(np.maximum(sq - mean * mean, 0))
-    t = mean * (1 + k * (std / 128 - 1))
-    return np.where(g > t, 255, 0).astype(np.uint8)
+    """Sauvola thresholding (T = m * (1 + k (s/R - 1))), computed with float32 box filters.
+    Handles uneven ink density better than one global Otsu threshold while halving memory bandwidth."""
+    g = gray.astype(np.float32)
+    mean = cv2.boxFilter(g, cv2.CV_32F, (window, window))
+    sq = cv2.boxFilter(g * g, cv2.CV_32F, (window, window))
+    std = np.sqrt(np.maximum(sq - mean * mean, np.float32(0.0)))
+    t = mean * (np.float32(1.0) + np.float32(k) * (std * np.float32(1.0 / 128.0) - np.float32(1.0)))
+    return np.where(g > t, np.uint8(255), np.uint8(0))
 
 
 def preprocess(bgr: np.ndarray, opts: PreprocessOptions) -> Prepared:
     gray0 = _to_gray(bgr)
+    small0 = _limit(gray0, 1000) if gray0.size else gray0
+    bg_stats0 = _background_stats(small0) if small0.size else (0.0, 0.0, 255.0)
     quad = detect_page_quad(bgr)
-    skew_est = estimate_skew(gray0) if opts.deskew else 0.0
-    quality = _analyze_image_quality(bgr, gray=gray0, quad=quad, detect_quad=False,
-                                     skew_deg=skew_est if opts.deskew else None)
+    skew_est = estimate_skew(small0) if opts.deskew else 0.0
+    quality = _analyze_image_quality(
+        bgr,
+        gray=gray0,
+        quad=quad,
+        detect_quad=False,
+        skew_deg=skew_est if opts.deskew else None,
+        small=small0,
+        bg_stats=bg_stats0,
+    )
     applied_stages: list[str] = []
 
     working = bgr
@@ -584,14 +611,16 @@ def preprocess(bgr: np.ndarray, opts: PreprocessOptions) -> Prepared:
         color = working
 
     gray_d = gray0 if color is bgr else _to_gray(color)
+    reuse_bg_stats: tuple[float, float, float] | None = bg_stats0 if gray_d is gray0 else None
     if opts.denoise or (opts.adaptive and quality.noise_sigma > 15.0):
         denoised = denoise_conservative(gray_d)
         applied_stages.append("denoise")
+        reuse_bg_stats = None
     else:
         denoised = gray_d
 
     if opts.normalize_illumination:
-        normalized = normalize_illumination(denoised)
+        normalized = normalize_illumination(denoised, bg_stats=reuse_bg_stats)
         if not np.array_equal(normalized, denoised):
             applied_stages.append("normalize_illumination")
     else:

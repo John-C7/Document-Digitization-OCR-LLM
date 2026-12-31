@@ -101,7 +101,8 @@ def detokenize(text: str) -> str:
     return text
 
 
-_SPLIT_RE = re.compile(rf"^([\"'{_OPENERS}]*)(.*?)((?:\u2026|\.{{2,}}|[\"'{_CLOSERS}])*)$")
+_OPEN_SPLIT_SET = frozenset("\"" + "'" + _OPENERS)
+_CLOSE_SPLIT_SET = frozenset("\"" + "'" + _CLOSERS)
 _MARK_RE = re.compile(r"\.{2,}|.")
 
 
@@ -113,11 +114,17 @@ def split_punctuation(text: str) -> str:
     """
     out: list[str] = []
     for word in unicodedata.normalize("NFC", text).split():
-        m = _SPLIT_RE.match(word)
-        if m is None or not m.group(2):  # nothing but punctuation
+        n = len(word)
+        i = 0
+        while i < n and word[i] in _OPEN_SPLIT_SET:
+            i += 1
+        j = n
+        while j > i and word[j - 1] in _CLOSE_SPLIT_SET:
+            j -= 1
+        if i == j:  # nothing but punctuation
             out += _MARK_RE.findall(word)
         else:
-            out += [*m.group(1), m.group(2), *_MARK_RE.findall(m.group(3))]
+            out += [*word[:i], word[i:j], *_MARK_RE.findall(word[j:])]
     return " ".join(out)
 
 
