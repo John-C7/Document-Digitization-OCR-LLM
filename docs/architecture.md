@@ -62,16 +62,16 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    In["Upload Image or PDF\n(pypdfium2 at 200 DPI, EXIF upright)"] --> Pre["Adaptive Preprocessing (imaging.py)\nQuality report, perspective warp,\n3-stage ±28° deskew, illumination norm,\nbilateral denoise, CLAHE, Sauvola/Otsu"]
+    In["Upload Image or PDF\n(pypdfium2 at 200 DPI, EXIF upright)"] --> Pre["Adaptive Preprocessing (imaging.py)\nQuality report, perspective warp,\nalias-free 3-stage ±28° deskew,\n500px illumination norm, bilateral denoise,\nCLAHE, float32 Sauvola/Otsu"]
 
     Pre --> Views["4 Canonical Views\ncolor | normalized | enhanced | binary"]
 
     Views --> DetGate{"Single-line strip?\n(line-mode HTR active)"}
     DetGate -->|"Yes"| FastLine["single_line_fastpath\n(0 ms detector bypass)"]
-    DetGate -->|"No"| OnnxDet["Cached ONNX PP-OCRv6_small_det\nonnx_det.py (long side <= 2048px)"]
+    DetGate -->|"No"| OnnxDet["Cached ONNX PP-OCRv6_small_det\nonnx_det.py (allow_spinning=0,\nsingle-pass norm, long side <= 2048px)"]
     OnnxDet --> EdgeFilter["3-Condition reject_edge_marks()\n(border + h < 0.35*med + ink < 3%)"]
     EdgeFilter --> GroupLines["Line Grouping\nlayout.py (group_lines)"]
-    GroupLines --> Sobel["Coverage-Gated Sobel Rescue\n(ink bands with < 30% coverage)"]
+    GroupLines --> Sobel["Zone-Sliced Sobel Rescue\n(skip blank zones, < 30% coverage)"]
     Sobel --> DetFallback{"Valid lines?"}
     DetFallback -->|"No"| FallbackChain["Fallback Chain\nProjection -> HTR word det -> PaddlePaddle"]
     DetFallback -->|"Yes"| StructTables

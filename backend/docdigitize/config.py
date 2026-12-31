@@ -90,6 +90,9 @@ class Settings:
         default_factory=lambda: _opt_int("PADDLE_CPU_THREADS")
     )
     onnx_det_model_path: str = field(default_factory=lambda: _env("ONNX_DET_MODEL_PATH"))
+    onnx_det_max_side_len: int = field(
+        default_factory=lambda: max(1600, min(2048, _opt_int("ONNX_DET_MAX_SIDE_LEN") or 2048))
+    )
     fast_detector: str = field(default_factory=lambda: (_env("FAST_DETECTOR", "auto") or "auto").lower())
     beam_lexicon_rescore: bool = field(default_factory=lambda: _flag("BEAM_LEXICON_RESCORE", True))
     beam_lexicon_margin: float = field(default_factory=lambda: float(_env("BEAM_LEXICON_MARGIN", "4.0")))

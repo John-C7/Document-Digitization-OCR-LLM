@@ -600,3 +600,59 @@ Tested right-padded masked batching (`key_padding_mask`, fill `0.5`, `max_pad_ra
 - **`SC-019-02` Wide-angle 3-stage projection deskew (`backend/docdigitize/imaging.py`):**
   - `estimate_skew(..., max_deg=28.0)` recovered `[-24.0, -16.0, -6.0, 0.0, +7.5, +15.0, +23.0]` degrees with **`0.0°` error** (101.8–151.3 ms/page) and kept `0.0°` on clean upright `sample_1.png` (74.0 ms) and `sample_2.png` (133.6 ms).
 - **`SC-019-03` Architecture & model diagrams:** Added `docs/architecture.md` (4 Mermaid diagrams) and `docs/models.md` (3 Mermaid diagrams + verified benchmarks), modernized `README.md` with a Mermaid overview, and updated the Project Page (`Method.tsx`, `ProjectPage.tsx`, `page.css`) with updated Figure 2 and new Figure 3 core model schematic.
+
+## Spec 020 — Fast Preprocessing, Detector Tuning, Detok ReDoS Fix & Pruned 3-gram + Char 5-gram LM (2026-12-31, 0 CU)
+
+### Track 2 — Lossless CPU speedups (`imaging.py`, `onnx_det.py`, `config.py`, `layout.py`)
+
+Benchmarked across 7 local pages (`sample_1`, `sample_2`, and 5 local unseen handwritten pages; `177` lines total) using HTR v4.1 INT8 (`reader_int8.onnx`, `sha256:29f8e474`) + `PP-OCRv6_small_det.onnx` (`ONNX_DET_MAX_SIDE_LEN=2048`, `allow_spinning=0`).
+
+| Stage (sum across 7 pages) | Baseline (ms) | Spec 020 (ms) | Speedup |
+|---|---:|---:|---:|
+| `estimate_skew` (alias-free 3-stage `warpAffine` + `cv2.reduce`) | 591.5 | **208.8** | **2.83×** |
+| `sauvola` (`float32` box filters) | 660.4 | **252.4** | **2.62×** |
+| `normalize_illumination` (500 px full-page closing) | 710.9 | **188.4** | **3.77×** |
+| **`preprocess_total`** | 2,646.8 | **1,094.4** | **2.42×** |
+| `db_preprocess` (single-pass per-channel NCHW norm) | 455.2 | **102.9** | **4.42×** |
+| `db_sess_run` (`allow_spinning=0`) | 3,764.6 | **3,262.6** | **1.15×** |
+| `db_postprocess` (`cv2.minMaxLoc` + `.view(np.uint8)`) | 141.3 | **87.4** | **1.62×** |
+| **`db_total`** | 4,361.0 | **3,453.0** | **1.26×** |
+| **`rescue_missing_lines`** (zone-sliced + blank-zone skip) | 443.1 | **143.0** | **3.10×** |
+| `crnn_read` (same `reader_int8.onnx` beam-20) | 15,942.1 | **12,393.7** | **1.29×** |
+| **Total 7-page pipeline (`page_total_est`)** | **23.74 s (17.69 ppm)** | **17.33 s (24.24 ppm)** | **1.37×** |
+
+- **Parity & quality checks:** `177 / 177` exact line counts, exact skew angles on all 7 pages (`[0.0, 0.0, 0.0, 0.0, 0.8, -1.1, 0.0]`), `100.0000%` Sauvola pixel parity, and exact ground-truth parity on `sample_1` (`1.43% CER / 9.52% WER`, norm `0.72% / 4.76%`) and `sample_2` (`0.48% CER / 2.56% WER`, norm `0.00% / 0.00%`).
+- **`estimate_skew` Moiré negative finding (fixed):** An earlier forward-splat / stride-sampling prototype hit rational-slope lattice Moiré at `±26.6°` on dark-bordered photos; replaced with alias-free backward-mapped `cv2.warpAffine` + `cv2.reduce` across `360 → 700 → 1000 px`, covered by an explicit dark-border regression test in `test_SC_020_01`.
+- **`ONNX_DET_MAX_SIDE_LEN` sweep (negative finding for lowering default):** `iam_val_a` false multi-lines stayed **`1 / 488`** (`0` empty) across `2048 / 1792 / 1600`, and `allow_spinning=0` beat `allow_spinning=1` (`2,924.3 ms` vs `3,743.4 ms` across 3 large pages). However, `1792` shifted `sample_2` crops by 1–2 px and moved `sample_2` CER from `0.48% → 1.20%`, so the default remains **`2048`** with `ONNX_DET_MAX_SIDE_LEN` exposed as an opt-in env clamped to `[1600, 2048]`.
+
+### `detok.split_punctuation()` ReDoS fix (`backend/docdigitize/detok.py`)
+
+- The previous regex `_SPLIT_RE` combined `\.{2,}` and `.` (inside `_CLOSERS`) in the same `(...)*` group, causing exponential backtracking on dotted leaders (e.g. `Boards..........................` in books or scanned forms). Replaced with an exact-equivalent linear two-pointer scan; corpus encoding immediately jumped to **105k–128k tok/s** (full 24.8M-word LM built in **256.9 s**).
+
+### Track 3 — Open-licence 3-gram + char 5-gram LM, decoder speedup & Gate 1 (`NO-GO` for default-on)
+
+- **Corpus (gitignored, 25,113,552 raw words; open licences only):** WikiText-103 (`15.0M`, CC BY-SA 3.0), 56 Project Gutenberg books (`6.0M`, Public Domain), Python 3.12 `Doc` + Node.js v22 `doc` (`2.17M`, PSF / MIT), Databricks Dolly-15k (`1.94M`, CC BY-SA 3.0). Filtered against `2,055` held-out transcripts (`dropped_overlap = 2`).
+- **Built model (gitignored `models/lm/`):** `24,807,954` encoded words (`1,192,051` sentences), `min_count=5`, `prune=[1, 2]`, **`vocab = 86,698`** (`86,701` unigrams, `1,163,498` bigrams, `1,046,314` trigrams; **`19.89 MB`** `.arpa.gz`), plus char 5-gram sidecar (`86,567` word types, `111,612` n-grams; **`0.73 MB`** `.char5.json.gz`). Load time: **`4.41 s`**.
+- **Fast pruned `ctc_lm_beam_search` speedup (`SC-020-04`, 50 `iam_val_a` lines):**
+  - `beam_width=10`: `12.15 → 2.63 ms` median (**`4.62×`**, `46/50` exact, CER `3.34% → 3.39%`).
+  - `beam_width=25`: `25.64 → 3.39 ms` median (**`7.56×`**, `47/50` exact, CER `3.44% → 3.39%`).
+- **Gate 1 evaluation (tuned strictly on `iam_val_a`; validated once against Spec 017/019 beam-20 near-tie lexicon):**
+  - Selected `iam_val_a` winner: **N-best LM rescoring + char 5-gram** (`alpha=0.5, beta=1.0, margin=4.0`), lowering `iam_val_a` from `2.2232% / 9.4024%` → **`2.0910% / 8.9243%`** (`−0.1322 pp CER, −0.4781 pp WER`, **`+0.25 ms/line`** median).
+  - Ablation on `iam_val_a` shallow fusion (`alpha=0.35, beta=2.0, bw=25`): with char 5-gram `2.1106% / 9.2696%` vs without char 5-gram `2.1497% / 9.4555%`.
+
+| Validation Split | Base Lex CER / WER | + LM Winner CER / WER | ΔCER (95% CI) | ΔWER (95% CI) | Better / Worse | Gate |
+|---|---:|---:|---:|---:|---:|---|
+| `iam_val_b` (488, **reused val**) | 2.610% / 10.848% | **2.456% / 10.363%** | **−0.153 pp [−0.283, −0.029]** | −0.485 pp [−1.086, +0.109] | 73 / 50 | CER pass / WER CI **fail** |
+| `hard_ascii_val` (200) | **0.218% / 1.552%** | 0.717% / 7.539% | +0.499 pp | +5.987 pp | — | **fail** (`> +0.05 pp`) |
+| `stress_200` (names/units/IDs) | **3.634% / 19.776%** | 3.809% / 20.522% | +0.174 pp | +0.746 pp | 32 / 46 | **fail** (net loss) |
+| Latency overhead (`iam_val_b`) | 2.06 ms median | **+0.27 ms median** | — | — | — | **pass** (`≤ 15 ms`) |
+
+*(Diagnostic shallow-fusion runner-up on `iam_val_b`, `alpha=0.35, beta=2.0, bw=25`: `2.437% / 10.363%`, `−0.173 pp CER`, `−0.485 pp WER`, WER CI `[−1.221, +0.320]`, `+1.48 ms` median.)*
+
+- **Root cause & honest Gate 1 verdict (`NO-GO`):** While the LM significantly improves English handwriting CER (`−0.153 pp` on `iam_val_b` at `+0.27 ms/line`), `word_class()` maps merged/corrupted tokens such as `Detechwords`, `HiTom`, `0nthe`, and `ReaD` to `<code>`/`<num>`. Under `alpha=0.5, beta=1.0`, collapsing two tokens into one `<code>` token pays a single OOV/class penalty instead of two, hurting `hard_ascii_val`, `stress_200`, and `sample_1` (`2.86% / 14.29% → 4.29% / 23.81%`). **Kept LM off by default** (`CRNN_KENLM_PATH` unset); all tested Spec 020 LM upgrades (`word_class`, pruned beam search, `rescore_beams_with_lm`, `CharNgramModel`) remain available as opt-in code.
+
+### Anonymized local unseen handwritten notes summary (5 pages, strictly local, never committed)
+
+- Aggregate across 5 real-world phone photos (`161` detected lines, `11` rescued via Sobel): mean confidence `0.9419` (highlighted plain-paper notes), `0.9225` (ruled multi-color tech notes), `0.8391` (cursive clipboard notes), `0.6981` (spiral notebook with bleed-through & wavy underlines), `0.6787` (card on dark table beside tilted envelope).
+- Opt-in N-best LM changed **`81 / 161`** lines across the 5 pages — fixing clear English errors (`who o → who do`, `givey → give`, `w ant → want`, one `Node-js → Node.js`) while confirming the `<code>`-collapse failure mode above (e.g. dropping spaces around punctuation/short words).
+- **Top non-LM error modes observed:** false rescued lines on non-text borders/metal clips/dark desk edges, and multi-object overlap when a secondary tilted envelope sat beside the target note.

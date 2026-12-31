@@ -24,6 +24,9 @@ backend/outputs/
 *.pth
 *.pt
 *.pkl
+*.arpa
+*.arpa.gz
+models/lm/
 
 # Jupyter
 .ipynb_checkpoints/
