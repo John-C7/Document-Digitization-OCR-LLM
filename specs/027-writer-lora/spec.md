@@ -30,26 +30,37 @@ checkpoint's SHA-256. `load_adapter(model, path, base_sha256)` restores them, an
 ### SC-027-05 `personal_test` lines are never trained on
 A writer or replay line whose pixels or ink match a line of the `personal_test` manifest, or that is on one of
 its pages, is refused before training. The default manifest is `eval/data/real/personal_test.json`; without a
-manifest the run stops unless `--no-personal-test` says there is no such set.
+manifest the run stops unless `--no-personal-test` says there is no such set. The flag is refused when a
+manifest exists, and a default manifest is checked even when another is named. A manifest must be named
+`personal_test` and list lines. `report.json` records whether the check ran.
 
 ### SC-027-06 Training mixes writer and replay lines, and validation lines are held out
 Batches are drawn with a share of 80% writer lines and 20% replay lines. Before training, whole pages of both
 sets are held out (`--val-fraction`, at least one page, and at least one left to train on). The writer data
-must be of exactly one writer.
+must be of exactly one writer. A replay line that shares a page, an image or a near image with any writer line
+is refused, and so is a training line that shares one with a held-out line of its own set.
 
 ### SC-027-07 The general model is kept if the writer does not gain
 The adapter is saved only if the character error rate on the writer's held-out lines is strictly lower than
 the base model's. `report.json` says which model was kept and gives the error rates before and after on the
 writer lines and on the held-out replay lines (the forgetting check, reported and not gated). An output folder
-that already holds an adapter is refused.
+that already holds an adapter is refused. The adapter and report are written before any export.
 
 ### SC-027-08 Private paths only
-Writer data, replay data or an output folder inside a git work tree, other than under `eval/data/`, is refused.
+Writer data, replay data, an output folder or any file or folder written under it that resolves (links and
+junctions followed) into a git work tree is refused. The only exception is this repository's `eval/data/`, and
+a repository nested inside it is refused too.
 
 ### SC-027-09 A merged reader can be exported locally
 With `--export`, a kept adapter is merged and written as `reader.onnx` and `reader.json` under `<out>/export/`.
 Use it by setting the existing `HTR_MODELS_DIR` to that folder; no new model-path setting is added.
 
+### SC-027-10 Loading the base checkpoint runs no code
+The base checkpoint is read with `weights_only=True`. One holding anything but tensors and plain values is
+refused; the trainer's own checkpoints load.
+
 ## Limits
+- The near-image hash can match two different lines that look alike, such as one short word written twice.
+  Such a run is refused; remove one of the lines.
 - Only v4 checkpoints. The number of attention heads is not stored in them (`--nhead`, default 8).
 - Filling the Tier-4 writer cache (spec 013) is separate work, and there is no RL step (spec 026) here.

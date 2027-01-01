@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import pickle
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -27,29 +28,69 @@ from htr_v4 import ShareBatchSampler  # noqa: E402
 
 SHARES = {"writer": 0.8, "replay": 0.2}
 AUX_WEIGHT = 0.2
+DEFAULT_PERSONAL_TEST = ROOT / "eval" / "data" / "real" / "personal_test.json"
 
 
 def require_private(path: Path, what: str) -> None:
-    """Refuse a path inside a git work tree, except this repository's gitignored eval/data/ (SC-027-08)."""
-    full = Path(path).resolve()
-    if full.is_relative_to(ROOT.resolve() / "eval" / "data"):
-        return
+    """Refuse a path inside a git work tree, except this repository's gitignored eval/data/ (SC-027-08).
+
+    Links and junctions are followed first. Under eval/data/ a nested repository is still refused.
+    """
+    full, root = Path(path).resolve(), ROOT.resolve()
+    own_data = full.is_relative_to(root / "eval" / "data")
     for folder in (full, *full.parents):
+        if own_data and folder == root:
+            return
         if (folder / ".git").exists():
             raise ValueError(f"refused: {what} {full} is inside the git work tree {folder}; personal data and "
                              f"adapters go outside any repository, or under eval/data/ of this one")
 
 
-def refuse_personal_test(lines: list[dict], manifest: Path) -> None:
-    """No training line may share an image, near image or page with the ``personal_test`` set (SC-027-05)."""
-    held = json.loads(manifest.read_text(encoding="utf-8"))["lines"]
+def check_outputs(out: Path, export_too: bool) -> None:
+    """Every folder and file the run writes must be private: any of them can be a link elsewhere."""
+    files = [out, out / "adapter.pt", out / "report.json"]
+    if export_too:
+        files += [out / "export", out / "export" / "reader.onnx", out / "export" / "reader.json"]
+    for path in files:
+        require_private(path, f"the output {path.name}")
+
+
+def refuse_overlap(held: list[dict], training: list[dict], why: str) -> None:
+    """Refuse a training line sharing an image, near image or page with a ``held`` line."""
     exact = {x["sha256"] for x in held}
     near = frs._near_bits(x["near"] for x in held)
     pages = {(x["writer"], x["page"]) for x in held}
-    for line in lines:
+    for line in training:
         if (line["sha256"] in exact or (line["writer"], line["page"]) in pages
                 or frs._is_near(frs._near_bits([line["near"]])[0], near)):
-            raise ValueError(f"{line['id']}: this line or its page is in personal_test and cannot be trained on")
+            raise ValueError(f"{line['id']}: {why}")
+
+
+def refuse_personal_test(lines: list[dict], manifest: Path) -> int:
+    """No training line may share an image, near image or page with the ``personal_test`` set (SC-027-05).
+
+    Returns the number of lines of the set.
+    """
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("name") != "personal_test" or not data.get("lines"):
+        raise ValueError(f"{manifest} is not a personal_test manifest with lines")
+    refuse_overlap(data["lines"], lines, "this line or its page is in personal_test and cannot be trained on")
+    return len(data["lines"])
+
+
+def check_personal_test(lines: list[dict], given: Path | None, waived: bool) -> dict:
+    """Run the ``personal_test`` check, on the default manifest too if there is one, and say what was done."""
+    chosen = given or DEFAULT_PERSONAL_TEST
+    existing = {p.resolve(): p for p in (chosen, DEFAULT_PERSONAL_TEST) if p.is_file()}
+    if waived:
+        if existing:
+            raise ValueError(f"{next(iter(existing.values()))} exists, so --no-personal-test is refused")
+        return {"checked": False, "reason": "--no-personal-test"}
+    if not chosen.is_file():
+        raise ValueError(f"no personal_test manifest at {chosen}; freeze that set first, "
+                         "or pass --no-personal-test if there is none")
+    counts = {key: refuse_personal_test(lines, path) for key, path in existing.items()}
+    return {"checked": True, "lines": counts[chosen.resolve()]}
 
 
 def split_by_page(lines: list[dict], fraction: float, seed: int) -> tuple[list[dict], list[dict]]:
@@ -71,7 +112,10 @@ def batch_sampler(names: Sequence[str], widths: Sequence[float], *, batch_size: 
 
 def load_base(path: Path, nhead: int) -> tuple[Any, dict]:
     """The v4 model of a trainer checkpoint, its shape read from the weights (the EMA ones when present)."""
-    checkpoint = train_htr._torch_load_checkpoint(path, "cpu")
+    try:  # never unpickle arbitrary objects: a checkpoint may come from anyone
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError as exc:
+        raise ValueError(f"{path} cannot be loaded safely: it holds more than tensors and plain values") from exc
     if checkpoint.get("arch") != train_htr.V4_MODEL_ARCHITECTURE:
         raise ValueError(f"only {train_htr.V4_MODEL_ARCHITECTURE} checkpoints can be adapted, "
                          f"not {checkpoint.get('arch')!r}")
@@ -169,6 +213,7 @@ def run(args: argparse.Namespace) -> dict:
     for path, what in ((args.writer_data, "the writer data"), (args.replay, "the replay data"),
                        (args.out, "the output folder")):
         require_private(path, what)
+    check_outputs(args.out, args.export)
     adapter = args.out / "adapter.pt"
     if adapter.exists():
         raise ValueError(f"{args.out} already holds an adapter; use a new folder")
@@ -177,11 +222,13 @@ def run(args: argparse.Namespace) -> dict:
     writers = {x["writer"] for x in writer_lines}
     if len(writers) != 1:
         raise ValueError(f"the writer data must be of exactly one writer, found {len(writers)}")
-    if not args.no_personal_test:
-        if not args.personal_test.is_file():
-            raise ValueError(f"no personal_test manifest at {args.personal_test}; freeze that set first, "
-                             "or pass --no-personal-test if there is none")
-        refuse_personal_test(writer_lines + replay_lines, args.personal_test)
+    personal_test = check_personal_test(writer_lines + replay_lines, args.personal_test, args.no_personal_test)
+    refuse_overlap(writer_lines, replay_lines, "this replay line shares an image or page with the writer data")
+    splits = {}
+    for name, lines in (("writer", writer_lines), ("replay", replay_lines)):
+        splits[name] = split_by_page(lines, args.val_fraction, args.seed)
+        fit, val = splits[name]
+        refuse_overlap(val, fit, f"this {name} training line is a copy of a held out line")
 
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
@@ -192,9 +239,9 @@ def run(args: argparse.Namespace) -> dict:
     training: list[dict] = []
     held: dict[str, list[dict]] = {}
     report: dict[str, Any] = {"base_sha256": lora.file_sha256(args.base), "steps": args.steps,
-                              "rank": args.rank, "alpha": args.alpha}
-    for name, lines, folder in (("writer", writer_lines, args.writer_data), ("replay", replay_lines, args.replay)):
-        fit, val = split_by_page(lines, args.val_fraction, args.seed)
+                              "rank": args.rank, "alpha": args.alpha, "personal_test": personal_test}
+    for name, folder in (("writer", args.writer_data), ("replay", args.replay)):
+        fit, val = splits[name]
         fit_records, skipped_fit = to_records(fit, folder, name, height)
         held[name], skipped_val = to_records(val, folder, name, height)
         if not fit_records or not held[name]:
@@ -217,12 +264,12 @@ def run(args: argparse.Namespace) -> dict:
     gained = report["writer"]["cer_after"] < report["writer"]["cer_before"]
     report["kept"] = "adapter" if gained else "general"
     args.out.mkdir(parents=True, exist_ok=True)
+    check_outputs(args.out, args.export)  # again: training takes a while
     if gained:
         lora.save_adapter(model, adapter, report["base_sha256"])
-        if args.export:
-            export(model, args.out / "export", checkpoint, report["writer"]["cer_after"],
-                   report["writer"]["wer_after"])
     (args.out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if gained and args.export:
+        export(model, args.out / "export", checkpoint, report["writer"]["cer_after"], report["writer"]["wer_after"])
     return report
 
 
@@ -233,8 +280,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--replay", type=Path, required=True, help="general lines, 20%% of each batch")
     p.add_argument("--steps", type=int, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--personal-test", type=Path, default=ROOT / "eval" / "data" / "real" / "personal_test.json")
-    p.add_argument("--no-personal-test", action="store_true", help="there is no personal_test set")
+    p.add_argument("--personal-test", type=Path, help=f"manifest; default {DEFAULT_PERSONAL_TEST}")
+    p.add_argument("--no-personal-test", action="store_true", help="there is no personal_test set (refused if one exists)")
     p.add_argument("--rank", type=int, default=8)
     p.add_argument("--alpha", type=float, default=16)
     p.add_argument("--lr", type=float, default=1e-3)

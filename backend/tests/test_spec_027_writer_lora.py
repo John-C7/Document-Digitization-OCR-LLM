@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,6 +22,12 @@ import lora  # noqa: E402
 import train_htr  # noqa: E402
 
 SMALL = {"d_model": 32, "nhead": 4, "num_layers": 3, "dim_feedforward": 64, "dropout": 0.1, "drop_path": 0.1}
+
+
+@pytest.fixture(autouse=True)
+def _no_local_manifest(tmp_path, monkeypatch):
+    """A developer's own personal_test manifest must not decide these tests."""
+    monkeypatch.setattr(adapt_writer, "DEFAULT_PERSONAL_TEST", tmp_path / "default_manifest.json", raising=False)
 
 
 def _model(seed=0):
@@ -263,3 +271,152 @@ def test_SC_027_09_merged_reader_is_exported_locally(tmp_path, monkeypatch):
     session = ort.InferenceSession(str(export / "reader.onnx"), providers=["CPUExecutionProvider"])
     got = session.run(None, {"input": x.numpy(), "key_padding_mask": mask.numpy()})[0]
     assert np.abs(got - _out(model).softmax(-1).numpy()).max() < 1e-4
+
+
+def _rows(folder: Path) -> list[dict]:
+    return [json.loads(x) for x in (folder / "lines.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def _write_rows(folder: Path, rows) -> None:
+    (folder / "lines.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def _copy(source: Path, target: Path, index: int, name: str, *, scale=1.0, **fields) -> None:
+    """Add line ``index`` of ``source`` to ``target``, optionally resized (a near copy)."""
+    image = cv2.imdecode(np.fromfile(str(source / f"{index}.png"), np.uint8), cv2.IMREAD_GRAYSCALE)
+    if scale != 1.0:
+        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    cv2.imencode(".png", image)[1].tofile(str(target / name))
+    row = {**_rows(source)[index], "id": name, "image": name, **fields}
+    _write_rows(target, [*_rows(target), row])
+
+
+@pytest.mark.parametrize("case", ["same image", "near image", "same page"])
+def test_SC_027_06_replay_must_not_hold_writer_lines(tmp_path, case):
+    paths = _setup(tmp_path)
+    if case == "same page":
+        _copy(paths["replay"], paths["replay"], 0, "leak", writer="me", page="me1")
+    else:
+        _copy(paths["writer"], paths["replay"], 2, "leak", writer="other", page="gen9",
+              scale=0.8 if case == "near image" else 1.0)
+    with pytest.raises(ValueError, match="leak.*writer data"):
+        adapt_writer.run(_args(paths, "--no-personal-test"))
+    assert not paths["out"].exists()
+
+
+@pytest.mark.parametrize("key,scale", [("writer", 1.0), ("writer", 0.8), ("replay", 1.0)])
+def test_SC_027_06_copies_must_not_straddle_the_split(tmp_path, key, scale):
+    paths = _setup(tmp_path)
+    for page in range(1, 4):  # line 0 on every page: whichever page is held out, a copy is trained on
+        _copy(paths[key], paths[key], 0, f"copy{page}.png", page=_rows(paths[key])[page]["page"], scale=scale)
+    with pytest.raises(ValueError, match="held out"):
+        adapt_writer.run(_args(paths, "--no-personal-test"))
+    assert not paths["out"].exists()
+
+
+def test_SC_027_05_the_check_cannot_be_waved_away(tmp_path, monkeypatch):
+    paths = _setup(tmp_path)
+    test_set = _source(tmp_path, "held", ["secret line one"], "me", pages=1)
+    good = _manifest(tmp_path / "pt.json", test_set, {"held_0"})
+    with pytest.raises(ValueError, match="exists"):
+        adapt_writer.run(_args(paths, "--personal-test", str(good), "--no-personal-test"))
+    lines = json.loads(good.read_text(encoding="utf-8"))["lines"]
+    for body in ({"name": "real_notes_val", "lines": lines}, {"name": "personal_test", "lines": []}):
+        (tmp_path / "bad.json").write_text(json.dumps(body), encoding="utf-8")
+        with pytest.raises(ValueError, match="not a personal_test manifest"):
+            adapt_writer.run(_args(paths, "--personal-test", str(tmp_path / "bad.json")))
+    assert not paths["out"].exists()
+    _fake_cer(monkeypatch, [0.5, 0.2, 0.5, 0.2] * 3)
+    report = adapt_writer.run(_args(paths, "--personal-test", str(good), steps=0))
+    assert report["personal_test"] == {"checked": True, "lines": 1}
+    report = adapt_writer.run(_args(paths, "--no-personal-test", steps=0))
+    assert report["personal_test"] == {"checked": False, "reason": "--no-personal-test"}
+    # the default manifest counts even when another one is named or the flag is given
+    own = _manifest(tmp_path / "default_manifest.json", paths["writer"], {"me_0"})
+    for extra in (["--no-personal-test"], ["--personal-test", str(good)]):
+        with pytest.raises(ValueError, match="exists|me_0"):
+            adapt_writer.run(_args(paths, *extra, steps=0))
+    assert own.is_file()
+
+
+def _link(link: Path, target: Path) -> None:
+    if os.name == "nt":  # a junction needs no special rights
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_SC_027_08_outputs_that_lead_into_a_work_tree_are_refused(tmp_path):
+    paths = _setup(tmp_path)
+    clone = tmp_path / "clone"
+    (clone / ".git").mkdir(parents=True)
+    (clone / "leak").mkdir()
+    paths["out"].mkdir()
+    _link(paths["out"] / "export", clone / "leak")
+    with pytest.raises(ValueError, match="git"):
+        adapt_writer.run(_args(paths, "--no-personal-test", "--export"))
+    assert not list((clone / "leak").iterdir()) and list(paths["out"].iterdir()) == [paths["out"] / "export"]
+
+
+def test_SC_027_08_a_repository_nested_under_eval_data_is_refused(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / ".git").mkdir(parents=True)
+    (root / "eval" / "data" / "nested" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(adapt_writer, "ROOT", root)
+    adapt_writer.require_private(root / "eval" / "data" / "writers" / "me", "the output folder")
+    for bad in (root / "eval" / "data" / "nested" / "w", root / "eval" / "w"):
+        with pytest.raises(ValueError, match="git"):
+            adapt_writer.require_private(bad, "the output folder")
+
+
+def test_SC_027_07_the_report_is_written_before_the_export(tmp_path, monkeypatch):
+    paths = _setup(tmp_path)
+    _fake_cer(monkeypatch, [0.5, 0.2, 0.4, 0.2])
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no onnx here")
+
+    monkeypatch.setattr(adapt_writer, "export", broken)
+    with pytest.raises(RuntimeError, match="no onnx"):
+        adapt_writer.run(_args(paths, "--no-personal-test", "--export"))
+    report = json.loads((paths["out"] / "report.json").read_text(encoding="utf-8"))
+    assert report["kept"] == "adapter" and (paths["out"] / "adapter.pt").is_file()
+
+
+class _Payload:
+    def __init__(self, marker):
+        self.marker = marker
+
+    def __reduce__(self):
+        return (os.mkdir, (self.marker,))
+
+
+def test_SC_027_10_base_checkpoint_cannot_run_code(tmp_path):
+    marker = tmp_path / "ran"
+    torch.save({"arch": _Payload(str(marker))}, tmp_path / "evil.pt")
+    with pytest.raises(ValueError, match="cannot be loaded safely"):
+        adapt_writer.load_base(tmp_path / "evil.pt", 4)
+    assert not marker.exists()
+
+
+def test_SC_027_10_a_trainer_checkpoint_loads(tmp_path, monkeypatch):
+    pytest.importorskip("onnx")
+    import random
+
+    import htr_datasets
+
+    def rows(split, n):
+        return [{"id": f"iam_{split}_{i:06d}", "writer_id": f"w{i}", "writer_id_known": False, "dataset": "iam",
+                 "text": f"line {i}", "is_word_crop": False,
+                 "image": htr_datasets._render_text_line(f"line {i}", None, random.Random(i), 64)} for i in range(n)]
+
+    monkeypatch.setattr(htr_datasets, "load_iam_hf",
+                        lambda *a, **k: (rows("train", 4), rows("validation", 12), rows("test", 1)))
+    monkeypatch.setattr(train_htr, "_import_htr_datasets", lambda: htr_datasets, raising=False)
+    train_htr.main(["--arch", "masked_conformer_ctc", "--datasets", "iam", "--dataset-shares", "iam=1",
+                    "--steps-per-epoch", "1", "--batch-size", "2", "--epochs", "1", "--d-model", "32", "--nhead", "4",
+                    "--num-layers", "3", "--dim-feedforward", "64", "--output-dir", str(tmp_path),
+                    "--num-workers", "0", "--scheduler", "cosine"])
+    for name in ("best_htr_v4.pt", "last_htr_v4.pt"):
+        model, checkpoint = adapt_writer.load_base(next(tmp_path.rglob(name)), 4)
+        assert checkpoint["arch"] == train_htr.V4_MODEL_ARCHITECTURE
