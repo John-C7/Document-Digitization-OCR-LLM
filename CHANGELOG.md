@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Line-mode export (Spec 022) - 2027-01-02
+
+### Added
+- `train_htr.py --export-line-mode` exports a v4 reader that takes one line at a time, with native GroupNorm and no attention padding mask. The weights are the same; no retraining. The default export is unchanged: the text of real lines has not been compared yet, because that needs a trained checkpoint.
+- v4 exports record `input_mode` (`single_line` or `masked_batch`). The reader refuses batches and padding for a single-line model, and the app reads such a model one line at a time.
+
 ## [Unreleased] - Synthetic bundles and a training dry run (Spec 021) - 2027-01-02
 
 ### Added
