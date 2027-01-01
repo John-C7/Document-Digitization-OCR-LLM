@@ -2,7 +2,8 @@
 
     uv --directory backend run python ../eval/freeze_real_set.py --source <folder> --name real_notes_val --train <images>
 
-Give absolute paths: a relative one is resolved under backend/. Inside the repository only eval/data/ is allowed.
+Give absolute paths: a relative one is resolved under backend/. No path may touch a git work tree, through a link or
+not, except this repository's eval/data/.
 
 <folder> holds the images and lines.jsonl: one {"id", "image", "text", "writer", "page"} per line. The manifest
 (IDs, hashes, writers, pages, counts; no text) goes to eval/data/real/, which is gitignored. Never commit real
@@ -22,6 +23,7 @@ sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "eval")]
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+from private_paths import require_private  # noqa: E402
 from rapidfuzz.distance import Levenshtein  # noqa: E402
 from splits import REAL_SETS  # noqa: E402
 
@@ -128,12 +130,6 @@ def _check_hashes(hashes, where: str) -> None:
         raise ValueError(f"{where}: not a hash: {str(bad[0])[:40]!r} (want 64 hex characters, or near: and 288)")
 
 
-def _require_outside_repository(path: Path, what: str) -> None:
-    full, root = Path(path).resolve(), ROOT.resolve()
-    if full.is_relative_to(root) and not full.is_relative_to(root / "eval" / "data"):
-        raise ValueError(f"{what} {full} is inside the repository; real pages may only be under eval/data/")
-
-
 def counts_of(lines: list[dict]) -> dict:
     return {"lines": len(lines), "writers": len({x["writer"] for x in lines}),
             "pages": len({(x["writer"], x["page"]) for x in lines})}
@@ -150,10 +146,11 @@ def freeze(source: Path, out: Path, name: str, train_hashes: set[str], minimum: 
     if not checked["near"] and not allow_no_near:
         raise ValueError("no near hashes of training images, so re-saved copies would pass; "
                          "give them, or allow this explicitly (--allow-no-near)")
-    _require_outside_repository(source, "the source folder")
-    _require_outside_repository(out, "the output folder")
+    require_private(source, "the source folder", ROOT)
+    require_private(out, "the output folder", ROOT)
     out = Path(out)
     target = out / f"{name}.json"
+    require_private(target, "the manifest", ROOT)
     if target.exists():
         raise ValueError(f"{name} is already frozen in {out}; a frozen set is not overwritten")
     lines = read_source(source)

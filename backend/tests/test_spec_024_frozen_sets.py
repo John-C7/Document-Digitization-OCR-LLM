@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -247,6 +249,84 @@ def test_SC_024_08_a_relative_path_is_resolved_where_the_command_runs(tmp_path, 
     with pytest.raises(ValueError, match="eval/data"):
         frs.freeze(_source(tmp_path), Path("real"), "real_notes_val", set(UNRELATED), 2)
     assert not (REPO / "backend" / "real").exists()
+
+
+def _link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":  # a junction needs no special rights, and git stages through it
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def _two_repositories(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    repo, other = tmp_path / "repo", tmp_path / "other"
+    for root in (repo, other):
+        (root / ".git").mkdir(parents=True)
+    monkeypatch.setattr(frs, "ROOT", repo)
+    return repo, other
+
+
+def _linked(case: str, tmp_path: Path, repo: Path, other: Path) -> tuple[Path, Path]:
+    """The path to type, and the folder it ends in."""
+    own_data, plain = repo / "eval" / "data" / "x", tmp_path / "plain"
+    typed, end = {"repo_to_outside": (repo / "link", plain), "repo_alias_to_data": (repo / "alias", own_data),
+                  "other_to_outside": (other / "link", plain), "other_alias_to_data": (other / "alias", own_data),
+                  "chain_through_repo": (tmp_path / "start" / "a", plain)}[case]
+    end.mkdir(parents=True)
+    if case == "chain_through_repo":
+        _link(repo / "b", end)
+        _link(typed, repo / "b")
+    else:
+        _link(typed, end)
+    return typed, end
+
+
+@pytest.mark.parametrize("which", ["source", "out"])
+@pytest.mark.parametrize("case", ["repo_to_outside", "repo_alias_to_data", "other_to_outside", "other_alias_to_data",
+                                  "chain_through_repo"])
+def test_SC_024_08_a_link_in_a_work_tree_is_refused(tmp_path, monkeypatch, case, which):
+    repo, other = _two_repositories(tmp_path, monkeypatch)
+    typed, end = _linked(case, tmp_path, repo, other)
+    real = _source(tmp_path)
+    if which == "source":
+        for item in real.iterdir():
+            item.rename(end / item.name)
+    source, out = (typed, tmp_path / "out") if which == "source" else (real, typed / "real")
+    with pytest.raises(ValueError, match="work tree"):
+        _freeze(source, out)
+    assert not list(tmp_path.rglob("real_notes_val.json"))
+
+
+def test_SC_024_08_links_that_touch_no_work_tree_are_followed(tmp_path, monkeypatch):
+    repo, _ = _two_repositories(tmp_path, monkeypatch)
+    (tmp_path / "plain").mkdir()
+    _link(tmp_path / "a", tmp_path / "plain")
+    _link(repo / "eval" / "data" / "out", tmp_path / "plain")  # typed and ending both out of git's reach
+    for path in (tmp_path / "a" / "real", repo / "eval" / "data" / "out" / "real"):
+        frs.require_private(path, "the output folder", repo)  # raises if refused
+
+
+@pytest.mark.parametrize("which", ["source", "out"])
+def test_SC_024_08_another_repository_a_nested_one_and_dot_dot_are_refused(tmp_path, monkeypatch, which):
+    repo, other = _two_repositories(tmp_path, monkeypatch)
+    (repo / "eval" / "data" / "nested" / ".git").mkdir(parents=True)
+    (tmp_path / "sub").mkdir()
+    for folder, match in [(other, "work tree"), (repo / "eval" / "data" / "nested", "work tree"),
+                          (tmp_path / "sub" / ".." / "fine", r"'\.\.'")]:
+        source = _source(folder, name=f"s_{folder.name}") if which == "source" else _source(tmp_path, name=folder.name + "2")
+        out = folder / "real" if which == "out" else tmp_path / "out"
+        with pytest.raises(ValueError, match=match):
+            _freeze(source, out)
+    assert not list(tmp_path.rglob("real_notes_val.json"))
+
+
+def test_SC_024_08_the_manifest_file_itself_is_checked(tmp_path, monkeypatch):
+    repo, _ = _two_repositories(tmp_path, monkeypatch)
+    (repo / "backend").mkdir()
+    _link(tmp_path / "out" / "real_notes_val.json", repo / "backend")
+    with pytest.raises(ValueError, match="work tree"):
+        _freeze(_source(tmp_path), tmp_path / "out")
 
 
 def test_SC_024_02_counts_are_checked_and_the_manifest_is_identified(tmp_path, capsys):

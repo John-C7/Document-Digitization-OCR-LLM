@@ -47,4 +47,11 @@ or whole pages when there is only one writer, and says which and how many. With 
 interval, and with no lines no CER. A set of one writer supports no claim about other writers.
 
 ### SC-024-08 Real pages stay out of the repository
-A source or output folder inside the repository is refused unless it is under `eval/data/`.
+A source folder, output folder or manifest file that git could see is refused. The path is checked as typed
+(made absolute), after every link or junction on the way, and fully resolved: none of these forms may be in this
+repository or in any other git work tree. The one exception is a form under this repository's `eval/data/` with no
+repository nested in it. A typed path with `..` is refused.
+
+One case cannot be detected: a plain folder that some repository elsewhere links to. Nothing at the folder says
+so, and `git add` in that repository would stage what is in it. Do not link repositories to folders that hold
+real pages.
