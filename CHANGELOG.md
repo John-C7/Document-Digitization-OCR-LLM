@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Synthetic bundles and a training dry run (Spec 021) - 2027-01-02
+
+### Added
+- `models/htr_datasets.load_synth_bundle()` reads bundles written by HTR-Data-Pipeline and refuses ones that do not match their manifest.
+- `train_htr.py --synth-bundle DIR` adds bundle lines to the training split (share name `bundle`).
+- `train_htr.py --dry-run` checks the data path with one forward and backward pass; it trains and writes nothing. No accuracy effect has been measured.
+
 ## [Unreleased] - v4 main run and ROVER check (Spec 014) - 2026-12-26
 
 ### Added
