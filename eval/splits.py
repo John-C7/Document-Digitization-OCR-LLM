@@ -4,6 +4,11 @@
     IAM validation B (488 rows)  language-model weights, ROVER weights, cascade, coherence
     IAM test                     scoring only; ``require_tuning_items`` refuses it
 
+Sets of real notes, frozen by eval/freeze_real_set.py (spec 024):
+
+    real_notes_val               settings may be chosen on it
+    personal_test                scoring only
+
     uv --directory backend run python ../eval/splits.py     # rewrite eval/iam_validation_split.json
 """
 from __future__ import annotations
@@ -21,7 +26,8 @@ BLOCK = 8
 SPLIT_FILE = Path(__file__).resolve().parent / "iam_validation_split.json"
 HARD_ASCII_TEST_SEED = 12345
 HARD_ASCII_VALIDATION_SEED = 987_654
-TUNING_SPLITS = frozenset({"iam_val_b", "hard_ascii_val"})
+TUNING_SPLITS = frozenset({"iam_val_b", "hard_ascii_val", "real_notes_val"})
+REAL_SETS = ("real_notes_val", "personal_test")
 
 
 class TestDataInTuning(ValueError):
@@ -64,6 +70,20 @@ def require_tuning_items(items: Iterable[dict]) -> None:
             f"settings may only be chosen on {sorted(TUNING_SPLITS)}, got items from {bad}; "
             "fetch validation lines with `make iam-val`"
         )
+
+
+def load_real_set(out: Path, name: str, source: Path) -> list[dict]:
+    """Items of a frozen set of real notes; refused if anything differs from its manifest (SC-024-02)."""
+    from freeze_real_set import read_source  # needs OpenCV, which the IAM splits do not
+
+    manifest = json.loads((Path(out) / f"{name}.json").read_text(encoding="utf-8"))
+    lines = read_source(source)
+    keys = ("id", "writer", "page", "sha256", "text_sha256")
+    if manifest.get("name") != name or [[x[k] for k in keys] for x in manifest["lines"]] != [[x[k] for k in keys] for x in lines]:
+        raise ValueError(f"{name}: the source folder changed since the set was frozen")
+    root = Path(source).resolve()
+    return [{"id": x["id"], "split": name, "raw": x["text"], "image": root / x["image"],
+             "writer": x["writer"], "page": x["page"]} for x in lines]
 
 
 if __name__ == "__main__":
