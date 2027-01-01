@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 missing=0
-for line in $(grep -h '^### SC-0\(0[1-5]\|0[89]\|1[0-9]\)-[0-9][0-9]' specs/*/spec.md | grep -v '(manual)' | tr ' ' '~'); do
+for line in $(grep -h '^### SC-0\(0[1-5]\|0[89]\|1[0-9]\|2[0-9]\)-[0-9][0-9]' specs/*/spec.md | grep -v '(manual)' | tr ' ' '~'); do
   id=$(echo "$line" | awk -F'~' '{print $2}')
   if echo "$line" | grep -q '(studio,'; then
     grep -rqs --include='*.test.ts' "$id" client/src || { echo "missing vitest for $id"; missing=$((missing + 1)); }

@@ -1639,7 +1639,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--v4-data", action="store_true", help="Train another line model on v4's data: joined labels, v4 synthetic text, validation half A, no test lines. Always on for v4.")
     parser.add_argument("--no-self-condition", action="store_true", help="v4 without feeding intermediate predictions back (ablation).")
     parser.add_argument("--stem", choices=("resnet", "convnext"), default="resnet", help="v4 image stem.")
+    parser.add_argument("--synth-bundle", type=Path, action="append", default=[], help="Synthetic bundle directory to add to the training split (repeatable; share name: bundle).")
+    parser.add_argument("--dry-run", action="store_true", help="Check the data path with one forward and backward pass; no training, nothing written.")
     args = parser.parse_args(argv)
+    if args.dry_run and args.export_only:
+        parser.error("--dry-run and --export-only do not go together")
+    if args.dry_run:
+        args.num_workers = 0  # one batch needs no worker processes, which Windows cannot start for these datasets
+    bundles_only_check = args.dry_run and bool(args.synth_bundle) and not args.datasets.strip()
     is_v4 = args.arch == V4_MODEL_ARCHITECTURE
     if args.interctc_weight is None:
         args.interctc_weight = _import_htr_v4().V4_AUX_WEIGHT if is_v4 and not args.no_self_condition else 0.3
@@ -1650,7 +1657,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--dataset-shares and --steps-per-epoch go together")
     if args.v4_data and args.arch not in LINE_ARCHITECTURES:
         parser.error("--v4-data needs a line model")
-    if args.v4_data and not args.export_only:
+    if args.v4_data and not args.export_only and not bundles_only_check:
         if not args.dataset_shares or not args.datasets.strip():
             parser.error("training on v4 data needs --datasets, --dataset-shares and --steps-per-epoch")
         if args.target_height not in (None, V3_TARGET_HEIGHT):
@@ -1831,6 +1838,42 @@ def _load_multi_datasets(
     return train_list, val_list, test_list
 
 
+def _load_synth_bundles(folders: Sequence[Path]) -> list[Any]:
+    """The lines of every ``--synth-bundle``. A sample id may appear only once."""
+    ds_mod = _import_htr_datasets()
+    records: list[Any] = []
+    for folder in folders:
+        part = ds_mod.load_synth_bundle(folder)
+        print(f"Loaded bundle '{folder}': train={len(part)}")
+        records.extend(part)
+    if len({r["id"] for r in records}) != len(records):
+        raise ValueError("--synth-bundle: the same sample id appears twice (is a bundle listed twice?)")
+    return records
+
+
+def _ctc_batch_loss(model: Any, batch: Any, criterion: Any, device: Any, *, aux_weight: float, return_aux: bool,
+                    use_amp: bool, amp_dtype: Any) -> Any:
+    """The training loss of one batch: CTC on the output, plus the weighted intermediate outputs."""
+    import torch
+
+    images, targets, input_lengths, target_lengths, _, key_padding_mask = _unpack_batch(batch)
+    images = images.to(device, non_blocking=True)
+    targets = targets.to(device, non_blocking=True)
+    input_lengths = input_lengths.to(device, non_blocking=True)
+    target_lengths = target_lengths.to(device, non_blocking=True)
+    kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        out = _forward_model(model, images, key_padding_mask=kpm, return_aux=return_aux)
+    logits, aux = out if isinstance(out, tuple) else (out, [])
+    loss = criterion(logits.float().log_softmax(dim=-1), targets, input_lengths, target_lengths)
+    if aux_weight > 0.0:
+        for aux_logits in aux if isinstance(aux, list) else [aux]:
+            loss = loss + float(aux_weight) * criterion(
+                aux_logits.float().log_softmax(dim=-1), targets, input_lengths, target_lengths
+            )
+    return loss
+
+
 def _build_cosine_scheduler(
     optimizer: Any,
     *,
@@ -1971,7 +2014,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"(amp={use_amp}, dtype={amp_dtype if use_amp else 'fp32'})"
     )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
     model, arch_name, arch_version = _build_model_from_args(args, target_height=target_height)
     model = model.to(device)
 
@@ -2004,7 +2048,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Exported ONNX and metadata to {args.output_dir}: {meta}")
         return 0
 
-    if args.datasets.strip():
+    bundle_records = _load_synth_bundles(args.synth_bundle)
+    if args.dry_run and bundle_records and not args.datasets.strip():
+        train_raw, val_raw, test_raw = [], [], []  # check the bundles alone, without fetching anything
+        data_source = "multi"
+    elif args.datasets.strip():
         ds_names = [s.strip() for s in args.datasets.split(",") if s.strip()]
         train_raw, val_raw, test_raw = _load_multi_datasets(
             ds_names,
@@ -2027,11 +2075,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     train_raw = _cap_samples(train_raw, args.max_samples)
     val_raw = _cap_samples(val_raw, args.max_samples)
     test_raw = _cap_samples(test_raw, args.max_samples)
+    train_raw = list(train_raw) + bundle_records  # after the cap, and never into validation or test
 
     if is_line or args.datasets.strip():
         train_raw = _filter_ctc_feasible(train_raw, data_source, target_height)
         val_raw = _filter_ctc_feasible(val_raw, data_source, target_height)
         test_raw = _filter_ctc_feasible(test_raw, data_source, target_height)
+    if args.dry_run:
+        kept = {r.get("id") for r in train_raw if isinstance(r, dict)}
+        if lost := [r["id"] for r in bundle_records if r["id"] not in kept]:
+            raise RuntimeError(f"{len(lost)} bundle lines would be dropped as CTC-infeasible, e.g. {lost[:3]}")
 
     print(f"Splits -> train={len(train_raw)}, val={len(val_raw)}, test={len(test_raw)}")
     train_ds = _make_torch_dataset(
@@ -2112,6 +2165,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.load_state_dict(init_state)
         print(f"Loaded initial weights (without optimizer/scheduler) from {args.init_weights}")
 
+    if args.dry_run:
+        train_ds.epoch = 0
+        checked = 0
+        for index, rec in enumerate(train_raw):
+            if isinstance(rec, dict) and rec.get("dataset") == "bundle":
+                train_ds[index]  # the same resize, augmentation and label encoding that training uses
+                checked += 1
+        model.train()
+        loss = _ctc_batch_loss(
+            model, next(iter(train_loader)), nn.CTCLoss(blank=0, zero_infinity=False), device,
+            aux_weight=args.interctc_weight, return_aux=is_line, use_amp=use_amp, amp_dtype=amp_dtype,
+        )
+        loss.backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        if not grads or not torch.isfinite(loss) or not all(torch.isfinite(g).all() for g in grads):
+            raise RuntimeError(f"dry run: loss or gradients are not finite (loss={float(loss):.4f})")
+        print(f"Dry run passed: {checked} bundle lines, {len(train_raw)} training lines, loss={float(loss.detach()):.4f}")
+        return 0
+
     ema = _EMA(model, decay=args.ema_decay)
     active_model = model
     if args.compile and hasattr(torch, "compile"):
@@ -2187,29 +2259,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_loss = 0.0
         n_batches = 0
         for step, batch in enumerate(train_loader, start=1):
-            images, targets, input_lengths, target_lengths, _, key_padding_mask = _unpack_batch(batch)
-            images = images.to(device, non_blocking=True)
-            targets = targets.to(device, non_blocking=True)
-            input_lengths = input_lengths.to(device, non_blocking=True)
-            target_lengths = target_lengths.to(device, non_blocking=True)
-            kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                out = _forward_model(active_model, images, key_padding_mask=kpm, return_aux=is_line)
-            if isinstance(out, tuple):
-                logits, aux = out
-                aux_list = aux if isinstance(aux, list) else [aux]
-                log_probs = logits.float().log_softmax(dim=-1)
-                main_loss = criterion(log_probs, targets, input_lengths, target_lengths)
-                loss = main_loss
-                if args.interctc_weight > 0.0:
-                    for aux_logits in aux_list:
-                        aux_log_probs = aux_logits.float().log_softmax(dim=-1)
-                        aux_loss = criterion(aux_log_probs, targets, input_lengths, target_lengths)
-                        loss = loss + float(args.interctc_weight) * aux_loss
-            else:
-                logits = out
-                log_probs = logits.float().log_softmax(dim=-1)
-                loss = criterion(log_probs, targets, input_lengths, target_lengths)
+            loss = _ctc_batch_loss(
+                active_model, batch, criterion, device, aux_weight=args.interctc_weight, return_aux=is_line,
+                use_amp=use_amp, amp_dtype=amp_dtype,
+            )
             scaled_loss = loss / float(args.grad_accum)
             scaler.scale(scaled_loss).backward()
             train_loss += float(loss.item())
