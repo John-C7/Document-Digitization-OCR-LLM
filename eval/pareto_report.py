@@ -23,7 +23,8 @@ SETS = {
 }
 NOT_MEASURED = "not measured"
 CER_FIELDS = ("cer_dataset", "cer_split", "cer_decoder", "cer_view")
-RUN_FIELDS = ("width", "threads", "cpu", "ort_version")
+RUN_FIELDS = ("run_id", "width", "threads", "cpu", "ort_version")
+KEYS = ("cer", "ms", "mib")
 
 
 def attach_cer(rows: Sequence[dict], eval_files: Sequence[Path], *, set_name: str, decoder: str = "greedy",
@@ -43,23 +44,33 @@ def attach_cer(rows: Sequence[dict], eval_files: Sequence[Path], *, set_name: st
     out = []
     for row in rows:
         clean = {k: v for k, v in row.items() if k != "cer" and not k.startswith("cer_")}
-        match = None if row.get("random_weights") else found.get(row.get("sha256"))
+        # the hash is of the model file alone, so it does not identify weights stored beside it
+        identified = row.get("external_data") is False and not row.get("random_weights")
+        match = found.get(row.get("sha256")) if identified else None
         out.append({**clean, **(match or {"cer": None})})
     return out
 
 
 def pareto(rows: list[dict], keys: Sequence[str] = ("cer", "ms", "mib")) -> list[dict]:
     """Copies of ``rows`` with ``dominated`` (None if a key was not measured) and ``dominated_by``."""
+    if not keys or set(keys) - set(KEYS):
+        raise ValueError(f"keys must be from {', '.join(KEYS)}, got {', '.join(keys) or 'none'}")
     fields = RUN_FIELDS + (CER_FIELDS if "cer" in keys else ())
 
     def group(row: dict) -> tuple:
         return tuple(row.get(f) for f in fields)
 
+    needed = ["run_id", *keys, *(("ms_p10", "ms_p90") if "ms" in keys else ())]
+
     def measured(row: dict) -> bool:
-        return all(row.get(k) is not None for k in keys)
+        return all(row.get(k) is not None for k in needed)
+
+    def less(a: dict, b: dict, key: str) -> bool:
+        # a time is lower only if the two p10-p90 ranges do not overlap; otherwise it is a tie
+        return a["ms_p90"] < b["ms_p10"] if key == "ms" else a[key] < b[key]
 
     def beats(a: dict, b: dict) -> bool:
-        return all(a[k] <= b[k] for k in keys) and any(a[k] < b[k] for k in keys)
+        return not any(less(b, a, k) for k in keys) and any(less(a, b, k) for k in keys)
 
     out = []
     for row in rows:
@@ -71,11 +82,13 @@ def pareto(rows: list[dict], keys: Sequence[str] = ("cer", "ms", "mib")) -> list
     return out
 
 
-def render(rows: Sequence[dict]) -> str:
+def render(rows: Sequence[dict], keys: Sequence[str] = KEYS) -> str:
     lines = ["| model | width | ms (median) | ms (p10-p90) | MiB | CER | CER from | dominated |",
              "|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["width"], r["ms"])):
-        name = f"{r['model']} (random weights)" if r.get("random_weights") else r["model"]
+        marks = [m for m, on in (("random weights", r.get("random_weights")),
+                                 ("external weights", r.get("external_data"))) if on]
+        name = f"{r['model']} ({', '.join(marks)})" if marks else r["model"]
         cer = NOT_MEASURED if r.get("cer") is None else f"{100 * r['cer']:.2f}%"
         source = "" if r.get("cer") is None else (
             f"{r['cer_dataset']} {r['cer_split']}, {r['cer_lines']} lines, {r['cer_decoder']}, {r['cer_view']}")
@@ -84,7 +97,12 @@ def render(rows: Sequence[dict]) -> str:
                      f"{cer} | {source} | {verdict[r.get('dominated')]} |")
     runs = sorted({f"{r.get('cpu')}, ONNX Runtime {r.get('ort_version')}, threads {r.get('threads') or 'default'}"
                    for r in rows})
-    lines += ["", f"Timed on: {'; '.join(runs)}."]
+    lines += ["", f"Timed on: {'; '.join(runs) or 'nothing'}.",
+              "ms is model inference on noise input only, without preprocessing or decoding.",
+              f"Dominance was decided by: {', '.join(keys)}. Only rows of one run, width and machine are compared; "
+              "ms counts as different only when the p10-p90 ranges do not overlap."]
+    if any(r.get("external_data") for r in rows):
+        lines.append("A model with external weights gets no CER: its file hash does not identify the weights.")
     if any(r.get("random_weights") for r in rows):
         lines.append("Timings of random weights say nothing about accuracy.")
     return "\n".join(lines)
@@ -100,9 +118,12 @@ def main() -> int:
     ap.add_argument("--keys", default="cer,ms,mib")
     args = ap.parse_args()
 
+    keys = tuple(k for k in args.keys.split(",") if k)
+    if not keys or set(keys) - set(KEYS):
+        ap.error(f"--keys must be from {','.join(KEYS)}")
     rows = [row for path in args.profiles for row in json.loads(path.read_text(encoding="utf-8"))]
     rows = attach_cer(rows, args.eval_files, set_name=args.set_name, decoder=args.decoder, view=args.view)
-    print(render(pareto(rows, keys=tuple(args.keys.split(",")))))
+    print(render(pareto(rows, keys=keys), keys=keys))
     return 0
 
 

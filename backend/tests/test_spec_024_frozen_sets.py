@@ -1,6 +1,7 @@
 """Spec 024: frozen real-note sets. Every image is drawn here; no real page is used."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -46,14 +47,17 @@ def _rows(folder: Path) -> list[dict]:
     return [json.loads(s) for s in (folder / "lines.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
-def _freeze(source: Path, out: Path, name="real_notes_val", train=frozenset(), minimum=2) -> dict:
-    return frs.freeze(source, out, name, set(train), minimum)
+UNRELATED = frs.image_hashes(_image("zzz qqq 000 wholly unrelated ink"))
+
+
+def _freeze(source: Path, out: Path, name="real_notes_val", train=UNRELATED, minimum=2, **kw) -> dict:
+    return frs.freeze(source, out, name, set(train), minimum, **kw)
 
 
 def test_SC_024_01_manifest_has_counts_and_hashes_but_no_text(tmp_path):
-    manifest = _freeze(_source(tmp_path), tmp_path / "out", train={"0" * 64})
+    manifest = _freeze(_source(tmp_path), tmp_path / "out")
     assert manifest["counts"] == {"lines": 8, "writers": 2, "pages": 8}
-    assert manifest["train_hashes_checked"] == 1
+    assert manifest["train_hashes_checked"] == {"exact": 1, "near": 1}
     saved = (tmp_path / "out" / "real_notes_val.json").read_text(encoding="utf-8")
     assert json.loads(saved) == manifest
     assert not any(text in saved for text in TEXTS) and "meeting" not in saved
@@ -117,7 +121,7 @@ def test_SC_024_03_training_images_and_near_copies_are_refused(tmp_path, variant
 def test_SC_024_03_other_lines_are_not_near(tmp_path):
     others = ["an entirely different note", "zebra crossing closed", "7 + 8 = 15"]
     train = set().union(*(frs.image_hashes(_image(t)) for t in others))
-    assert _freeze(_source(tmp_path), tmp_path / "out", train=train)["train_hashes_checked"] == len(train)
+    assert _freeze(_source(tmp_path), tmp_path / "out", train=train)["train_hashes_checked"] == {"exact": 3, "near": 3}
 
 
 def test_SC_024_04_no_page_in_two_sets(tmp_path):
@@ -167,3 +171,98 @@ def test_SC_024_07_intervals_resample_writers_or_pages():
     assert (got["by"], got["groups"], got["writers"]) == ("page", 6, 1)
     got = frs.cer_interval([{**it, "page": "p"} for it in one], hyps)
     assert (got["groups"], got["low"], got["high"]) == (1, None, None)
+
+
+@pytest.mark.parametrize("field,value", [("writer", None), ("page", None), ("id", None), ("text", None),
+                                         ("image", None), ("writer", True), ("page", 1.5), ("text", 7),
+                                         ("writer", ["w"])])
+def test_SC_024_01_null_and_wrongly_typed_fields_are_refused(tmp_path, field, value):
+    folder = _source(tmp_path)
+    rows = _rows(folder)
+    rows[1][field] = value
+    _write(folder, rows)
+    with pytest.raises(ValueError, match=field):
+        _freeze(folder, tmp_path / "out")
+
+
+def test_SC_024_04_spaces_do_not_make_a_new_page(tmp_path):
+    out = tmp_path / "out"
+    _freeze(_source(tmp_path), out)
+    folder = _source(tmp_path, ["zebra crossing closed", "an entirely different note"], "b", writers=("w1",))
+    rows = _rows(folder)
+    for row in rows:
+        row.update(writer=" w1 ", page="p0 ")
+    _write(folder, rows)
+    with pytest.raises(ValueError, match="page"):
+        _freeze(folder, out, "personal_test")
+    numbered = _source(tmp_path, TEXTS[:2], "ints")
+    _write(numbered, [{**r, "writer": 3, "page": 7} for r in _rows(numbered)])
+    assert _freeze(numbered, tmp_path / "o2")["counts"] == {"lines": 2, "writers": 1, "pages": 1}
+
+
+@pytest.mark.parametrize("train", [{"abc"}, {"0" * 63}, {"G" * 64}, {"near:zz"}, {7}, set()])
+def test_SC_024_03_a_useless_hash_list_is_refused(tmp_path, train):
+    with pytest.raises(ValueError, match="hash"):
+        _freeze(_source(tmp_path), tmp_path / "out", train=train)
+
+
+@pytest.mark.parametrize("content", ["[]", "{}", '"' + "0" * 64 + '"', '["x"]', '{"' + "0" * 64 + '": 1}'])
+def test_SC_024_03_a_hash_file_must_be_a_list_of_hashes(tmp_path, content):
+    (tmp_path / "h.json").write_text(content)
+    with pytest.raises(ValueError, match="hash"):
+        frs._training_hashes([], [tmp_path / "h.json"])
+
+
+def test_SC_024_03_exact_hashes_alone_need_an_explicit_flag(tmp_path):
+    folder = _source(tmp_path)
+    with pytest.raises(ValueError, match="near"):
+        _freeze(folder, tmp_path / "out", train={"0" * 64})
+    manifest = _freeze(folder, tmp_path / "out", train={"0" * 64}, allow_no_near=True)
+    assert manifest["train_hashes_checked"] == {"exact": 1, "near": 0}
+
+
+def test_SC_024_03_a_training_file_hashed_by_its_bytes_is_refused(tmp_path):
+    folder = _source(tmp_path)  # the trainer hashes path-only records by file bytes
+    train = {hashlib.sha256((folder / "3.png").read_bytes()).hexdigest()}
+    with pytest.raises(ValueError, match="training"):
+        _freeze(folder, tmp_path / "out", train=train, allow_no_near=True)
+
+
+@pytest.mark.parametrize("which", ["source", "out"])
+def test_SC_024_08_real_pages_stay_out_of_the_repository(tmp_path, monkeypatch, which):
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(frs, "ROOT", repo)
+    inside = _source(repo / "backend") if which == "source" else repo / "backend" / "out"
+    source = inside if which == "source" else _source(tmp_path)
+    out = inside if which == "out" else tmp_path / "out"
+    with pytest.raises(ValueError, match="eval/data"):
+        _freeze(source, out)
+    assert not (out / "real_notes_val.json").exists()
+    allowed = _source(repo / "eval" / "data", name="ok")
+    assert _freeze(allowed, repo / "eval" / "data" / "real")["counts"]["lines"] == 8
+
+
+def test_SC_024_08_a_relative_path_is_resolved_where_the_command_runs(tmp_path, monkeypatch):
+    monkeypatch.chdir(REPO / "backend")  # what `uv --directory backend` does
+    with pytest.raises(ValueError, match="eval/data"):
+        frs.freeze(_source(tmp_path), Path("real"), "real_notes_val", set(UNRELATED), 2)
+    assert not (REPO / "backend" / "real").exists()
+
+
+def test_SC_024_02_counts_are_checked_and_the_manifest_is_identified(tmp_path, capsys):
+    folder, out = _source(tmp_path), tmp_path / "out"
+    _freeze(folder, out)
+    path = out / "real_notes_val.json"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    splits.load_real_set(out, "real_notes_val", folder)
+    assert digest in capsys.readouterr().err
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["counts"]["writers"] = 9
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="counts"):
+        splits.load_real_set(out, "real_notes_val", folder)
+
+
+def test_SC_024_07_no_lines_give_no_number():
+    got = frs.cer_interval([], [])
+    assert (got["cer"], got["low"], got["high"], got["groups"], got["writers"]) == (None, None, None, 0, 0)

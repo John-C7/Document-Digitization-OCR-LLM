@@ -2,6 +2,8 @@
 
     uv --directory backend run python ../eval/freeze_real_set.py --source <folder> --name real_notes_val --train <images>
 
+Give absolute paths: a relative one is resolved under backend/. Inside the repository only eval/data/ is allowed.
+
 <folder> holds the images and lines.jsonl: one {"id", "image", "text", "writer", "page"} per line. The manifest
 (IDs, hashes, writers, pages, counts; no text) goes to eval/data/real/, which is gitignored. Never commit real
 pages or their manifests.
@@ -11,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +30,7 @@ from docdigitize import metrics  # noqa: E402
 MINIMUM = {"real_notes_val": 300, "personal_test": 100}
 NEAR_DISTANCE = 0.30  # chosen on rendered lines; not checked on photographed handwriting
 NEAR_PREFIX = "near:"
+HASH_FORMS = re.compile(r"[0-9a-f]{64}|near:[0-9a-f]{288}")
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 
 
@@ -86,9 +90,14 @@ def read_source(source: Path) -> list[dict]:
         if not raw.strip():
             continue
         row = json.loads(raw)
-        missing = [k for k in ("id", "image", "text", "writer", "page") if not str(row.get(k, "")).strip()]
-        if missing:
-            raise ValueError(f"lines.jsonl line {number}: missing or empty {', '.join(missing)}")
+        if not isinstance(row, dict):
+            raise ValueError(f"lines.jsonl line {number}: not an object")
+        for key, types in (("id", (str, int)), ("image", (str,)), ("text", (str,)), ("writer", (str, int)),
+                           ("page", (str, int))):
+            value = row.get(key)
+            if not isinstance(value, types) or isinstance(value, bool) or not str(value).strip():
+                raise ValueError(f"lines.jsonl line {number}: {key} is missing, empty or not a "
+                                 f"{' or '.join(t.__name__ for t in types)}")
         line_id = str(row["id"])
         if line_id in seen:
             raise ValueError(f"{line_id}: repeated id")
@@ -100,9 +109,10 @@ def read_source(source: Path) -> list[dict]:
         near = near_hash(image)
         if near is None:
             raise ValueError(f"{line_id}: blank image")
-        text = str(row["text"])
-        lines.append({"id": line_id, "image": str(row["image"]), "writer": str(row["writer"]),
-                      "page": str(row["page"]), "sha256": exact_hash(image), "near": near,
+        text = row["text"]
+        lines.append({"id": line_id, "image": row["image"], "writer": str(row["writer"]).strip(),
+                      "page": str(row["page"]).strip(), "sha256": exact_hash(image), "near": near,
+                      "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                       "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "text": text})
     return lines
 
@@ -112,10 +122,36 @@ def _other_sets(out: Path, name: str) -> list[dict]:
             for other in REAL_SETS if other != name and (out / f"{other}.json").is_file()]
 
 
-def freeze(source: Path, out: Path, name: str, train_hashes: set[str], minimum: int) -> dict:
+def _check_hashes(hashes, where: str) -> None:
+    bad = [h for h in hashes if not isinstance(h, str) or not HASH_FORMS.fullmatch(h)]
+    if bad:
+        raise ValueError(f"{where}: not a hash: {str(bad[0])[:40]!r} (want 64 hex characters, or near: and 288)")
+
+
+def _require_outside_repository(path: Path, what: str) -> None:
+    full, root = Path(path).resolve(), ROOT.resolve()
+    if full.is_relative_to(root) and not full.is_relative_to(root / "eval" / "data"):
+        raise ValueError(f"{what} {full} is inside the repository; real pages may only be under eval/data/")
+
+
+def counts_of(lines: list[dict]) -> dict:
+    return {"lines": len(lines), "writers": len({x["writer"] for x in lines}),
+            "pages": len({(x["writer"], x["page"]) for x in lines})}
+
+
+def freeze(source: Path, out: Path, name: str, train_hashes: set[str], minimum: int, *,
+           allow_no_near: bool = False) -> dict:
     """Write ``out/<name>.json`` and return it. Nothing is written if any check fails."""
     if name not in REAL_SETS:
         raise ValueError(f"name must be one of {', '.join(REAL_SETS)}, not {name!r}")
+    _check_hashes(train_hashes, "train_hashes")
+    checked = {"exact": sum(not h.startswith(NEAR_PREFIX) for h in train_hashes),
+               "near": sum(h.startswith(NEAR_PREFIX) for h in train_hashes)}
+    if not checked["near"] and not allow_no_near:
+        raise ValueError("no near hashes of training images, so re-saved copies would pass; "
+                         "give them, or allow this explicitly (--allow-no-near)")
+    _require_outside_repository(source, "the source folder")
+    _require_outside_repository(out, "the output folder")
     out = Path(out)
     target = out / f"{name}.json"
     if target.exists():
@@ -135,7 +171,7 @@ def freeze(source: Path, out: Path, name: str, train_hashes: set[str], minimum: 
         if line["sha256"] in exact_seen:
             raise ValueError(f"{line['id']}: the same image is listed twice")
         exact_seen.add(line["sha256"])
-        if line["sha256"] in train_hashes or _is_near(bits, train_near):
+        if line["sha256"] in train_hashes or line["file_sha256"] in train_hashes or _is_near(bits, train_near):
             raise ValueError(f"{line['id']}: the image is the same as or near a training image")
         if (line["writer"], line["page"]) in other_pages:
             raise ValueError(f"{line['id']}: its page is already in the other set")
@@ -149,11 +185,10 @@ def freeze(source: Path, out: Path, name: str, train_hashes: set[str], minimum: 
             non_ascii.append({"id": line["id"], "codepoints": odd})
     manifest = {
         "name": name, "version": 1, "near_distance": NEAR_DISTANCE, "minimum": minimum,
-        "train_hashes_checked": len(train_hashes),
-        "counts": {"lines": len(lines), "writers": len({x["writer"] for x in lines}),
-                   "pages": len({(x["writer"], x["page"]) for x in lines})},
+        "train_hashes_checked": checked,
+        "counts": counts_of(lines),
         "non_ascii": non_ascii,
-        "lines": [{k: v for k, v in line.items() if k != "text"} for line in lines],
+        "lines": [{k: v for k, v in line.items() if k not in ("text", "file_sha256")} for line in lines],
     }
     out.mkdir(parents=True, exist_ok=True)
     with target.open("x", encoding="utf-8") as fh:
@@ -172,6 +207,8 @@ def cer_interval(items: list[dict], hyps: list[str], *, samples: int = 2000, see
         total[0] += Levenshtein.distance(ref, out)
         total[1] += len(ref)
     counts = np.array(list(groups.values()), dtype=np.float64)
+    if not groups:
+        return {"cer": None, "low": None, "high": None, "by": by, "groups": 0, "writers": 0}
     cer = counts[:, 0].sum() / max(1.0, counts[:, 1].sum())
     low = high = None
     if len(counts) > 1:
@@ -185,13 +222,17 @@ def cer_interval(items: list[dict], hyps: list[str], *, samples: int = 2000, see
 def _training_hashes(folders: list[Path], files: list[Path]) -> set[str]:
     hashes: set[str] = set()
     for file in files:
-        hashes |= set(json.loads(file.read_text(encoding="utf-8")))
+        listed = json.loads(file.read_text(encoding="utf-8"))
+        if not isinstance(listed, list) or not listed:
+            raise ValueError(f"{file.name}: want a non-empty JSON list of hashes")
+        _check_hashes(listed, file.name)
+        hashes |= set(listed)
     for folder in folders:
         images = [p for p in sorted(folder.rglob("*")) if p.suffix.lower() in IMAGE_SUFFIXES]
         if not images:
             raise ValueError(f"{folder}: no images")
         for path in images:
-            hashes |= image_hashes(read_image(path))
+            hashes |= image_hashes(read_image(path)) | {hashlib.sha256(path.read_bytes()).hexdigest()}
     return hashes
 
 
@@ -203,17 +244,20 @@ def main() -> int:
     ap.add_argument("--train", type=Path, action="append", default=[], help="folder of training images")
     ap.add_argument("--train-hashes", type=Path, action="append", default=[], help="JSON list of training hashes")
     ap.add_argument("--no-training-data", action="store_true", help="freeze without a training-leakage check")
+    ap.add_argument("--allow-no-near", action="store_true", help="accept exact hashes only (re-saved copies pass)")
     ap.add_argument("--minimum", type=int)
     args = ap.parse_args()
     if not (args.train or args.train_hashes or args.no_training_data):
         ap.error("give --train or --train-hashes, or say --no-training-data")
     try:
         manifest = freeze(args.source, args.out, args.name, _training_hashes(args.train, args.train_hashes),
-                          MINIMUM[args.name] if args.minimum is None else args.minimum)
+                          MINIMUM[args.name] if args.minimum is None else args.minimum,
+                          allow_no_near=args.allow_no_near or args.no_training_data)
     except ValueError as err:
         print(f"refused: {err}", file=sys.stderr)
         return 1
     print(json.dumps({k: v for k, v in manifest.items() if k != "lines"}, indent=1))
+    print(f"manifest sha256: {hashlib.sha256((args.out / f'{args.name}.json').read_bytes()).hexdigest()}")
     return 0
 
 

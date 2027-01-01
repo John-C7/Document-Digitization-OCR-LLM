@@ -13,8 +13,10 @@ Sets of real notes, frozen by eval/freeze_real_set.py (spec 024):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -74,14 +76,18 @@ def require_tuning_items(items: Iterable[dict]) -> None:
 
 def load_real_set(out: Path, name: str, source: Path) -> list[dict]:
     """Items of a frozen set of real notes; refused if anything differs from its manifest (SC-024-02)."""
-    from freeze_real_set import read_source  # needs OpenCV, which the IAM splits do not
+    from freeze_real_set import counts_of, read_source  # needs OpenCV, which the IAM splits do not
 
-    manifest = json.loads((Path(out) / f"{name}.json").read_text(encoding="utf-8"))
+    data = (Path(out) / f"{name}.json").read_bytes()
+    manifest = json.loads(data.decode("utf-8"))
+    if manifest.get("counts") != counts_of(manifest["lines"]):
+        raise ValueError(f"{name}: the manifest's counts do not match its lines")
     lines = read_source(source)
     keys = ("id", "writer", "page", "sha256", "text_sha256")
     if manifest.get("name") != name or [[x[k] for k in keys] for x in manifest["lines"]] != [[x[k] for k in keys] for x in lines]:
         raise ValueError(f"{name}: the source folder changed since the set was frozen")
     root = Path(source).resolve()
+    print(f"{name} manifest sha256: {hashlib.sha256(data).hexdigest()}", file=sys.stderr)
     return [{"id": x["id"], "split": name, "raw": x["text"], "image": root / x["image"],
              "writer": x["writer"], "page": x["page"]} for x in lines]
 
