@@ -47,9 +47,13 @@ writer lines and on the held-out replay lines (the forgetting check, reported an
 that already holds an adapter is refused. The adapter and report are written before any export.
 
 ### SC-027-08 Private paths only
-Writer data, replay data, an output folder or any file or folder written under it that resolves (links and
-junctions followed) into a git work tree is refused. The only exception is this repository's `eval/data/`, and
-a repository nested inside it is refused too.
+Writer data, replay data, an output folder or any file or folder written under it that git could see is
+refused, by the same check as SC-024-08. The path as typed (made absolute), every link or junction target on the
+way and the resolved path must all be outside every git work tree. The one exception is a form under this
+repository's `eval/data/` with no repository nested in it. A typed path with `..` is refused.
+
+One case cannot be detected: a plain folder that some repository elsewhere links to. `git add` in that
+repository would stage what is in it, so do not link repositories to folders that hold personal data or adapters.
 
 ### SC-027-09 A merged reader can be exported locally
 With `--export`, a kept adapter is merged and written as `reader.onnx` and `reader.json` under `<out>/export/`.

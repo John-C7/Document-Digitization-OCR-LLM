@@ -358,6 +358,36 @@ def test_SC_027_08_outputs_that_lead_into_a_work_tree_are_refused(tmp_path):
     assert not list((clone / "leak").iterdir()) and list(paths["out"].iterdir()) == [paths["out"] / "export"]
 
 
+@pytest.mark.parametrize("key", ["out", "writer", "replay"])
+@pytest.mark.parametrize("case", ["repo_to_outside", "repo_alias_to_data", "other_to_outside", "other_alias_to_data",
+                                  "chain_through_repo"])
+def test_SC_027_08_a_link_in_a_work_tree_is_refused(tmp_path, monkeypatch, case, key):
+    paths = _setup(tmp_path)
+    repo, other, plain = tmp_path / "repo", tmp_path / "other", tmp_path / "plain"
+    for root in (repo, other):
+        (root / ".git").mkdir(parents=True)
+    monkeypatch.setattr(adapt_writer, "ROOT", repo)
+    own_data = repo / "eval" / "data" / "x"
+    typed, end = {"repo_to_outside": (repo / "link", plain), "repo_alias_to_data": (repo / "alias", own_data),
+                  "other_to_outside": (other / "link", plain), "other_alias_to_data": (other / "alias", own_data),
+                  "chain_through_repo": (tmp_path / "start", plain)}[case]
+    end.mkdir(parents=True)
+    if case == "chain_through_repo":
+        _link(repo / "b", end)
+        _link(typed, repo / "b")
+    else:
+        _link(typed, end)
+    with pytest.raises(ValueError, match="work tree"):
+        adapt_writer.run(_args({**paths, key: typed}, "--no-personal-test"))
+    assert not list(end.iterdir())
+
+
+def test_SC_027_08_dot_dot_is_refused(tmp_path):
+    (tmp_path / "sub").mkdir()
+    with pytest.raises(ValueError, match=r"refused.*'\.\.'"):
+        adapt_writer.require_private(tmp_path / "sub" / ".." / "w", "the output folder")
+
+
 def test_SC_027_08_a_repository_nested_under_eval_data_is_refused(tmp_path, monkeypatch):
     root = tmp_path / "root"
     (root / ".git").mkdir(parents=True)

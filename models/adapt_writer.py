@@ -21,6 +21,7 @@ sys.path[:0] = [str(ROOT / "models"), str(ROOT / "eval")]
 
 import freeze_real_set as frs  # noqa: E402
 import lora  # noqa: E402
+import private_paths  # noqa: E402
 import torch  # noqa: E402
 import train_htr  # noqa: E402
 from htr_datasets import min_ctc_steps  # noqa: E402
@@ -32,18 +33,11 @@ DEFAULT_PERSONAL_TEST = ROOT / "eval" / "data" / "real" / "personal_test.json"
 
 
 def require_private(path: Path, what: str) -> None:
-    """Refuse a path inside a git work tree, except this repository's gitignored eval/data/ (SC-027-08).
-
-    Links and junctions are followed first. Under eval/data/ a nested repository is still refused.
-    """
-    full, root = Path(path).resolve(), ROOT.resolve()
-    own_data = full.is_relative_to(root / "eval" / "data")
-    for folder in (full, *full.parents):
-        if own_data and folder == root:
-            return
-        if (folder / ".git").exists():
-            raise ValueError(f"refused: {what} {full} is inside the git work tree {folder}; personal data and "
-                             f"adapters go outside any repository, or under eval/data/ of this one")
+    """Refuse a path git could see, under any of its names; only this repository's eval/data/ is excepted (SC-027-08)."""
+    try:
+        private_paths.require_private(path, what, ROOT)
+    except ValueError as err:
+        raise ValueError(f"refused: {err}") from None
 
 
 def check_outputs(out: Path, export_too: bool) -> None:
