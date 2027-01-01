@@ -21,7 +21,7 @@ differ from the record; text outside printable ASCII or too long for the image's
 
 ### SC-021-04 `--dry-run` checks the data path and changes nothing
 `train_htr.py --dry-run` loads the data, passes every bundle line through the training dataset, and runs one
-forward and backward pass on one batch. It takes no optimizer step, writes no file and does not export, and starts no
+forward and backward pass on one batch. It is stricter than training: a loss that is not finite fails it rather than being zeroed. It takes no optimizer step, writes no file and does not export, and starts no
 loader workers. It
 fails if a bundle line would be dropped as CTC-infeasible or the loss is not finite. With `--synth-bundle`
 and no `--datasets`, it downloads nothing, and `--arch masked_conformer_ctc` does not demand dataset shares.

@@ -85,7 +85,68 @@ def test_SC_021_02_empty_bundle_is_refused(tmp_path):
         htr_datasets.load_synth_bundle(_bundle(tmp_path, texts=()))
 
 
-def test_SC_021_03_bundles_join_training_only(tmp_path):
+def test_SC_021_02_missing_field_and_corrupt_image_are_refused(tmp_path):
+    folder = _bundle(tmp_path, "a")
+    rows = _rows(folder)
+    del rows[0]["sha256"]
+    _write_rows(folder, rows)
+    with pytest.raises(ValueError, match="sample 1"):
+        htr_datasets.load_synth_bundle(folder)
+    folder = _bundle(tmp_path, "b")
+    (folder / _rows(folder)[0]["image_path"]).write_bytes(b"not a png")
+    with pytest.raises(ValueError):
+        htr_datasets.load_synth_bundle(folder)
+    (folder / "manifest.json").unlink()
+    with pytest.raises(ValueError):
+        htr_datasets.load_synth_bundle(folder)
+
+
+def test_SC_021_03_bundles_are_added_after_the_cap_and_only_to_training(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    import train_htr
+
+    lines = [{"id": f"iam{i}", "image": np.zeros((64, 240), dtype=np.uint8), "text": "ab", "writer_id": "w",
+              "dataset": "iam", "width": 240, "height": 64} for i in range(3)]
+    monkeypatch.setattr(train_htr, "_load_multi_datasets", lambda *_a, **_k: (lines, lines, lines))
+    seen = []
+    real = train_htr._make_torch_dataset
+
+    def spy(records, **kwargs):
+        seen.append([r["id"] for r in records])
+        return real(records, **kwargs)
+
+    monkeypatch.setattr(train_htr, "_make_torch_dataset", spy)
+    train_htr.main([*SMALL_MODEL, "--dry-run", "--datasets", "iam", "--max-samples", "1",
+                    "--dataset-shares", "iam=0.5,bundle=0.5", "--steps-per-epoch", "1",
+                    "--synth-bundle", str(_bundle(tmp_path)), "--output-dir", str(tmp_path / "out")])
+    train, val, test = seen
+    assert train == ["iam0", "b1_0", "b1_1", "b1_2"]
+    assert val == test == ["iam0"]
+
+
+def test_SC_021_03_no_bundle_leaves_a_lazy_split_alone(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    import train_htr
+
+    class Lazy(list):
+        def __iter__(self):
+            raise AssertionError("a run without --synth-bundle must not materialise the split")
+
+    lines = Lazy([{"image": np.zeros((64, 240), dtype=np.uint8), "text": "ab"}])
+    monkeypatch.setattr(train_htr, "_load_hf_splits", lambda *_a: (lines, [], []))
+    seen = []
+
+    def stop(records, **_k):
+        seen.append(records)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(train_htr, "_make_torch_dataset", stop)
+    with pytest.raises(KeyboardInterrupt):
+        train_htr.main(["--num-workers", "0", "--output-dir", str(tmp_path / "out")])
+    assert seen[0] is lines
+
+
+def test_SC_021_03_repeated_ids_across_bundles_are_refused(tmp_path):
     pytest.importorskip("torch")
     import train_htr
 

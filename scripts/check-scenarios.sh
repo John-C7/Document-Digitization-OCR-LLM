@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every automated scenario must be named by a test. Backend scenarios (specs 001–005, 008–014) need a
+# Every automated scenario must be named by a test. Backend scenarios (specs 001–005, 008–029) need a
 # pytest test_SC_NNN_NN_...; a scenario whose heading says "(studio, `lib/…`)" is a pure client function
 # and needs a vitest file in client/src that names the id (const SCENARIO = 'SC-NNN-NN').
 # Scenarios marked "(manual)", and specs 006 and 007, are checked by hand.

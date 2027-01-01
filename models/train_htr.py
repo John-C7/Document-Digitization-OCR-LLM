@@ -1657,8 +1657,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--dataset-shares and --steps-per-epoch go together")
     if args.v4_data and args.arch not in LINE_ARCHITECTURES:
         parser.error("--v4-data needs a line model")
-    if args.v4_data and not args.export_only and not bundles_only_check:
-        if not args.dataset_shares or not args.datasets.strip():
+    if args.v4_data and not args.export_only:
+        if not bundles_only_check and (not args.dataset_shares or not args.datasets.strip()):
             parser.error("training on v4 data needs --datasets, --dataset-shares and --steps-per-epoch")
         if args.target_height not in (None, V3_TARGET_HEIGHT):
             parser.error(f"v4 reads lines at height {V3_TARGET_HEIGHT} only")
@@ -2024,6 +2024,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.datasets.strip()
         else (args.hf_name if args.dataset == "huggingface" else f"iam_local:{args.data_dir}")
     )
+    if args.synth_bundle:  # recorded in reader.json, so a bundle-trained model says so
+        dataset_label += f"+bundle:{','.join(folder.name for folder in args.synth_bundle)}"
 
     if args.export_only:
         if not args.resume or not args.resume.is_file():
@@ -2061,7 +2063,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_height=target_height,
             seed=args.seed,
             v4=args.v4_data,
-            synthetic_cache=args.synthetic_cache,
+            synthetic_cache=None if args.dry_run else args.synthetic_cache,  # a dry run writes nothing
         )
         data_source = "multi"
     elif args.dataset == "huggingface":
@@ -2075,7 +2077,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     train_raw = _cap_samples(train_raw, args.max_samples)
     val_raw = _cap_samples(val_raw, args.max_samples)
     test_raw = _cap_samples(test_raw, args.max_samples)
-    train_raw = list(train_raw) + bundle_records  # after the cap, and never into validation or test
+    if bundle_records:  # only then: list() would load a lazy Hugging Face split into memory
+        train_raw = list(train_raw) + bundle_records  # after the cap, and never into validation or test
 
     if is_line or args.datasets.strip():
         train_raw = _filter_ctc_feasible(train_raw, data_source, target_height)

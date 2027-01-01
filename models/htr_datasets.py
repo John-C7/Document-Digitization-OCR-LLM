@@ -1467,51 +1467,58 @@ def load_synth_bundle(folder: str | Path) -> list[dict[str, Any]]:
     from PIL import Image
 
     root = Path(folder).resolve()
-    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    try:  # samples are split on newlines only: splitlines() would also break inside JSON strings
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        lines = (root / "samples.jsonl").read_text(encoding="utf-8").split("\n")
+        rows = [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError) as err:
+        raise ValueError(f"{root.name}: cannot read the bundle: {err}") from err
     expected = {"schema_version": SYNTH_BUNDLE_SCHEMA, "vocab_charset": "ascii_printable_95", "target_height": 64}
     for key, value in expected.items():
         if manifest.get(key) != value:
             raise ValueError(f"{root.name}: {key} is {manifest.get(key)!r}, this trainer reads {value!r}")
-    # split on newlines only: splitlines() would also break at separators JSON allows inside strings
-    lines = (root / "samples.jsonl").read_text(encoding="utf-8").split("\n")
-    rows = [json.loads(line) for line in lines if line.strip()]
     if not rows or len(rows) != manifest.get("n_samples"):
         raise ValueError(f"{root.name}: manifest says {manifest.get('n_samples')} samples, found {len(rows)}")
 
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in rows:
-        sample_id, text = str(row["id"]), str(row["text"])
-        where = f"{root.name}: {sample_id}"
-        if sample_id in seen:
-            raise ValueError(f"{where}: repeated sample id")
-        seen.add(sample_id)
-        path = (root / str(row["image_path"])).resolve()
-        if not path.is_relative_to(root) or ".." in Path(str(row["image_path"])).parts or not path.is_file():
-            raise ValueError(f"{where}: image {row['image_path']!r} is missing or outside the bundle")
-        with Image.open(path) as im:
-            image = np.array(im)
-        record = {"image": image}
-        if (image.ndim != 2 or image.dtype != np.uint8 or image.shape != (64, row["width"]) or row["height"] != 64
-                or _record_image_sha256(record) != row["sha256"]):
-            raise ValueError(f"{where}: image does not match its record")
-        if not text.strip() or any(ch not in CHAR_TO_IDX for ch in text):
-            raise ValueError(f"{where}: empty text or characters outside printable ASCII")
-        if not is_ctc_feasible([CHAR_TO_IDX[ch] for ch in text], image.shape[1] // 4):
-            raise ValueError(f"{where}: text is too long for an image {image.shape[1]} px wide")
-        records.append({
-            **record,
-            "id": sample_id,
-            "text": text,
-            "writer_id": str(row["writer_id"]),
-            "writer_id_known": True,
-            "dataset": "bundle",
-            "is_word_crop": False,
-            "width": int(row["width"]),
-            "height": 64,
-            "generator": str(row["generator"]),
-            "is_hard_example": bool(row.get("is_hard_example", False)),
-        })
+    for number, row in enumerate(rows, start=1):
+        try:
+            sample_id, text = str(row["id"]), str(row["text"])
+            where = f"{root.name}: {sample_id}"
+            if sample_id in seen:
+                raise ValueError(f"{where}: repeated sample id")
+            seen.add(sample_id)
+            path = (root / str(row["image_path"])).resolve()
+            if not path.is_relative_to(root) or ".." in Path(str(row["image_path"])).parts or not path.is_file():
+                raise ValueError(f"{where}: image {row['image_path']!r} is missing or outside the bundle")
+            with Image.open(path) as im:
+                image = np.array(im)
+            record = {"image": image}
+            if (image.ndim != 2 or image.dtype != np.uint8 or image.shape != (64, row["width"]) or row["height"] != 64
+                    or _record_image_sha256(record) != row["sha256"]):
+                raise ValueError(f"{where}: image does not match its record")
+            if not text.strip() or any(ch not in CHAR_TO_IDX for ch in text):
+                raise ValueError(f"{where}: empty text or characters outside printable ASCII")
+            if not is_ctc_feasible([CHAR_TO_IDX[ch] for ch in text], image.shape[1] // 4):
+                raise ValueError(f"{where}: text is too long for an image {image.shape[1]} px wide")
+            records.append({
+                **record,
+                "id": sample_id,
+                "text": text,
+                "writer_id": str(row["writer_id"]),
+                "writer_id_known": True,
+                "dataset": "bundle",
+                "is_word_crop": False,
+                "width": int(row["width"]),
+                "height": 64,
+                "generator": str(row["generator"]),
+                "is_hard_example": bool(row.get("is_hard_example", False)),
+            })
+        except ValueError:
+            raise
+        except (KeyError, TypeError, OSError) as err:
+            raise ValueError(f"{root.name}: sample {number} is unreadable: {err!r}") from err
     return records
 
 
