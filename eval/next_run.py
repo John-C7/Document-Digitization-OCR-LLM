@@ -52,6 +52,10 @@ class Stopped(Exception):
     """The budget released the GPU."""
 
 
+class EarlyStop(Exception):
+    """The runaway check ended a training; not a crash."""
+
+
 @dataclass
 class Step:
     name: str
@@ -86,7 +90,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     run.add_argument("--finetune-epochs", type=int, default=4)
     run.add_argument("--finetune-steps", type=int, default=500)
     run.add_argument("--smoke-steps", type=int, default=100)
-    run.add_argument("--min-free-gb", type=float, default=10.0)
+    run.add_argument("--min-free-gb", type=float, default=25.0)
     run.add_argument("--dry-run", action="store_true", help="print every command; run and write nothing")
     final = actions.add_parser("final-score", help="score one chosen model on the test sets")
     final.add_argument("--model-dir", type=Path, required=True)
@@ -307,6 +311,7 @@ class Run:
     def __init__(self, options, *, budget, runner, clock, cache, checks):
         self.o, self.budget, self.runner, self.clock, self.cache, self.checks = options, budget, runner, clock, cache, checks
         self.out = options.out
+        self.used_at_start = budget.used
         saved = self.out / "report.json"
         self.report = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else {"arms": {}}
 
@@ -333,7 +338,8 @@ class Run:
         if not self.checks["gpu"]():
             raise Refused("no GPU: choose a GPU runtime")
         if (free := self.checks["free_gb"](self.out)) < o.min_free_gb:
-            raise Refused(f"only {free:.1f} GB free for --out, --min-free-gb is {o.min_free_gb:g}")
+            raise Refused(f"only {free:.1f} GB free for --out, --min-free-gb is {o.min_free_gb:g}: free some space. On Drive, "
+                          "empty the bin: replaced checkpoints can count until it is emptied")
         if not o.base.is_file():
             raise Refused(f"--base {o.base.name} does not exist")
         plan = {"base_sha256": _sha(o.base), "student_epochs": o.student_epochs, "student_steps": o.student_steps,
@@ -356,6 +362,23 @@ class Run:
         self.call(fetch_command("validation"), "fetch")
         if bundles and (leaked := bundles & self.checks["held_hashes"](o.fonts_dir)):
             raise Refused(f"{len(leaked)} bundle images are validation or frozen-set images")
+
+    def available(self) -> float:
+        """Units that may still be spent: under the cap and, if --balance was given, in the account."""
+        if self.o.balance is None:
+            return self.budget.left
+        account = self.o.balance - ablate_v4.RESERVE - (self.budget.used - self.used_at_start)
+        return min(self.budget.left, account)
+
+    def runaway(self, name: str) -> str:
+        """Why the runaway check ends this student's training, or an empty string."""
+        if name not in STUDENTS or not ablate_v4.failing_run(self.out / name):
+            return ""
+        rows = json.loads((self.out / name / "history.json").read_text(encoding="utf-8"))
+        cer = next(r["val_cer"] for r in rows if r["epoch"] == ablate_v4.STOP_EPOCH)
+        return (f"validation CER is {cer:.1%} after epoch {ablate_v4.STOP_EPOCH}, above the limit of {ablate_v4.STOP_CER:.0%}. "
+                "This is not a crash. The limit was set for the full-size reader, and this small student may only be slow "
+                f"to start: look at history.json and logs/{name}.log before judging it")
 
     def finished(self, name: str) -> bool:
         return (self.out / name / "reader.json").is_file()
@@ -390,7 +413,7 @@ class Run:
         return timing
 
     def cost(self, name: str, timing: dict[str, dict]) -> float:
-        if name == "v41" or self.finished(name) or name not in timing:
+        if name == "v41" or self.finished(name) or name not in timing or self.runaway(name):
             return 0.0
         epochs, steps = _length(self.o, name)
         left = max(0, epochs - main_v4.epochs_done(self.out / name))
@@ -437,8 +460,14 @@ class Run:
                 student = best in STUDENTS
             if not self.finished(name):
                 cmd = train_command(o, name, folder, start=start, start_is_student=student and start is not None)
-                check = (lambda: ablate_v4.failing_run(folder)) if name in STUDENTS else None
-                self.call(cmd, name, check)
+                if why := self.runaway(name):  # an earlier session's training
+                    raise EarlyStop(why)
+                try:
+                    self.call(cmd, name, (lambda: self.runaway(name)) if name in STUDENTS else None)
+                except RuntimeError as exc:
+                    if why := self.runaway(name):
+                        raise EarlyStop(why) from exc
+                    raise
             line = self.out / f"{name}-line"
             if not (line / "reader.json").is_file():
                 self.call(export_command(o, folder / "best_htr_v4.pt", line, line=True, student=student), name)
@@ -452,19 +481,24 @@ class Run:
         names = [n for n in names if self.report["arms"].get(n, {}).get("status") != "failed" or n in timing
                  or n == "v41" or self.finished(n)]
         total = sum(self.cost(n, timing) for n in names)
-        print(f"Forecast: {total:.2f} CU to train {', '.join(names)}; {self.budget.left:.2f} CU left of "
-              f"--max-cu {self.o.max_cu:g}", flush=True)
-        if not ablate_v4.fits(total, left=self.budget.left):
-            raise Refused(f"the forecast of {total:.2f} CU does not fit in the {self.budget.left:.2f} CU left of "
-                          f"--max-cu {self.o.max_cu:g}: choose fewer --arms or raise the cap")
+        limit = f"--max-cu {self.o.max_cu:g}" + ("" if self.o.balance is None else f" and the balance {self.o.balance:g}")
+        print(f"Forecast: {total:.2f} CU to train {', '.join(names)}; {self.available():.2f} CU may be spent under {limit}",
+              flush=True)
+        if not ablate_v4.fits(total, left=self.available()):
+            raise Refused(f"the forecast of {total:.2f} CU does not fit in the {self.available():.2f} CU that may be spent "
+                          f"under {limit}: choose fewer --arms or raise the limit")
         for name in names:
-            if not ablate_v4.fits(self.cost(name, timing), left=self.budget.left):
+            if not ablate_v4.fits(self.cost(name, timing), left=self.available()):
                 self.report["arms"][name] = {"status": "not run", "error": "no longer fits in the units left"}
                 self.save()
                 continue
             try:
                 self.arm(name)
                 self.report["arms"][name] = {"status": "done"}
+                self.save()
+            except EarlyStop as exc:
+                print(f"Arm {name} stopped early: {exc}", flush=True)
+                self.report["arms"][name] = {"status": "stopped early", "error": str(exc)}
                 self.save()
             except (RuntimeError, OSError, ValueError, KeyError) as exc:
                 self.fail(name, exc)
@@ -538,11 +572,11 @@ def run(options: argparse.Namespace, *, release: Callable[[], None], runner=None
         if budget.stopped:
             print(f"Refused: {budget.used:.2f} CU are used, the cap --max-cu is {options.max_cu:g}")
             return 2
-        if on_budget:
-            on_budget(budget)
         if runner is None:
             budget.watch()
         job = Run(options, budget=budget, runner=runner, clock=clock, cache=cache or score_reader.CACHE, checks=checks)
+        if on_budget:  # the budget now guards the GPU, so a caller's own timer can go
+            on_budget(budget)
         try:
             job.preflight()
             job.arms()

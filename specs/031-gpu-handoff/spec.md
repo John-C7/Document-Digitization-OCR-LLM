@@ -38,7 +38,8 @@ mirror's test split and drops it unused, as in every v4 run.)
 With the cap already used up, nothing runs. Otherwise a short smoke test of every selected training arm gives
 its timing, and if the forecast of the selected arms does not fit in what is left of `--max-cu`, no arm is
 trained; the message gives both numbers. Before each later arm the forecast is checked again, and an arm that
-no longer fits is reported as not run.
+no longer fits is reported as not run. With `--balance`, the forecast must fit both the cap and that balance
+less the units used since it was read.
 
 ### SC-031-05 A half-finished arm is resumed
 A later session continues an interrupted training from its `last_htr_v4.pt`, skips smoke tests, exports and
@@ -47,7 +48,9 @@ another rate of fine-tuning for the same `--out` are refused.
 
 ### SC-031-06 A failed arm is reported
 A failing command marks its arm `failed` in `report.json`, with the end of the error. Other arms still run,
-the exit code is not zero and the summary names the failed arm.
+the exit code is not zero and the summary names the failed arm. A student ended by the runaway check (validation
+CER too high after the third epoch) is marked `stopped early` instead, with the figure and a note that it may only
+be slow to start; a later session does not train it again.
 
 ### SC-031-07 The GPU is released
 The GPU is released exactly once: after the last arm, after a refusal, after an error, or as soon as the units
@@ -55,7 +58,7 @@ are used up, in which case nothing else is started.
 
 ### SC-031-08 Preflight refuses a run that cannot work
 Before any training: a GPU must be there; the checkpoint must load into the model the commands build; the
-fonts, and for arm 6 both bundles (with their image hashes), must be valid; enough disk space must be free;
+fonts, and for arm 6 both bundles (with their image hashes), must be valid; at least 25 GB must be free for `--out` (the message says to empty the Drive bin);
 and no bundle image may be an image of a validation line or of a frozen real set (compared by exact pixel hash
 only).
 
@@ -71,7 +74,9 @@ joined view). `comparison.json` gives each model's error rates and, on validatio
 change against v4.1. The models are profiled and `pareto.md` is written.
 
 ### SC-031-11 The notebook starts this command
-The notebook calls `next_run.main` with the Colab release function and names no test set.
+The notebook calls `next_run.main` with the Colab release function and names no test set. Its 30-minute fallback
+timer runs until `next_run`'s budget is watching the GPU, and is cancelled then; the time since the first cell
+started is counted in that budget.
 
 ### SC-031-12 The whole chain works on a tiny model
 A tiny random model goes through CTC training, distillation, MWER post-training, a LoRA update and merge,

@@ -7,6 +7,7 @@ import json
 import random
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -192,6 +193,17 @@ def test_SC_031_04_a_used_up_cap_runs_nothing(tmp_path):
     assert fake.commands == [] and fake.released == 1
 
 
+def test_SC_031_04_the_forecast_must_also_fit_the_balance(tmp_path, capsys):
+    _setup(tmp_path)
+    fake = Fake(tmp_path / "cache", step_seconds=1.0)  # about 23 units: inside the cap of 30, not in 10
+    assert _run(tmp_path, fake, "--balance", "10") != 0
+    assert not [c for c in fake.commands if "--output-dir" in c and "--export-only" not in c
+                and "smoke" not in c[c.index("--output-dir") + 1]]
+    assert "balance" in capsys.readouterr().out
+    (tmp_path / "out" / "budget.json").unlink()
+    assert _run(tmp_path, Fake(tmp_path / "cache", step_seconds=1.0), "--balance", "100") == 0
+
+
 def test_SC_031_05_a_half_finished_arm_is_resumed(tmp_path):
     _setup(tmp_path)
     first = Fake(tmp_path / "cache", die_after="student")
@@ -221,6 +233,30 @@ def test_SC_031_06_a_failed_arm_is_reported(tmp_path, capsys):
     assert arms["student"]["status"] == "failed" and "boom" in arms["student"]["error"]
     assert arms["student-kd"]["status"] == "done" and arms["v41"]["status"] == "done"
     assert "failed: student" in capsys.readouterr().out
+
+
+def test_SC_031_06_a_student_stopped_early_says_why(tmp_path, capsys):
+    class SlowStart(Fake):
+        def __call__(self, cmd, log, check=None):
+            super().__call__(cmd, log, check)
+            if "--run-name next-student " in " ".join(cmd) + " " and "smoke" not in str(log):
+                folder = Path(self._value(cmd, "--output-dir"))
+                (folder / "reader.json").unlink()
+                rows = [{"epoch": e, "val_cer": 0.9, "train_seconds": 1.0, "val_seconds": 1.0} for e in (1, 2, 3)]
+                (folder / "history.json").write_text(json.dumps(rows), encoding="utf-8")
+                if check and (reason := check()):
+                    raise RuntimeError(reason)
+
+    _setup(tmp_path)
+    assert _run(tmp_path, SlowStart(tmp_path / "cache")) == 1
+    arms = _report(tmp_path)["arms"]
+    assert arms["student"]["status"] == "stopped early" and arms["student-kd"]["status"] == "done"
+    out = capsys.readouterr().out
+    assert "stopped early: student" in out and "90.0%" in out and "slow" in out
+    again = Fake(tmp_path / "cache")
+    assert _run(tmp_path, again) == 1
+    assert not _trainings(again, tmp_path / "out" / "student")
+    assert _report(tmp_path)["arms"]["student"]["status"] == "stopped early"
 
 
 def test_SC_031_07_the_gpu_is_released_once(tmp_path):
@@ -285,6 +321,14 @@ def test_SC_031_08_the_real_checks_read_files(tmp_path):
         next_run.bundle_hashes(tmp_path)
 
 
+def test_SC_031_08_the_disk_must_hold_the_checkpoints(tmp_path, capsys):
+    _setup(tmp_path)
+    fake = Fake(tmp_path / "cache")
+    assert _run(tmp_path, fake, free_gb=lambda path: 20.0) != 0
+    assert fake.commands == [] and fake.released == 1
+    assert "bin" in capsys.readouterr().out
+
+
 def test_SC_031_09_the_arms_compare_like_with_like(tmp_path):
     options = next_run.parse_args(_argv(tmp_path, arms="all"))
     train = {s.name: s.commands[0][2:] for s in next_run.plan_steps(options) if s.kind == "train"}
@@ -335,6 +379,42 @@ def test_SC_031_11_the_notebook_starts_this_command():
     text = "\n".join(code)
     assert "next_run.main(" in text and "release=release" in text
     assert not any(f"'{name}'" in text or f'"{name}"' in text for name in (*TEST_SETS, "final-score"))
+
+
+def test_SC_031_11_the_budget_takes_over_from_the_fallback_timer(tmp_path, monkeypatch):
+    cells = json.loads((REPO / "notebooks" / "train_htr_next_l4_colab.ipynb").read_text(encoding="utf-8"))["cells"]
+    setup, call = ["".join(c["source"]) for c in cells if c["cell_type"] == "code"]
+    assert "threading.Timer(30 * 60, runtime.unassign)" in setup and "SESSION_START = time.monotonic()" in setup
+    events = []
+    budget = SimpleNamespace(used=0.0, tick=lambda: events.append("saved"))
+
+    def main(argv, *, release, on_budget):
+        assert "cancelled" not in events  # the timer covers everything up to the budget
+        on_budget(budget)
+        assert "cancelled" in events  # and not the run itself
+        on_budget(budget)
+        return 0
+
+    monkeypatch.setitem(sys.modules, "next_run", SimpleNamespace(main=main))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    names = {"sys": sys, "time": SimpleNamespace(monotonic=lambda: 1800.0, sleep=lambda s: None), "REPO_DIR": REPO,
+             "SESSION_START": 0.0, "CU_NOW": 10, "CU_PER_HOUR": 5.0, "MAX_CU": 35, "ARMS": "1",
+             "BASE": "base", "BUNDLES": "bundles", "FONTS_DIR": tmp_path, "OUT_DIR": tmp_path,
+             "fallback": SimpleNamespace(cancel=lambda: events.append("cancelled")),
+             "drive": SimpleNamespace(flush_and_unmount=lambda **k: None),
+             "runtime": SimpleNamespace(unassign=lambda: events.append("released"))}
+    exec(compile(call, "cell", "exec"), names)
+    assert budget.used == pytest.approx(2.5)  # half an hour at 5 units, counted once
+    assert events[-1] == "released"
+
+
+def test_SC_031_11_the_hook_runs_once_the_budget_is_watching(tmp_path, monkeypatch):
+    _setup(tmp_path)
+    events = []
+    monkeypatch.setattr(next_run._Budget, "watch", lambda self, every=20.0: events.append("watch"))
+    assert next_run.main(_argv(tmp_path), release=lambda: events.append("release"), gpu=lambda: False,
+                         free_gb=lambda path: 100.0, on_budget=lambda budget: events.append("hook")) == 2
+    assert events == ["watch", "hook", "release"]
 
 
 def test_SC_031_12_a_tiny_model_goes_through_the_whole_chain(tmp_path, monkeypatch):
