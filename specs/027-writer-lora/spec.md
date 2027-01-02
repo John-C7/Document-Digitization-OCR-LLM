@@ -63,6 +63,9 @@ Use it by setting the existing `HTR_MODELS_DIR` to that folder; no new model-pat
 The base checkpoint is read with `weights_only=True`. One holding anything but tensors and plain values is
 refused; the trainer's own checkpoints load.
 
+### SC-027-11 An encoder variant is refused
+A base checkpoint that records a Spec 025 variant is refused: writer adaptation reads only the default encoder.
+
 ## Limits
 - The near-image hash can match two different lines that look alike, such as one short word written twice.
   Such a run is refused; remove one of the lines.

@@ -39,5 +39,6 @@ The options are v4 options. `--stem-channels` needs four positive numbers and is
 `--mid-stride 2` needs at least three blocks.
 
 ### SC-025-07 The learning gate covers every variant
-The gate trains each variant next to v3, v4 and the control, and fails if any variant does not learn. A gate
+The gate trains each variant next to v3, v4 and the control, and fails if any variant does clearly worse than v3 (the gate's margin), so a pass does not by itself show
+that a variant learned well. A gate
 run is done by hand and needs handwriting fonts.

@@ -113,6 +113,8 @@ def load_base(path: Path, nhead: int) -> tuple[Any, dict]:
     if checkpoint.get("arch") != train_htr.V4_MODEL_ARCHITECTURE:
         raise ValueError(f"only {train_htr.V4_MODEL_ARCHITECTURE} checkpoints can be adapted, "
                          f"not {checkpoint.get('arch')!r}")
+    if checkpoint.get("variant"):  # mid-stride has no weights of its own, so it would load as the default model
+        raise ValueError(f"encoder variants cannot be adapted yet; this checkpoint's variant is {checkpoint['variant']}")
     state = checkpoint.get("ema_state_dict") or checkpoint["model_state_dict"]
     model_cls, _ = train_htr._get_v4_model_classes()
     model = model_cls(
