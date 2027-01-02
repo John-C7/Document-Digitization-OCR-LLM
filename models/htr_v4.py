@@ -7,7 +7,9 @@ Nozaki & Komatsu 2021), in training and in the exported model alike.
 """
 from __future__ import annotations
 
+import bisect
 import copy
+import itertools
 import math
 import random
 from collections.abc import Iterator, Sequence
@@ -438,10 +440,12 @@ class ShareBatchSampler:
     An "epoch" is ``steps`` batches, not a pass over the data. Every dataset is walked through in its own
     shuffled order across epochs, so all its lines are used before any is repeated. Batches hold lines of
     similar width. The order depends only on the seed and the epoch, so a resumed run continues it.
+
+    ``weights`` (Spec 029) changes how often a line is drawn relative to the others of its dataset.
     """
 
     def __init__(self, datasets: Sequence[str], widths: Sequence[float], shares: dict[str, float],
-                 batch_size: int, steps: int, seed: int = 0) -> None:
+                 batch_size: int, steps: int, seed: int = 0, weights: Sequence[float] | None = None) -> None:
         if len(datasets) != len(widths):
             raise ValueError("datasets and widths differ in length")
         if batch_size < 1 or steps < 1:
@@ -455,6 +459,16 @@ class ShareBatchSampler:
         if empty:
             raise ValueError(f"no training lines for {empty}; their share would silently go to the others")
         self.widths = [float(w) for w in widths]
+        self.weights: dict[str, list[float]] = {}  # only datasets whose lines differ in weight
+        if weights is not None:
+            values = [float(w) for w in weights]
+            if len(values) != len(datasets) or not all(math.isfinite(w) and w > 0 for w in values):
+                raise ValueError("weights must be one finite positive number per line")
+            for name, rows in self.groups.items():
+                low = min(values[i] for i in rows)
+                scaled = [values[i] / low for i in rows]  # the lightest line is drawn once per pass
+                if max(scaled) > 1.0:
+                    self.weights[name] = scaled
         self.batch_size, self.steps, self.seed, self.epoch = int(batch_size), int(steps), int(seed), 0
         total = self.batch_size * self.steps
         exact = {name: share * total for name, share in shares.items()}
@@ -472,12 +486,40 @@ class ShareBatchSampler:
     def _draw(self, name: str) -> list[int]:
         rows, need = self.groups[name], self.counts[name]
         start = self.epoch * need
+        if name in self.weights:
+            return self._draw_weighted(name, start, need)
         out: list[int] = []
         while len(out) < need:
             at = start + len(out)
             order = list(rows)
             random.Random(f"{self.seed}|{name}|{at // len(rows)}").shuffle(order)
             out += order[at % len(rows):][: need - len(out)]
+        return out
+
+    def _draw_weighted(self, name: str, start: int, need: int) -> list[int]:
+        """Draws ``start`` to ``start + need`` of a stream of passes, each as long as the summed weight.
+
+        A pass lays the lines end to end, each as long as its weight, and takes one at every whole position.
+        """
+        rows, weights = self.groups[name], self.weights[name]
+        total = math.fsum(weights)
+        number = int(start // total)
+        while start < math.ceil(number * total):
+            number -= 1
+        while start >= math.ceil((number + 1) * total):
+            number += 1
+        out: list[int] = []
+        while len(out) < need:
+            rng = random.Random(f"{self.seed}|{name}|{number}")
+            order = list(range(len(rows)))
+            rng.shuffle(order)
+            ends = list(itertools.accumulate(weights[k] for k in order))
+            first = math.ceil(number * total)
+            drawn = [rows[order[min(bisect.bisect_right(ends, t - number * total), len(rows) - 1)]]
+                     for t in range(first, math.ceil((number + 1) * total))]
+            rng.shuffle(drawn)  # the copies of a heavy line are spread over the pass
+            out += drawn[start + len(out) - first:][: need - len(out)]
+            number += 1
         return out
 
     def __iter__(self) -> Iterator[list[int]]:

@@ -404,6 +404,63 @@ def _import_distill():
     return mod
 
 
+def _import_rl_ctc():
+    try:
+        from models import rl_ctc
+    except ImportError:
+        import rl_ctc
+    return rl_ctc
+
+
+def _load_pseudo(args: argparse.Namespace) -> list[Any]:
+    """The lines of every ``--pseudo-labels`` manifest, after the frozen-set rules of SC-029-06."""
+    if not args.pseudo_labels:
+        return []
+    ds_mod = _import_htr_datasets()
+    known = ds_mod.frozen_manifests(args.frozen_manifest)
+    if args.no_frozen_sets and known:
+        raise ValueError(f"{known[0]} exists, so --no-frozen-sets is refused")
+    if not args.no_frozen_sets and not known:
+        raise ValueError("no frozen-set manifest to check pseudo-labels against; freeze the sets or name them with "
+                         "--frozen-manifest, or pass --no-frozen-sets if there are none")
+    records: list[Any] = []
+    for manifest in args.pseudo_labels:
+        part = ds_mod.load_pseudo_labels(manifest, args.min_agreement, args.frozen_manifest)
+        print(f"Loaded pseudo-labels '{manifest}': train={len(part)}")
+        records.extend(part)
+    if len({r["id"] for r in records}) != len(records):
+        raise ValueError("--pseudo-labels: the same line id appears twice")
+    return records
+
+
+def _sampling_record(args: argparse.Namespace) -> dict[str, Any]:
+    """What the checkpoint says about Spec 029's options; empty when neither is used."""
+    record: dict[str, Any] = {}
+    if args.hard_weight is not None:
+        record["hard_weight"] = args.hard_weight
+    if args.pseudo_labels:
+        record["pseudo_labels_sha256"] = [hashlib.sha256(p.read_bytes()).hexdigest() for p in args.pseudo_labels]
+        record["min_agreement"] = args.min_agreement
+    return record
+
+
+def _checkpoint_paths(args: argparse.Namespace) -> tuple[Path, Path]:
+    """The best and the last checkpoint of a run."""
+    prefix = {V3_MODEL_ARCHITECTURE: "htr_v3", V4_MODEL_ARCHITECTURE: "htr_v4"}.get(args.arch, "htr_v2")
+    return args.output_dir / f"best_{prefix}.pt", args.output_dir / f"last_{prefix}.pt"
+
+
+def _refuse_overwrite(args: argparse.Namespace) -> None:
+    """Post-training may not write over the weights it starts from (SC-026-20)."""
+    if args.init_weights is None:
+        return
+    for path in _checkpoint_paths(args):
+        for written in (path, path.with_name(path.name + ".tmp")):
+            if written.exists() and os.path.samefile(written, args.init_weights):
+                raise ValueError(f"this run would overwrite --init-weights {args.init_weights}; "
+                                 "give another --output-dir")
+
+
 def _check_variant(ckpt: dict[str, Any], model: Any) -> None:
     """Refuse a checkpoint of another Spec 025 variant: with ``--mid-stride`` its weights would load all the same."""
     want, have = ckpt.get("variant", {}), getattr(model, "variant", {})
@@ -1603,6 +1660,49 @@ def export_onnx_and_meta(
     return meta
 
 
+def _check_post_train_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refusals and defaults of --post-train (SC-026-12)."""
+    if args.post_train is None:
+        given = [flag for flag, value in (("--ctc-coef", args.ctc_coef), ("--kl-coef", args.kl_coef),
+                                          ("--nbest", args.nbest), ("--min-differing-share", args.min_differing_share),
+                                          ("--min-differing-after", args.min_differing_after)) if value is not None]
+        if given:
+            parser.error(f"{', '.join(given)}: only with --post-train")
+        return
+    if args.arch not in LINE_ARCHITECTURES:
+        parser.error("--post-train needs a line model")
+    if args.init_weights is None and args.resume is None:
+        parser.error("--post-train needs --init-weights or --resume")
+    if args.teacher_checkpoint is not None or args.export_only:
+        parser.error("--post-train does not go with --teacher-checkpoint or --export-only")
+    args.ctc_coef = 0.2 if args.ctc_coef is None else args.ctc_coef
+    args.kl_coef = 0.05 if args.kl_coef is None else args.kl_coef
+    args.nbest = 8 if args.nbest is None else args.nbest
+    if not (args.ctc_coef >= 0 and args.kl_coef >= 0):
+        parser.error("--ctc-coef and --kl-coef must not be negative")
+    if args.nbest < 2:
+        parser.error("--nbest needs at least 2 readings")
+    if (args.min_differing_share is None) != (args.min_differing_after is None):
+        parser.error("--min-differing-share and --min-differing-after go together")
+
+
+def _check_sampling_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refusals of the sampling weight and pseudo-label flags (SC-029-08)."""
+    if args.hard_weight is not None:
+        if not args.dataset_shares:
+            parser.error("--hard-weight needs --dataset-shares")
+        if not (math.isfinite(args.hard_weight) and args.hard_weight > 0):
+            parser.error("--hard-weight must be a positive number")
+    if not args.pseudo_labels:
+        if args.min_agreement is not None or args.frozen_manifest or args.no_frozen_sets:
+            parser.error("--min-agreement, --frozen-manifest and --no-frozen-sets need --pseudo-labels")
+        return
+    if args.min_agreement is None:
+        parser.error("--pseudo-labels needs --min-agreement")
+    if not args.datasets.strip():
+        parser.error("--pseudo-labels needs --datasets")
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Modern Hybrid CNN+Transformer-CTC or Conformer-CTC HTR model.")
     parser.add_argument(
@@ -1683,6 +1783,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kd-coef", type=float, default=None, help="Weight of the distillation term (default 1.0).")
     parser.add_argument("--teacher-nhead", type=int, default=8, help="Attention heads of the teacher (a checkpoint does not record them).")
     parser.add_argument("--synth-bundle", type=Path, action="append", default=[], help="Synthetic bundle directory to add to the training split (repeatable; share name: bundle).")
+    parser.add_argument("--hard-weight", type=float, default=None, help="Draw a bundle's hard examples this many times as often as other lines of their dataset (Spec 029).")
+    parser.add_argument("--pseudo-labels", type=Path, action="append", default=[], help="Pseudo-label manifest to add to the training split only (repeatable; share name: pseudo).")
+    parser.add_argument("--min-agreement", type=float, default=None, help="Lowest agreement of a pseudo-label that is used (required with --pseudo-labels).")
+    parser.add_argument("--frozen-manifest", type=Path, action="append", default=[], help="Frozen-set manifest whose lines pseudo-labels may not contain, besides eval/data/real/ (repeatable).")
+    parser.add_argument("--no-frozen-sets", action="store_true", help="There is no frozen real set to check pseudo-labels against.")
+    parser.add_argument("--post-train", choices=("mwer", "scst"), default=None, help="Fine-tune the --init-weights model towards the error rate over N-best lists or samples (Spec 026).")
+    parser.add_argument("--ctc-coef", type=float, default=None, help="--post-train: weight of the CTC term (default 0.2).")
+    parser.add_argument("--kl-coef", type=float, default=None, help="--post-train: weight of the KL term to the start model (default 0.05).")
+    parser.add_argument("--nbest", type=int, default=None, help="--post-train: readings per line (default 8).")
+    parser.add_argument("--min-differing-share", type=float, default=None, help="--post-train: stop when fewer lines than this have readings with different risks.")
+    parser.add_argument("--min-differing-after", type=int, default=None, help="--post-train: lines to see before --min-differing-share is applied.")
     parser.add_argument("--dry-run", action="store_true", help="Check the data path with one forward and backward pass; no training, nothing written.")
     args = parser.parse_args(argv)
     if args.dry_run and args.export_only:
@@ -1718,6 +1829,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if not is_v4 and args.export_line_mode:
         parser.error("--export-line-mode is an option of the v4 model")
     args.v4_data = args.v4_data or is_v4
+    _check_post_train_args(parser, args)
+    _check_sampling_args(parser, args)
     if bool(args.dataset_shares) != (args.steps_per_epoch > 0):
         parser.error("--dataset-shares and --steps-per-epoch go together")
     if args.v4_data and args.arch not in LINE_ARCHITECTURES:
@@ -1839,11 +1952,12 @@ def _load_multi_datasets(
     seed: int = 42,
     v4: bool = False,
     synthetic_cache: Path | None = None,
+    discarded: list[Any] | None = None,
 ):
     """Load multiple datasets (and optional synthetic samples) lazily via `htr_datasets.py`.
 
     For v4, labels are joined the way they are written, only half A of IAM validation is used for
-    validation, and no test line is returned.
+    validation, and no test line is returned. The rows v4 leaves out go into ``discarded``, if given.
     """
     ds_mod = _import_htr_datasets()
     names = [n.strip().lower() for n in dataset_names if n.strip()]
@@ -1870,7 +1984,11 @@ def _load_multi_datasets(
             tr, va, te = loader(seed=seed)
         tr_l, va_l, te_l = list(tr), list(va), list(te)
         if v4:
-            va_l, te_l = (ds_mod.iam_validation_a(va_l) if name == "iam" else []), []
+            used = ds_mod.iam_validation_a(va_l) if name == "iam" else []
+            if discarded is not None:
+                ids = {r["id"] for r in used}
+                discarded.extend([r for r in va_l if r["id"] not in ids] + te_l)
+            va_l, te_l = used, []
             tr_l, va_l = ([{**r, "text": ds_mod.join_label(r["text"])} for r in part] for part in (tr_l, va_l))
         counts[name] = len(tr_l)
         print(f"Loaded dataset '{name}': train={len(tr_l)}, val={len(va_l)}, test={len(te_l)}")
@@ -1947,6 +2065,18 @@ def _ctc_batch_loss(model: Any, batch: Any, criterion: Any, device: Any, *, aux_
         if kd_log is not None:
             kd_log.append(float(kd.detach()))
         loss = loss + float(kd_coef) * kd
+    return loss
+
+
+def _post_batch_loss(post: Any, model: Any, batch: Any, device: Any, *, use_amp: bool, amp_dtype: Any) -> Any:
+    """The post-training loss of one batch (Spec 026), in place of ``_ctc_batch_loss``."""
+    import torch
+
+    images, _, input_lengths, _, texts, key_padding_mask = _unpack_batch(batch)
+    texts = ["".join(c for c in text if c in CHAR_TO_IDX) for text in texts]  # as encode_text does for CTC
+    kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        loss, _ = post.loss(model, images.to(device, non_blocking=True), input_lengths.to(device), kpm, texts)
     return loss
 
 
@@ -2104,6 +2234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if args.synth_bundle:  # recorded in reader.json, so a bundle-trained model says so
         dataset_label += f"+bundle:{','.join(folder.name for folder in args.synth_bundle)}"
+    if args.pseudo_labels:  # the count only: the folder names of real pages do not go into reader.json
+        dataset_label += f"+pseudo:{len(args.pseudo_labels)}"
 
     if args.export_only:
         if not args.resume or not args.resume.is_file():
@@ -2130,7 +2262,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Exported ONNX and metadata to {args.output_dir}: {meta}")
         return 0
 
+    if args.post_train:  # a missing file must not silently start from random weights
+        for flag, path in (("--init-weights", args.init_weights), ("--resume", args.resume)):
+            if path is not None and not path.is_file():
+                raise FileNotFoundError(f"--post-train: {flag} {path} does not exist")
+        _refuse_overwrite(args)
+    sampling = _sampling_record(args)
     bundle_records = _load_synth_bundles(args.synth_bundle)
+    pseudo_records = _load_pseudo(args)
+    discarded: list[Any] = []  # loaded rows that are not used, for the pseudo-label check
     if args.dry_run and bundle_records and not args.datasets.strip():
         train_raw, val_raw, test_raw = [], [], []  # check the bundles alone, without fetching anything
         data_source = "multi"
@@ -2144,6 +2284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             v4=args.v4_data,
             synthetic_cache=None if args.dry_run else args.synthetic_cache,  # a dry run writes nothing
+            discarded=discarded if pseudo_records else None,
         )
         data_source = "multi"
     elif args.dataset == "huggingface":
@@ -2154,11 +2295,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_raw, val_raw, test_raw = writer_disjoint_split(all_samples, val_ratio=0.1, test_ratio=0.1, seed=args.seed)
         data_source = "iam_local"
 
+    if pseudo_records:  # before the cap: a row that is cut off is held out all the same
+        ds_mod = _import_htr_datasets()
+        held = ds_mod.pixel_digests([*val_raw, *test_raw, *discarded])
+        if leaked := [r["id"] for r in pseudo_records if ds_mod.pixel_digests([r]) & held]:
+            raise ValueError(f"pseudo-labels with the image of a validation or test line, e.g. {leaked[:3]}")
     train_raw = _cap_samples(train_raw, args.max_samples)
     val_raw = _cap_samples(val_raw, args.max_samples)
     test_raw = _cap_samples(test_raw, args.max_samples)
     if bundle_records:  # only then: list() would load a lazy Hugging Face split into memory
         train_raw = list(train_raw) + bundle_records  # after the cap, and never into validation or test
+    if pseudo_records:
+        train_raw = list(train_raw) + pseudo_records  # also after the cap, and only here
 
     if is_line or args.datasets.strip():
         train_raw = _filter_ctc_feasible(train_raw, data_source, target_height)
@@ -2202,9 +2350,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         widths = [_estimate_record_width(rec, data_source, target_height) for rec in train_raw]
         if args.dataset_shares:
             v4_mod = _import_htr_v4()
+            weights = None
+            if args.hard_weight is not None:
+                hard = [bool(isinstance(rec, dict) and rec.get("is_hard_example")) for rec in train_raw]
+                if not any(hard):
+                    raise ValueError("--hard-weight: no training line is marked as a hard example")
+                weights = [args.hard_weight if h else 1.0 for h in hard]
             train_sampler = v4_mod.ShareBatchSampler(
                 [str(rec.get("dataset", "")) for rec in train_raw], widths, v4_mod.parse_shares(args.dataset_shares),
-                batch_size=args.batch_size, steps=args.steps_per_epoch, seed=args.seed,
+                batch_size=args.batch_size, steps=args.steps_per_epoch, seed=args.seed, weights=weights,
             )
             print(f"Lines per epoch: {train_sampler.counts} in {len(train_sampler)} batches")
         else:
@@ -2244,6 +2398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.init_weights and args.init_weights.is_file():
         init_ckpt = _torch_load_checkpoint(args.init_weights, map_location=device)
+        if args.post_train:
+            _check_variant(init_ckpt, model)
         init_state = init_ckpt.get("ema_state_dict", init_ckpt.get("model_state_dict", init_ckpt))
         model.load_state_dict(init_state)
         print(f"Loaded initial weights (without optimizer/scheduler) from {args.init_weights}")
@@ -2257,6 +2413,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         distil_record = {"teacher_sha256": hashlib.sha256(args.teacher_checkpoint.read_bytes()).hexdigest(),
                          "kd_coef": args.kd_coef}
 
+    post = None
+    if args.post_train:  # built now: the model holds the start weights (a resume replaces them from its file)
+        post = _import_rl_ctc().PostTrainer(
+            model, sorted(CHAR_TO_IDX, key=CHAR_TO_IDX.__getitem__), mode=args.post_train, ctc_coef=args.ctc_coef,
+            kl_coef=args.kl_coef, nbest_k=args.nbest, seed=args.seed,
+        )
+        print(f"Post-training ({args.post_train}): the CTC term covers the main output only, "
+              "so the InterCTC weight does not apply")
+
     if args.dry_run:
         train_ds.epoch = 0
         checked = 0
@@ -2265,10 +2430,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 train_ds[index]  # the same resize, augmentation and label encoding that training uses
                 checked += 1
         model.train()
-        loss = _ctc_batch_loss(
-            model, next(iter(train_loader)), nn.CTCLoss(blank=0, zero_infinity=False), device,
-            aux_weight=args.interctc_weight, return_aux=is_line, use_amp=use_amp, amp_dtype=amp_dtype, **distil,
-        )
+        if post is not None:
+            post.prepare(model)
+            loss = _post_batch_loss(post, model, next(iter(train_loader)), device, use_amp=use_amp, amp_dtype=amp_dtype)
+        else:
+            loss = _ctc_batch_loss(
+                model, next(iter(train_loader)), nn.CTCLoss(blank=0, zero_infinity=False), device,
+                aux_weight=args.interctc_weight, return_aux=is_line, use_amp=use_amp, amp_dtype=amp_dtype, **distil,
+            )
         loss.backward()
         grads = [p.grad for p in model.parameters() if p.grad is not None]
         if not grads or not torch.isfinite(loss) or not all(torch.isfinite(g).all() for g in grads):
@@ -2311,14 +2480,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     best_wer = float("inf")
     bad_epochs = 0
     history: list[dict[str, float]] = []
-    ckpt_prefix = {V3_MODEL_ARCHITECTURE: "htr_v3", V4_MODEL_ARCHITECTURE: "htr_v4"}.get(args.arch, "htr_v2")
-    ckpt_path = args.output_dir / f"best_{ckpt_prefix}.pt"
-    last_ckpt_path = args.output_dir / f"last_{ckpt_prefix}.pt"
+    ckpt_path, last_ckpt_path = _checkpoint_paths(args)
 
     if args.resume and args.resume.is_file():
         ckpt = _torch_load_checkpoint(args.resume, map_location=device)
         _check_variant(ckpt, model)
+        if post is None and "post_train" in ckpt:
+            raise ValueError(f"{args.resume} is a post-training run; resume it with --post-train")
+        if post is not None and "post_train" not in ckpt:
+            raise ValueError(f"{args.resume} has no post-training state; start one from it with --init-weights")
+        if ckpt.get("sampling", {}) != sampling:
+            print(f"Warning: sampling settings differ from the resumed run: {ckpt.get('sampling', {})} there, "
+                  f"{sampling} here")
         model.load_state_dict(ckpt["model_state_dict"])
+        if post is not None:
+            post.load_state_dict(ckpt["post_train"])
         ema.shadow.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
         if "ema_step" in ckpt:
             ema._step = int(ckpt["ema_step"])
@@ -2342,6 +2518,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         _, teacher_cer, _ = _evaluate(distil["teacher"], val_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype)
         print(f"Teacher on validation: CER={teacher_cer:.4f}")
 
+    def checkpoint_state(epoch: int) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "epoch": epoch,
+            "arch": arch_name,
+            "version": arch_version,
+            "target_height": target_height,
+            "run_name": args.run_name,
+            "model_state_dict": model.state_dict(),
+            "ema_state_dict": ema.shadow.state_dict(),
+            "ema_step": ema._step,
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "best_cer": best_cer,
+            "best_wer": best_wer,
+            "bad_epochs": bad_epochs,
+            "history": history,
+        }
+        if getattr(model, "variant", {}):
+            state["variant"] = model.variant
+        if distil_record:
+            state["distill"] = distil_record
+        if post is not None:
+            state["post_train"] = post.state_dict()
+        if sampling:
+            state["sampling"] = sampling
+        return state
+
+    if post is not None and not (args.resume and args.resume.is_file()):  # the score an epoch has to beat
+        if not len(val_ds):
+            raise ValueError("--post-train needs validation lines to score the start weights")
+        _, best_cer, best_wer = _evaluate(ema.shadow, val_loader, criterion, device, use_amp=use_amp,
+                                          amp_dtype=amp_dtype)
+        print(f"Start weights on validation: CER={best_cer:.4f} | WER={best_wer:.4f}")
+        _save_checkpoint(checkpoint_state(-1), ckpt_path)
+
     # A run resumed after it had already stopped early goes straight to calibration and export.
     epochs = range(start_epoch, args.epochs) if bad_epochs < args.patience else range(0)
     for epoch in epochs:
@@ -2352,15 +2564,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             train_sampler.set_epoch(epoch)
         train_ds.epoch = epoch  # workers start anew every epoch and copy it
         active_model.train()
+        if post is not None:
+            post.prepare(active_model)
+            seen_before = (post.lines, post.differing)
         optimizer.zero_grad(set_to_none=True)
         train_loss = 0.0
         n_batches = 0
         kd_log: list[float] = []
         for step, batch in enumerate(train_loader, start=1):
-            loss = _ctc_batch_loss(
-                active_model, batch, criterion, device, aux_weight=args.interctc_weight, return_aux=is_line,
-                use_amp=use_amp, amp_dtype=amp_dtype, **distil, kd_log=kd_log,
-            )
+            if post is not None:
+                loss = _post_batch_loss(post, active_model, batch, device, use_amp=use_amp, amp_dtype=amp_dtype)
+                if args.min_differing_share is not None and post.should_stop(args.min_differing_share,
+                                                                             args.min_differing_after):
+                    print(f"Stopping: {post.differing_share:.3f} of {post.lines} lines had readings with different "
+                          f"risks, below --min-differing-share {args.min_differing_share}")
+                    return 3
+            else:
+                loss = _ctc_batch_loss(
+                    active_model, batch, criterion, device, aux_weight=args.interctc_weight, return_aux=is_line,
+                    use_amp=use_amp, amp_dtype=amp_dtype, **distil, kd_log=kd_log,
+                )
             scaled_loss = loss / float(args.grad_accum)
             scaler.scale(scaled_loss).backward()
             train_loss += float(loss.item())
@@ -2402,6 +2625,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if kd_log:
             row["kd_loss"] = sum(kd_log) / len(kd_log)
+        if post is not None:
+            lines = post.lines - seen_before[0]
+            row["differing_share"] = (post.differing - seen_before[1]) / max(1, lines)
+            print(f"Post-training: {row['differing_share']:.3f} of {lines} lines with different risks")
         history.append(row)
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
@@ -2410,27 +2637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             best_cer, best_wer, bad_epochs = val_cer, val_wer, 0
         else:
             bad_epochs += 1
-        state = {
-            "epoch": epoch,
-            "arch": arch_name,
-            "version": arch_version,
-            "target_height": target_height,
-            "run_name": args.run_name,
-            "model_state_dict": model.state_dict(),
-            "ema_state_dict": ema.shadow.state_dict(),
-            "ema_step": ema._step,
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "scaler_state_dict": scaler.state_dict(),
-            "best_cer": best_cer,
-            "best_wer": best_wer,
-            "bad_epochs": bad_epochs,
-            "history": history,
-        }
-        if getattr(model, "variant", {}):
-            state["variant"] = model.variant
-        if distil_record:
-            state["distill"] = distil_record
+        state = checkpoint_state(epoch)
         # Best first: if the run dies between the two, `last` still holds the previous epoch and the
         # epoch is repeated. The other way round, `last` would claim a best score no file has.
         if improved:

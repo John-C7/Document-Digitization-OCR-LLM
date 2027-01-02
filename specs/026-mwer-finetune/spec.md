@@ -1,8 +1,8 @@
 # Spec 026: MWER fine-tuning of the CTC line reader
 
 Fine-tune a trained line model towards the scored metric: take an N-best list of readings of each line, and
-lower the expected error over it. `models/rl_ctc.py` holds the losses and the per-run state; it has no
-trainer of its own. Blank is class 0 and class `i` is `chars[i - 1]`, as in `models/train_htr.py`. No accuracy
+lower the expected error over it. `models/rl_ctc.py` holds the losses and the per-run state;
+`models/train_htr.py` runs them with `--post-train`. Blank is class 0 and class `i` is `chars[i - 1]`, as in `models/train_htr.py`. No accuracy
 gain is claimed: that needs a trained checkpoint, data and a GPU, against a CTC-only control of equal steps.
 
 ### SC-026-01 The N-best list is ranked label sequences
@@ -55,13 +55,49 @@ Loading state saved with other settings is refused.
 exact probability and uses the greedy reading's risk as the baseline. Averaged over many samples its gradient
 approaches the gradient of the expected risk.
 
-## Trainer hook (not in this spec)
+## Trainer hook
 
-`models/train_htr.py` is not changed here. The hook will need:
-- flags `--post-train mwer|scst`, `--ctc-coef 0.2`, `--kl-coef 0.05`, `--nbest 8`, refused without
-  `--init-weights` or `--resume`, and for models that are not line models;
-- a `PostTrainer` built after the start weights are loaded, and `prepare(model)` after every `model.train()`;
-- `PostTrainer.loss(model, images, input_lengths, key_padding_mask, texts)` in place of `_ctc_batch_loss`;
-  its CTC term covers the main output only, so the auxiliary outputs of `--interctc-weight` are not in it;
-- `state_dict()` saved in the checkpoint under one key and loaded on `--resume`;
-- the differing share printed per epoch and a stop flag using `should_stop`.
+`models/train_htr.py --post-train mwer|scst` replaces the training loss with the one above. It is off by
+default, and a run without it is unchanged.
+
+### SC-026-12 The flags are checked
+`--ctc-coef` (default 0.2), `--kl-coef` (0.05), `--nbest` (8, at least 2), `--min-differing-share` and
+`--min-differing-after` need `--post-train`. `--post-train` needs `--init-weights` or `--resume` naming an
+existing file, a line model, and no `--teacher-checkpoint` or `--export-only`.
+
+### SC-026-13 Post-training starts from the given weights
+The frozen start model is the one given by `--init-weights`. Every epoch runs with dropout, DropPath and
+SpecAugment off, and the batch loss is `PostTrainer.loss`. Its CTC term covers the main output only, so
+`--interctc-weight` does not apply. The checkpoint holds the run's state under `post_train`.
+
+### SC-026-14 A resumed trainer run continues the same run
+`--resume` of a post-training checkpoint ends with the same weights as the uninterrupted run, and does not
+need `--init-weights`.
+
+### SC-026-15 A mismatched resume is refused
+Refused: `--post-train` with a checkpoint that has no `post_train` state, that state without `--post-train`,
+and other settings (mode, coefficients, N-best size) than the saved ones.
+
+### SC-026-16 The differing share is printed, and can stop the run
+Each epoch prints the share of lines whose readings had different risks and records it in `history.json`.
+With `--min-differing-share S --min-differing-after N` the run stops with a non-zero exit code as soon as `N`
+lines have been seen and the share so far is below `S`; the unfinished epoch is not saved. Both flags go
+together, and neither has a default.
+
+### SC-026-17 A dry run uses the post-training loss
+`--dry-run` with `--post-train` checks one `PostTrainer.loss` step and writes nothing.
+
+### SC-026-18 The references are the labels CTC learns
+Characters outside the model's set are dropped from the post-training references, as the CTC labels drop them.
+
+### SC-026-19 The start weights are the initial best
+Before the first epoch of a run that is not resumed, the start weights are scored on validation, the score is
+printed, and they are saved as the best checkpoint. An epoch replaces it only with a lower CER. Without
+validation lines the run stops.
+
+### SC-026-20 The start file is not overwritten
+A run whose output folder would write over the `--init-weights` file is refused.
+
+### SC-026-21 Start weights of another variant are refused
+`--init-weights` of another Spec 025 variant than the command line builds is refused. Without `--post-train`
+loading is as before.
