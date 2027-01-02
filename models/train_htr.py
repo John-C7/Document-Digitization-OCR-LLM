@@ -26,6 +26,7 @@ import os
 import pickle
 import random
 import re
+import sys
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -393,6 +394,21 @@ def _import_htr_v4():
     except ImportError:
         import htr_v4 as mod
     return mod
+
+
+def _import_distill():
+    try:
+        from models import distill_ctc as mod
+    except ImportError:
+        import distill_ctc as mod
+    return mod
+
+
+def _check_variant(ckpt: dict[str, Any], model: Any) -> None:
+    """Refuse a checkpoint of another Spec 025 variant: with ``--mid-stride`` its weights would load all the same."""
+    want, have = ckpt.get("variant", {}), getattr(model, "variant", {})
+    if want != have:
+        raise ValueError(f"the checkpoint's variant is {want or 'the default'}, the command line builds {have or 'the default'}")
 
 
 def _fallback_min_ctc_steps(text: str) -> int:
@@ -1455,6 +1471,9 @@ def export_onnx_and_meta(
 
     core_cpu = copy.deepcopy(getattr(model, "_orig_mod", model)).cpu().eval()
     output_dir.mkdir(parents=True, exist_ok=True)
+    variant = getattr(core_cpu, "variant", {})
+    if variant.get("stem") == "slim":
+        core_cpu = _import_htr_v4().fuse_for_export(core_cpu)
 
     masked = architecture == V4_MODEL_ARCHITECTURE
     v4_data = v4_data or masked
@@ -1565,6 +1584,8 @@ def export_onnx_and_meta(
     }
     if masked:
         meta["input_mode"] = input_mode
+    if variant:
+        meta["variant"] = variant
     if temperature is not None:
         meta["temperature"] = float(max(0.5, min(3.0, temperature)))
     if granularity is not None:
@@ -1655,7 +1676,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--steps-per-epoch", type=int, default=0, help="Batches per epoch with --dataset-shares.")
     parser.add_argument("--v4-data", action="store_true", help="Train another line model on v4's data: joined labels, v4 synthetic text, validation half A, no test lines. Always on for v4.")
     parser.add_argument("--no-self-condition", action="store_true", help="v4 without feeding intermediate predictions back (ablation).")
-    parser.add_argument("--stem", choices=("resnet", "convnext"), default="resnet", help="v4 image stem.")
+    parser.add_argument("--stem", choices=("resnet", "convnext", "slim"), default="resnet", help="v4 image stem (slim: Spec 025).")
+    parser.add_argument("--stem-channels", type=str, default=None, help="v4 resnet or slim stem channels, e.g. 16,48,80,128 (default 32,64,96,128).")
+    parser.add_argument("--mid-stride", type=int, choices=(1, 2), default=1, help="v4: run all blocks but the first and last at half rate (Spec 025).")
+    parser.add_argument("--teacher-checkpoint", type=Path, default=None, help="v4 only: distil from this v4 checkpoint, frame by frame (Spec 028).")
+    parser.add_argument("--kd-coef", type=float, default=None, help="Weight of the distillation term (default 1.0).")
+    parser.add_argument("--teacher-nhead", type=int, default=8, help="Attention heads of the teacher (a checkpoint does not record them).")
     parser.add_argument("--synth-bundle", type=Path, action="append", default=[], help="Synthetic bundle directory to add to the training split (repeatable; share name: bundle).")
     parser.add_argument("--dry-run", action="store_true", help="Check the data path with one forward and backward pass; no training, nothing written.")
     args = parser.parse_args(argv)
@@ -1669,6 +1695,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.interctc_weight = _import_htr_v4().V4_AUX_WEIGHT if is_v4 and not args.no_self_condition else 0.3
     if not is_v4 and (args.no_self_condition or args.stem != "resnet"):
         parser.error("--no-self-condition and --stem are options of the v4 model")
+    if not is_v4 and (args.stem_channels is not None or args.mid_stride != 1):
+        parser.error("--stem-channels and --mid-stride are options of the v4 model")
+    if args.stem_channels is not None:
+        parts = [p.strip() for p in args.stem_channels.split(",")]
+        if len(parts) != 4 or not all(p.isdigit() and int(p) > 0 for p in parts):
+            parser.error("--stem-channels needs four positive numbers")
+        if args.stem == "convnext":
+            parser.error("the convnext stem has fixed channels")
+        args.stem_channels = tuple(int(p) for p in parts)
+    if args.mid_stride == 2 and args.num_layers < 3:
+        parser.error("--mid-stride 2 needs at least three layers")
+    if args.teacher_checkpoint is None:
+        if args.kd_coef is not None:
+            parser.error("--kd-coef needs --teacher-checkpoint")
+    else:
+        if not is_v4 or args.export_only:
+            parser.error("--teacher-checkpoint is an option of v4 training")
+        args.kd_coef = 1.0 if args.kd_coef is None else args.kd_coef
+        if not args.kd_coef >= 0:
+            parser.error("--kd-coef must not be negative")
     if not is_v4 and args.export_line_mode:
         parser.error("--export-line-mode is an option of the v4 model")
     args.v4_data = args.v4_data or is_v4
@@ -1871,8 +1917,12 @@ def _load_synth_bundles(folders: Sequence[Path]) -> list[Any]:
 
 
 def _ctc_batch_loss(model: Any, batch: Any, criterion: Any, device: Any, *, aux_weight: float, return_aux: bool,
-                    use_amp: bool, amp_dtype: Any) -> Any:
-    """The training loss of one batch: CTC on the output, plus the weighted intermediate outputs."""
+                    use_amp: bool, amp_dtype: Any, teacher: Any = None, kd_coef: float = 0.0,
+                    kd_log: list[float] | None = None) -> Any:
+    """The training loss of one batch: CTC on the output, plus the weighted intermediate outputs.
+
+    With a ``teacher`` also the weighted distillation term (Spec 028), whose value goes into ``kd_log``.
+    """
     import torch
 
     images, targets, input_lengths, target_lengths, _, key_padding_mask = _unpack_batch(batch)
@@ -1890,6 +1940,13 @@ def _ctc_batch_loss(model: Any, batch: Any, criterion: Any, device: Any, *, aux_
             loss = loss + float(aux_weight) * criterion(
                 aux_logits.float().log_softmax(dim=-1), targets, input_lengths, target_lengths
             )
+    if teacher is not None:
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            teacher_logits = _forward_model(teacher, images, key_padding_mask=kpm)
+        kd = _import_distill().frame_kd_loss(logits, teacher_logits, ~kpm)
+        if kd_log is not None:
+            kd_log.append(float(kd.detach()))
+        loss = loss + float(kd_coef) * kd
     return loss
 
 
@@ -1970,6 +2027,8 @@ def _build_model_from_args(args: argparse.Namespace, target_height: int) -> tupl
             drop_path=args.drop_path,
             self_condition=not args.no_self_condition,
             stem=args.stem,
+            stem_channels=args.stem_channels,
+            mid_stride=args.mid_stride,
         )
         return model, V4_MODEL_ARCHITECTURE, _import_htr_v4().V4_VERSION
 
@@ -2050,6 +2109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.resume or not args.resume.is_file():
             raise FileNotFoundError("--export-only requires a valid --resume checkpoint path")
         ckpt = _torch_load_checkpoint(args.resume, map_location=device)
+        _check_variant(ckpt, model)
         model.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
         export_temp = ckpt.get("temperature")
         meta = export_onnx_and_meta(
@@ -2188,6 +2248,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.load_state_dict(init_state)
         print(f"Loaded initial weights (without optimizer/scheduler) from {args.init_weights}")
 
+    distil: dict[str, Any] = {}
+    distil_record: dict[str, Any] = {}
+    if args.teacher_checkpoint is not None:
+        teacher = _import_distill().load_teacher(args.teacher_checkpoint, sys.modules[__name__],
+                                                 nhead=args.teacher_nhead, device=device)
+        distil = {"teacher": teacher, "kd_coef": args.kd_coef}
+        distil_record = {"teacher_sha256": hashlib.sha256(args.teacher_checkpoint.read_bytes()).hexdigest(),
+                         "kd_coef": args.kd_coef}
+
     if args.dry_run:
         train_ds.epoch = 0
         checked = 0
@@ -2198,7 +2267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.train()
         loss = _ctc_batch_loss(
             model, next(iter(train_loader)), nn.CTCLoss(blank=0, zero_infinity=False), device,
-            aux_weight=args.interctc_weight, return_aux=is_line, use_amp=use_amp, amp_dtype=amp_dtype,
+            aux_weight=args.interctc_weight, return_aux=is_line, use_amp=use_amp, amp_dtype=amp_dtype, **distil,
         )
         loss.backward()
         grads = [p.grad for p in model.parameters() if p.grad is not None]
@@ -2248,6 +2317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.resume and args.resume.is_file():
         ckpt = _torch_load_checkpoint(args.resume, map_location=device)
+        _check_variant(ckpt, model)
         model.load_state_dict(ckpt["model_state_dict"])
         ema.shadow.load_state_dict(ckpt.get("ema_state_dict", ckpt["model_state_dict"]))
         if "ema_step" in ckpt:
@@ -2268,6 +2338,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         history = list(ckpt.get("history", []))
         print(f"Resumed from {args.resume} at epoch {start_epoch} (best_cer={best_cer:.4f})")
 
+    if distil:  # a teacher built with the wrong number of heads shows here
+        _, teacher_cer, _ = _evaluate(distil["teacher"], val_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype)
+        print(f"Teacher on validation: CER={teacher_cer:.4f}")
+
     # A run resumed after it had already stopped early goes straight to calibration and export.
     epochs = range(start_epoch, args.epochs) if bad_epochs < args.patience else range(0)
     for epoch in epochs:
@@ -2281,10 +2355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         optimizer.zero_grad(set_to_none=True)
         train_loss = 0.0
         n_batches = 0
+        kd_log: list[float] = []
         for step, batch in enumerate(train_loader, start=1):
             loss = _ctc_batch_loss(
                 active_model, batch, criterion, device, aux_weight=args.interctc_weight, return_aux=is_line,
-                use_amp=use_amp, amp_dtype=amp_dtype,
+                use_amp=use_amp, amp_dtype=amp_dtype, **distil, kd_log=kd_log,
             )
             scaled_loss = loss / float(args.grad_accum)
             scaler.scale(scaled_loss).backward()
@@ -2325,6 +2400,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "train_seconds": round(train_seconds, 2),
             "val_seconds": round(elapsed - train_seconds, 2),
         }
+        if kd_log:
+            row["kd_loss"] = sum(kd_log) / len(kd_log)
         history.append(row)
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
@@ -2350,6 +2427,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "bad_epochs": bad_epochs,
             "history": history,
         }
+        if getattr(model, "variant", {}):
+            state["variant"] = model.variant
+        if distil_record:
+            state["distill"] = distil_record
         # Best first: if the run dies between the two, `last` still holds the previous epoch and the
         # epoch is repeated. The other way round, `last` would claim a best score no file has.
         if improved:
