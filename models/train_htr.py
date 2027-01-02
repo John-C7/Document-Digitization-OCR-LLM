@@ -1448,6 +1448,7 @@ def export_onnx_and_meta(
     temperature: float | None = None,
     granularity: str | None = None,
     v4_data: bool = False,
+    line_mode: bool = False,
 ) -> dict[str, Any]:
     """Export FP32 ONNX (+ optional INT8 dynamic quantization) and HTRPipeline `reader.json`."""
     import torch
@@ -1457,6 +1458,10 @@ def export_onnx_and_meta(
 
     masked = architecture == V4_MODEL_ARCHITECTURE
     v4_data = v4_data or masked
+    if line_mode:
+        if not masked:
+            raise ValueError("line mode is an export of the v4 model")
+        core_cpu = _import_htr_v4().to_line_mode(core_cpu)
     if architecture in LINE_ARCHITECTURES:
         _, onnx_cls = _get_v4_model_classes() if masked else _get_v3_model_classes()
         wrapped = onnx_cls(core_cpu, temperature=1.0 if temperature is None else float(temperature)).eval()
@@ -1467,13 +1472,14 @@ def export_onnx_and_meta(
     onnx_path = output_dir / "reader.onnx"
 
     def example(shape: tuple[int, ...]) -> tuple[Any, ...]:
-        """Random input; a masked model also gets a mask whose last line is a quarter padding."""
+        """Random input; a masked model also gets a mask whose last line is a quarter padding (none in line mode)."""
         x = torch.randn(*shape, dtype=torch.float32)
         if not masked:
             return (x,)
         steps = shape[3] // 4
         mask = torch.zeros(shape[0], steps, dtype=torch.bool)
-        mask[-1, steps - steps // 4:] = True
+        if not line_mode:
+            mask[-1, steps - steps // 4:] = True
         return x, mask
 
     input_names = ["input", "key_padding_mask"] if masked else ["input"]
@@ -1493,10 +1499,18 @@ def export_onnx_and_meta(
 
     torch.onnx.export(
         wrapped,
-        example((2 if masked else 1, 1, int(target_height), 256)),
+        example((2 if masked and not line_mode else 1, 1, int(target_height), 256)),
         str(onnx_path),
         **onnx_export_kwargs,
     )
+
+    input_mode = "single_line" if line_mode else "masked_batch"
+    if line_mode:  # stored in the file itself, so run_model can refuse a batch; quantization keeps it
+        import onnx
+
+        proto = onnx.load(str(onnx_path))
+        onnx.helper.set_model_props(proto, {"input_mode": input_mode})
+        onnx.save(proto, str(onnx_path))
 
     # Verify ONNX Runtime parity across multiple dynamic batch sizes and line widths.
     max_diff: float | None = None
@@ -1510,7 +1524,7 @@ def export_onnx_and_meta(
 
     if ort_mod is not None:
         h = int(target_height)
-        test_shapes = [(1, 1, h, 256), (1, 1, h, 512), (2, 1, h, 384)]
+        test_shapes = [(1, 1, h, 256), (1, 1, h, 512), (1 if line_mode else 2, 1, h, 384)]
         sess = ort_mod.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
         max_diff = 0.0
         for shape in test_shapes:
@@ -1549,6 +1563,8 @@ def export_onnx_and_meta(
         "case_aware": True,
         "dataset": dataset_name,
     }
+    if masked:
+        meta["input_mode"] = input_mode
     if temperature is not None:
         meta["temperature"] = float(max(0.5, min(3.0, temperature)))
     if granularity is not None:
@@ -1631,6 +1647,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile() when supported.")
     parser.add_argument("--calibrate-temp", action="store_true", help="Calibrate softmax temperature on val set before export.")
     parser.add_argument("--quantize", action="store_true", help="Also export INT8 quantized ONNX.")
+    parser.add_argument("--export-line-mode", action="store_true", help="v4 only: export a reader that takes one line at a time, with native GroupNorm (Spec 022).")
     parser.add_argument("--init-weights", type=Path, default=None, help="Load model/EMA weights only (no optimizer/scheduler).")
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint .pt path to resume.")
     parser.add_argument("--export-only", action="store_true", help="Only export checkpoint to ONNX.")
@@ -1652,6 +1669,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.interctc_weight = _import_htr_v4().V4_AUX_WEIGHT if is_v4 and not args.no_self_condition else 0.3
     if not is_v4 and (args.no_self_condition or args.stem != "resnet"):
         parser.error("--no-self-condition and --stem are options of the v4 model")
+    if not is_v4 and args.export_line_mode:
+        parser.error("--export-line-mode is an option of the v4 model")
     args.v4_data = args.v4_data or is_v4
     if bool(args.dataset_shares) != (args.steps_per_epoch > 0):
         parser.error("--dataset-shares and --steps-per-epoch go together")
@@ -2046,6 +2065,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             temperature=export_temp,
             granularity="line" if is_line else None,
             v4_data=args.v4_data,
+            line_mode=args.export_line_mode,
         )
         print(f"Exported ONNX and metadata to {args.output_dir}: {meta}")
         return 0
@@ -2375,6 +2395,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         temperature=calibrated_temp,
         granularity="line" if is_line else None,
         v4_data=args.v4_data,
+        line_mode=args.export_line_mode,
     )
     if args.run_name:
         meta["run_name"] = args.run_name

@@ -7,6 +7,7 @@ Nozaki & Komatsu 2021), in training and in the exported model alike.
 """
 from __future__ import annotations
 
+import copy
 import math
 import random
 from collections.abc import Iterator, Sequence
@@ -209,6 +210,7 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
 
         takes_padding_mask = True
         has_aux_output = True
+        line_mode = False  # set by to_line_mode
 
         def __init__(self, num_classes: int, d_model: int = 320, nhead: int = 8, num_layers: int = 6,
                      dim_feedforward: int = 1280, conv_kernel_size: int = 15, dropout: float = 0.15,
@@ -250,6 +252,9 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
             valid = keep.unsqueeze(2)
             seq = self.spec_aug(self.proj(feat.reshape(b, c * h, t).permute(0, 2, 1))) * valid
 
+            if self.line_mode:
+                padding = None  # nothing to hide from attention in a single line, and masking costs time
+
             aux: list[torch.Tensor] = []
             for i, block in enumerate(self.blocks, start=1):
                 seq = block(seq, valid, padding)
@@ -274,6 +279,37 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
             return torch.softmax(self.core(x, key_padding_mask) / self.temperature, dim=-1)
 
     return MaskedConformerHTR, MaskedConformerForONNX
+
+
+# --- line mode (Spec 022) ---------------------------------------------------------------------------
+
+
+def to_line_mode(model: Any) -> Any:
+    """A copy of a v4 model whose stem uses ``nn.GroupNorm``, for reading one line without padding.
+
+    The copy also gives attention no padding mask. The weights are the same. A padded batch must not go through the copy: the norm would see the padding.
+    """
+    import torch.nn as nn
+
+    class LineGroupNorm(nn.GroupNorm):
+        def forward(self, x, valid=None):  # the blocks still pass a mask, which a single line does not need
+            return super().forward(x.float())
+
+    def replace(module: Any) -> None:
+        for name, child in module.named_children():
+            if type(child).__name__ != "MaskedGroupNorm2d":
+                replace(child)
+                continue
+            norm = LineGroupNorm(child.groups, child.weight.numel(), eps=child.eps)
+            norm.to(child.weight.device, child.weight.dtype).train(child.training)
+            norm.weight.data.copy_(child.weight.detach().flatten())
+            norm.bias.data.copy_(child.bias.detach().flatten())
+            setattr(module, name, norm)
+
+    line = copy.deepcopy(model)
+    replace(line)
+    line.line_mode = True
+    return line
 
 
 # --- dataset shares ---------------------------------------------------------------------------------

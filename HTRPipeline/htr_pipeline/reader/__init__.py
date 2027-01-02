@@ -28,6 +28,7 @@ __all__ = [
     'ctc_prefix_beam_search',
     'ctc_prefix_beam_search_top_k',
     'ctc_single_word_beam_search',
+    'is_single_line',
     'model_sha256',
     'read',
     'run_model',
@@ -303,12 +304,24 @@ def transform(img: np.ndarray, target_height: int = 48) -> np.ndarray:
 
 
 
+def is_single_line(session) -> bool:
+    """True for a line-mode export, whose file says it reads one unpadded line at a time."""
+    get_meta = getattr(session, 'get_modelmeta', None)
+    return callable(get_meta) and get_meta().custom_metadata_map.get('input_mode') == 'single_line'
+
+
 def run_model(session, batch: np.ndarray, padding_mask: Optional[np.ndarray] = None) -> np.ndarray:
     """CTC output (T, B, C) for a (B, 1, H, W) batch, for models with and without a padding mask input.
 
     ``padding_mask`` is (B, W // 4), True on padding. Without it the whole width is taken as valid. A model
-    that has no mask input cannot ignore padding, so giving it one with padding is an error.
+    that has no mask input cannot ignore padding, so giving it one with padding is an error. A line-mode model
+    takes one line and no padding.
     """
+    if is_single_line(session):
+        if batch.shape[0] != 1:
+            raise ValueError(f'this reader model takes one line at a time, not {batch.shape[0]}')
+        if padding_mask is not None and padding_mask.any():
+            raise ValueError('this reader model cannot ignore padding')
     get_inputs = getattr(session, 'get_inputs', None)
     names = [i.name for i in get_inputs()] if callable(get_inputs) else ['input']
     feed = {'input': batch}

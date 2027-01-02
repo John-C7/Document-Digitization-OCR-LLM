@@ -870,6 +870,12 @@ class CRNNEngine(Engine):
             arr = self._call_transform(crop).astype(np.float32)
             by_shape.setdefault(arr.shape, []).append((idx, line, arr))
 
+        if callable(getattr(self._session, "get_modelmeta", None)):  # an ONNX Runtime session
+            from htr_pipeline.reader import is_single_line
+
+            if is_single_line(self._session):  # a line-mode export takes no batches (SC-022-03)
+                eff_batch = 1
+
         chunks: list[list[tuple[int, Line, np.ndarray]]] = []
         for shape in sorted(by_shape):
             same_shape = by_shape[shape]
