@@ -151,3 +151,53 @@ def test_SC_026_17_a_dry_run_uses_the_post_training_loss(tmp_path, data, start, 
     monkeypatch.setattr(train_htr, "_ctc_batch_loss", lambda *a, **k: pytest.fail("the CTC loss was used"))
     assert _run(tmp_path / "dry", "--post-train", "mwer", "--init-weights", start, "--dry-run") == 0
     assert not (tmp_path / "dry").exists()
+
+
+def test_SC_026_18_references_drop_the_characters_ctc_drops(tmp_path, data, start, monkeypatch):
+    def load(*a, **k):
+        train = _records("train", 4)
+        for i, rec in enumerate(train):
+            rec["text"] = "\u20ac" if i == 0 else f"line \u20ac{i}"
+        return train, _records("validation", 12), []
+
+    monkeypatch.setattr(htr_datasets, "load_iam_hf", load)
+    seen = []
+    original = rl_ctc.PostTrainer.loss
+
+    def spy(self, model, images, lengths, mask, texts):
+        seen.extend(texts)
+        return original(self, model, images, lengths, mask, texts)
+
+    monkeypatch.setattr(rl_ctc.PostTrainer, "loss", spy)
+    monkeypatch.setattr(train_htr, "_import_rl_ctc", lambda: rl_ctc)
+    assert _run(tmp_path / "o", "--post-train", "mwer", "--init-weights", start) == 0
+    assert seen and all("\u20ac" not in t for t in seen) and any(t.startswith("line ") for t in seen)
+
+
+@pytest.mark.parametrize("cers, best_epoch", [((0.2, 0.5), -1), ((0.5, 0.2), 0)])
+def test_SC_026_19_the_start_weights_are_the_initial_best(tmp_path, data, start, monkeypatch, capsys, cers,
+                                                          best_epoch):
+    scores = iter(cers)
+    monkeypatch.setattr(train_htr, "_evaluate", lambda *a, **k: (1.0, next(scores), 1.0))
+    _run(tmp_path / "o", "--post-train", "mwer", "--init-weights", start, "--lr", "0.01")
+    assert f"Start weights on validation: CER={cers[0]:.4f}" in capsys.readouterr().out
+    best = train_htr._torch_load_checkpoint(tmp_path / "o" / "best_htr_v4.pt", "cpu")
+    assert best["epoch"] == best_epoch and best["best_cer"] == min(cers) and _last(tmp_path / "o")["best_cer"] == min(cers)
+    weights = torch.load(start, weights_only=True)["model_state_dict"]
+    kept = all(torch.equal(best["model_state_dict"][k], v) for k, v in weights.items())
+    assert kept == (best_epoch == -1)
+
+
+@pytest.mark.parametrize("name", ["best_htr_v4.pt", "last_htr_v4.pt"])
+def test_SC_026_20_the_init_weights_file_is_not_overwritten(tmp_path, data, start, name):
+    out = tmp_path / "o"
+    out.mkdir()
+    shutil.copy(start, out / name)
+    with pytest.raises(ValueError, match="overwrite"):
+        _run(out, "--post-train", "mwer", "--init-weights", out / name)
+    assert (out / name).read_bytes() == start.read_bytes()
+
+
+def test_SC_026_21_start_weights_of_another_variant_are_refused(tmp_path, data, start):
+    with pytest.raises(ValueError, match="variant"):
+        _run(tmp_path / "o", "--post-train", "mwer", "--init-weights", start, "--mid-stride", "2")

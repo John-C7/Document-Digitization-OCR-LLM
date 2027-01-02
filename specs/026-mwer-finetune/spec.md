@@ -86,3 +86,18 @@ together, and neither has a default.
 
 ### SC-026-17 A dry run uses the post-training loss
 `--dry-run` with `--post-train` checks one `PostTrainer.loss` step and writes nothing.
+
+### SC-026-18 The references are the labels CTC learns
+Characters outside the model's set are dropped from the post-training references, as the CTC labels drop them.
+
+### SC-026-19 The start weights are the initial best
+Before the first epoch of a run that is not resumed, the start weights are scored on validation, the score is
+printed, and they are saved as the best checkpoint. An epoch replaces it only with a lower CER. Without
+validation lines the run stops.
+
+### SC-026-20 The start file is not overwritten
+A run whose output folder would write over the `--init-weights` file is refused.
+
+### SC-026-21 Start weights of another variant are refused
+`--init-weights` of another Spec 025 variant than the command line builds is refused. Without `--post-train`
+loading is as before.

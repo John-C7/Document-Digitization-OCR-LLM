@@ -444,6 +444,23 @@ def _sampling_record(args: argparse.Namespace) -> dict[str, Any]:
     return record
 
 
+def _checkpoint_paths(args: argparse.Namespace) -> tuple[Path, Path]:
+    """The best and the last checkpoint of a run."""
+    prefix = {V3_MODEL_ARCHITECTURE: "htr_v3", V4_MODEL_ARCHITECTURE: "htr_v4"}.get(args.arch, "htr_v2")
+    return args.output_dir / f"best_{prefix}.pt", args.output_dir / f"last_{prefix}.pt"
+
+
+def _refuse_overwrite(args: argparse.Namespace) -> None:
+    """Post-training may not write over the weights it starts from (SC-026-20)."""
+    if args.init_weights is None:
+        return
+    for path in _checkpoint_paths(args):
+        for written in (path, path.with_name(path.name + ".tmp")):
+            if written.exists() and os.path.samefile(written, args.init_weights):
+                raise ValueError(f"this run would overwrite --init-weights {args.init_weights}; "
+                                 "give another --output-dir")
+
+
 def _check_variant(ckpt: dict[str, Any], model: Any) -> None:
     """Refuse a checkpoint of another Spec 025 variant: with ``--mid-stride`` its weights would load all the same."""
     want, have = ckpt.get("variant", {}), getattr(model, "variant", {})
@@ -1935,11 +1952,12 @@ def _load_multi_datasets(
     seed: int = 42,
     v4: bool = False,
     synthetic_cache: Path | None = None,
+    discarded: list[Any] | None = None,
 ):
     """Load multiple datasets (and optional synthetic samples) lazily via `htr_datasets.py`.
 
     For v4, labels are joined the way they are written, only half A of IAM validation is used for
-    validation, and no test line is returned.
+    validation, and no test line is returned. The rows v4 leaves out go into ``discarded``, if given.
     """
     ds_mod = _import_htr_datasets()
     names = [n.strip().lower() for n in dataset_names if n.strip()]
@@ -1966,7 +1984,11 @@ def _load_multi_datasets(
             tr, va, te = loader(seed=seed)
         tr_l, va_l, te_l = list(tr), list(va), list(te)
         if v4:
-            va_l, te_l = (ds_mod.iam_validation_a(va_l) if name == "iam" else []), []
+            used = ds_mod.iam_validation_a(va_l) if name == "iam" else []
+            if discarded is not None:
+                ids = {r["id"] for r in used}
+                discarded.extend([r for r in va_l if r["id"] not in ids] + te_l)
+            va_l, te_l = used, []
             tr_l, va_l = ([{**r, "text": ds_mod.join_label(r["text"])} for r in part] for part in (tr_l, va_l))
         counts[name] = len(tr_l)
         print(f"Loaded dataset '{name}': train={len(tr_l)}, val={len(va_l)}, test={len(te_l)}")
@@ -2051,6 +2073,7 @@ def _post_batch_loss(post: Any, model: Any, batch: Any, device: Any, *, use_amp:
     import torch
 
     images, _, input_lengths, _, texts, key_padding_mask = _unpack_batch(batch)
+    texts = ["".join(c for c in text if c in CHAR_TO_IDX) for text in texts]  # as encode_text does for CTC
     kpm = key_padding_mask.to(device, non_blocking=True) if key_padding_mask is not None else None
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
         loss, _ = post.loss(model, images.to(device, non_blocking=True), input_lengths.to(device), kpm, texts)
@@ -2243,9 +2266,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         for flag, path in (("--init-weights", args.init_weights), ("--resume", args.resume)):
             if path is not None and not path.is_file():
                 raise FileNotFoundError(f"--post-train: {flag} {path} does not exist")
+        _refuse_overwrite(args)
     sampling = _sampling_record(args)
     bundle_records = _load_synth_bundles(args.synth_bundle)
     pseudo_records = _load_pseudo(args)
+    discarded: list[Any] = []  # loaded rows that are not used, for the pseudo-label check
     if args.dry_run and bundle_records and not args.datasets.strip():
         train_raw, val_raw, test_raw = [], [], []  # check the bundles alone, without fetching anything
         data_source = "multi"
@@ -2259,6 +2284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             v4=args.v4_data,
             synthetic_cache=None if args.dry_run else args.synthetic_cache,  # a dry run writes nothing
+            discarded=discarded if pseudo_records else None,
         )
         data_source = "multi"
     elif args.dataset == "huggingface":
@@ -2269,16 +2295,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_raw, val_raw, test_raw = writer_disjoint_split(all_samples, val_ratio=0.1, test_ratio=0.1, seed=args.seed)
         data_source = "iam_local"
 
+    if pseudo_records:  # before the cap: a row that is cut off is held out all the same
+        ds_mod = _import_htr_datasets()
+        held = ds_mod.pixel_digests([*val_raw, *test_raw, *discarded])
+        if leaked := [r["id"] for r in pseudo_records if ds_mod.pixel_digests([r]) & held]:
+            raise ValueError(f"pseudo-labels with the image of a validation or test line, e.g. {leaked[:3]}")
     train_raw = _cap_samples(train_raw, args.max_samples)
     val_raw = _cap_samples(val_raw, args.max_samples)
     test_raw = _cap_samples(test_raw, args.max_samples)
     if bundle_records:  # only then: list() would load a lazy Hugging Face split into memory
         train_raw = list(train_raw) + bundle_records  # after the cap, and never into validation or test
     if pseudo_records:
-        ds_mod = _import_htr_datasets()
-        held = ds_mod.pixel_digests(val_raw) | ds_mod.pixel_digests(test_raw)
-        if leaked := [r["id"] for r in pseudo_records if ds_mod.pixel_digests([r]) & held]:
-            raise ValueError(f"pseudo-labels with the image of a validation or test line, e.g. {leaked[:3]}")
         train_raw = list(train_raw) + pseudo_records  # also after the cap, and only here
 
     if is_line or args.datasets.strip():
@@ -2371,6 +2398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.init_weights and args.init_weights.is_file():
         init_ckpt = _torch_load_checkpoint(args.init_weights, map_location=device)
+        if args.post_train:
+            _check_variant(init_ckpt, model)
         init_state = init_ckpt.get("ema_state_dict", init_ckpt.get("model_state_dict", init_ckpt))
         model.load_state_dict(init_state)
         print(f"Loaded initial weights (without optimizer/scheduler) from {args.init_weights}")
@@ -2451,9 +2480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     best_wer = float("inf")
     bad_epochs = 0
     history: list[dict[str, float]] = []
-    ckpt_prefix = {V3_MODEL_ARCHITECTURE: "htr_v3", V4_MODEL_ARCHITECTURE: "htr_v4"}.get(args.arch, "htr_v2")
-    ckpt_path = args.output_dir / f"best_{ckpt_prefix}.pt"
-    last_ckpt_path = args.output_dir / f"last_{ckpt_prefix}.pt"
+    ckpt_path, last_ckpt_path = _checkpoint_paths(args)
 
     if args.resume and args.resume.is_file():
         ckpt = _torch_load_checkpoint(args.resume, map_location=device)
@@ -2490,6 +2517,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     if distil:  # a teacher built with the wrong number of heads shows here
         _, teacher_cer, _ = _evaluate(distil["teacher"], val_loader, criterion, device, use_amp=use_amp, amp_dtype=amp_dtype)
         print(f"Teacher on validation: CER={teacher_cer:.4f}")
+
+    def checkpoint_state(epoch: int) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "epoch": epoch,
+            "arch": arch_name,
+            "version": arch_version,
+            "target_height": target_height,
+            "run_name": args.run_name,
+            "model_state_dict": model.state_dict(),
+            "ema_state_dict": ema.shadow.state_dict(),
+            "ema_step": ema._step,
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "best_cer": best_cer,
+            "best_wer": best_wer,
+            "bad_epochs": bad_epochs,
+            "history": history,
+        }
+        if getattr(model, "variant", {}):
+            state["variant"] = model.variant
+        if distil_record:
+            state["distill"] = distil_record
+        if post is not None:
+            state["post_train"] = post.state_dict()
+        if sampling:
+            state["sampling"] = sampling
+        return state
+
+    if post is not None and not (args.resume and args.resume.is_file()):  # the score an epoch has to beat
+        if not len(val_ds):
+            raise ValueError("--post-train needs validation lines to score the start weights")
+        _, best_cer, best_wer = _evaluate(ema.shadow, val_loader, criterion, device, use_amp=use_amp,
+                                          amp_dtype=amp_dtype)
+        print(f"Start weights on validation: CER={best_cer:.4f} | WER={best_wer:.4f}")
+        _save_checkpoint(checkpoint_state(-1), ckpt_path)
 
     # A run resumed after it had already stopped early goes straight to calibration and export.
     epochs = range(start_epoch, args.epochs) if bad_epochs < args.patience else range(0)
@@ -2574,31 +2637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             best_cer, best_wer, bad_epochs = val_cer, val_wer, 0
         else:
             bad_epochs += 1
-        state = {
-            "epoch": epoch,
-            "arch": arch_name,
-            "version": arch_version,
-            "target_height": target_height,
-            "run_name": args.run_name,
-            "model_state_dict": model.state_dict(),
-            "ema_state_dict": ema.shadow.state_dict(),
-            "ema_step": ema._step,
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "scaler_state_dict": scaler.state_dict(),
-            "best_cer": best_cer,
-            "best_wer": best_wer,
-            "bad_epochs": bad_epochs,
-            "history": history,
-        }
-        if getattr(model, "variant", {}):
-            state["variant"] = model.variant
-        if distil_record:
-            state["distill"] = distil_record
-        if post is not None:
-            state["post_train"] = post.state_dict()
-        if sampling:
-            state["sampling"] = sampling
+        state = checkpoint_state(epoch)
         # Best first: if the run dies between the two, `last` still holds the previous epoch and the
         # epoch is repeated. The other way round, `last` would claim a best score no file has.
         if improved:

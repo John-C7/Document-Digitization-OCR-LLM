@@ -272,3 +272,22 @@ def test_SC_029_10_the_hard_weight_needs_hard_examples(tmp_path, data, monkeypat
     assert seen == [[1.0] * 4 + [3.0, 1.0, 1.0]]
     saved = train_htr._torch_load_checkpoint(tmp_path / "hard" / "last_htr_v4.pt", "cpu")["sampling"]
     assert saved["hard_weight"] == 3.0
+
+
+def _half_a(record):
+    return bool(htr_datasets.iam_validation_a([record]))
+
+
+@pytest.mark.parametrize("held", ["validation half B", "test", "capped validation"])
+def test_SC_029_07_rows_the_run_does_not_use_are_checked_too(tmp_path, data, monkeypatch, held):
+    validation, test = _records("validation", 40), [
+        {**r, "id": f"iam_test_{i:06d}", "image": _image(f"test row {i}", 200 + i)}
+        for i, r in enumerate(_records("test", 2))]
+    monkeypatch.setattr(htr_datasets, "load_iam_hf", lambda *a, **k: (_records("train", 4), validation, test))
+    half_a = [r for r in validation if _half_a(r)]
+    row = {"validation half B": next(r for r in validation if not _half_a(r)),
+           "test": test[1], "capped validation": half_a[-1]}[held]
+    extra = ["--max-samples", "2"] if held == "capped validation" else []
+    leaked = _manifest(tmp_path / "leak", [("copy", row["image"], {})])
+    with pytest.raises(ValueError, match="validation or test"):
+        _run(tmp_path / "out", *_pseudo_flags(leaked), *extra)

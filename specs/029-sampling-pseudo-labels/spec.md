@@ -43,9 +43,12 @@ others. With none to check, the trainer stops unless `--no-frozen-sets` says the
 refused when one exists.
 
 ### SC-029-07 Pseudo-labels are only ever trained on
-They join the training split only, after `--max-samples`. A pseudo-label whose pixels equal a validation or
-test image of the run stops it. Held-out splits the run does not load, such as IAM test for v4, cannot be
-checked this way: do not make pseudo-labels from them.
+They join the training split only, after `--max-samples`. A pseudo-label whose pixels equal those of a held row
+stops the run. Held rows are every validation and test row of the datasets in `--datasets`: those the run
+uses, those `--max-samples` cuts off, and for v4 those it loads and discards (IAM validation half B, IAM test,
+and the validation and test rows of the other datasets). The comparison is of exact grayscale pixels, so a
+re-saved copy passes. Datasets not in `--datasets` are not loaded and so not checked: do not make pseudo-labels
+from their held-out rows.
 
 ## Trainer
 
