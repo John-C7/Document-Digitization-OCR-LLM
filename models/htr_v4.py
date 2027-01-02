@@ -17,7 +17,8 @@ V4_ARCHITECTURE = "masked_conformer_ctc"
 V4_VERSION = "4.1"  # 4.0 had a per-pixel LayerNorm in the ResNet stem and did not learn
 V4_TARGET_HEIGHT = 64
 V4_AUX_WEIGHT = 0.2  # for each of the two self-conditioning outputs
-STEMS = ("resnet", "convnext")
+STEMS = ("resnet", "convnext", "slim")
+STEM_CHANNELS = (32, 64, 96, 128)  # first convolution, then the three blocks
 STRIDE = 4
 
 
@@ -66,29 +67,59 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
             centred = (x - group_mean(x * valid)) * valid
             return (centred / torch.sqrt(group_mean(centred * centred) + self.eps) * self.weight + self.bias) * valid
 
+    class MaskedBatchNorm2d(nn.Module):
+        """Batch norm of (B, C, H, W) whose statistics come from valid columns only (Spec 025).
+
+        It reads each position with the same numbers after training, so ``fuse_for_export`` can fold it into the
+        convolution before it.
+        """
+
+        def __init__(self, channels: int, eps: float = 1e-5, momentum: float = 0.1) -> None:
+            super().__init__()
+            self.eps, self.momentum = eps, momentum
+            self.weight = nn.Parameter(torch.ones(channels))
+            self.bias = nn.Parameter(torch.zeros(channels))
+            self.register_buffer("running_mean", torch.zeros(channels))
+            self.register_buffer("running_var", torch.ones(channels))
+
+        def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+            x, valid = x.float(), valid.float()
+            if self.training:
+                count = (valid.sum() * x.shape[2]).clamp(min=2.0)
+                mean = (x * valid).sum(dim=(0, 2, 3)) / count
+                var = (((x - mean.view(1, -1, 1, 1)) * valid) ** 2).sum(dim=(0, 2, 3)) / count
+                with torch.no_grad():
+                    self.running_mean.lerp_(mean.detach(), self.momentum)
+                    self.running_var.lerp_(var.detach() * count / (count - 1), self.momentum)
+            else:
+                mean, var = self.running_mean, self.running_var
+            scale = self.weight / torch.sqrt(var + self.eps)
+            return ((x - mean.view(1, -1, 1, 1)) * scale.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)) * valid
+
     class MaskedSE(nn.Module):
         """Squeeze-and-excitation averaged over valid pixels."""
 
-        def __init__(self, channels: int, reduction: int = 8) -> None:
+        def __init__(self, channels: int, reduction: int = 8, act: type = nn.GELU) -> None:
             super().__init__()
             hidden = max(8, channels // reduction)
-            self.fc = nn.Sequential(nn.Linear(channels, hidden), nn.GELU(), nn.Linear(hidden, channels), nn.Sigmoid())
+            self.fc = nn.Sequential(nn.Linear(channels, hidden), act(), nn.Linear(hidden, channels), nn.Sigmoid())
 
         def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
             mean = (x * valid).mean(dim=2).sum(dim=2) / valid.sum(dim=(1, 2, 3)).clamp(min=1.0).unsqueeze(1)
             return x * self.fc(mean).unsqueeze(2).unsqueeze(3)
 
     class MaskedResBlock(nn.Module):
-        def __init__(self, in_ch: int, out_ch: int, dropout2d: float) -> None:
+        def __init__(self, in_ch: int, out_ch: int, dropout2d: float, slim: bool = False) -> None:
             super().__init__()
+            norm, act = (MaskedBatchNorm2d, nn.ReLU) if slim else (MaskedGroupNorm2d, nn.GELU)
             self.conv1 = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
-            self.norm1 = MaskedGroupNorm2d(out_ch)
+            self.norm1 = norm(out_ch)
             self.conv2 = nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False)
-            self.norm2 = MaskedGroupNorm2d(out_ch)
-            self.se = MaskedSE(out_ch)
+            self.norm2 = norm(out_ch)
+            self.se = MaskedSE(out_ch, act=act)
             self.skip = nn.Conv2d(in_ch, out_ch, 1, bias=False)
-            self.norm_skip = MaskedGroupNorm2d(out_ch)
-            self.act = nn.GELU()
+            self.norm_skip = norm(out_ch)
+            self.act = act()
             self.drop = nn.Dropout2d(dropout2d)
 
         def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -98,15 +129,15 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
             return self.act(out + self.norm_skip(self.skip(x), valid)) * valid
 
     class MaskedStem(nn.Module):
-        """(B, 1, 64, W) to (B, 128, 4, W / 4)."""
+        """(B, 1, 64, W) to (B, channels[3], 4, W / 4). ``slim`` is ReLU and a foldable batch norm."""
 
-        def __init__(self, dropout2d: float) -> None:
+        def __init__(self, dropout2d: float, channels: tuple[int, ...] = STEM_CHANNELS, slim: bool = False) -> None:
             super().__init__()
-            self.conv = nn.Conv2d(1, 32, 3, padding=1, bias=False)
-            self.norm = MaskedGroupNorm2d(32)
-            self.act = nn.GELU()
+            self.conv = nn.Conv2d(1, channels[0], 3, padding=1, bias=False)
+            self.norm = (MaskedBatchNorm2d if slim else MaskedGroupNorm2d)(channels[0])
+            self.act = nn.ReLU() if slim else nn.GELU()
             self.blocks = nn.ModuleList(
-                [MaskedResBlock(a, b, dropout2d) for a, b in ((32, 64), (64, 96), (96, 128))]
+                [MaskedResBlock(a, b, dropout2d, slim) for a, b in zip(channels[:-1], channels[1:])]
             )
             self.pool = nn.MaxPool2d((2, 2))
             self.pool_height = nn.MaxPool2d((2, 1))
@@ -214,16 +245,38 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
 
         def __init__(self, num_classes: int, d_model: int = 320, nhead: int = 8, num_layers: int = 6,
                      dim_feedforward: int = 1280, conv_kernel_size: int = 15, dropout: float = 0.15,
-                     drop_path: float = 0.15, max_seq_len: int = 2048, self_condition: bool = True, stem: str = "resnet") -> None:
+                     drop_path: float = 0.15, max_seq_len: int = 2048, self_condition: bool = True, stem: str = "resnet",
+                     stem_channels: Sequence[int] | None = None, mid_stride: int = 1) -> None:
             """``self_condition=False`` keeps one auxiliary CTC output in the middle, as v3 has, and feeds nothing back."""
             super().__init__()
             if stem not in STEMS:
                 raise ValueError(f"stem must be one of {STEMS}, got {stem!r}")
+            channels = STEM_CHANNELS if stem_channels is None else tuple(int(c) for c in stem_channels)
+            if len(channels) != 4 or min(channels) < 1:
+                raise ValueError(f"stem_channels must be four positive numbers, got {channels}")
+            if stem == "convnext" and channels != STEM_CHANNELS:
+                raise ValueError("the convnext stem has fixed channels")
+            if mid_stride not in (1, 2):
+                raise ValueError(f"mid_stride must be 1 or 2, got {mid_stride}")
+            if mid_stride == 2 and num_layers < 3:
+                raise ValueError("mid_stride=2 needs at least three blocks: the first and the last run at full rate")
+            self.mid_stride = mid_stride
+            # the Spec 025 options this model differs in; empty for the model of Spec 014
+            self.variant: dict[str, Any] = {}
+            if stem == "slim":
+                self.variant["stem"] = stem
+            if channels != STEM_CHANNELS:
+                self.variant["stem_channels"] = list(channels)
+            if mid_stride != 1:
+                self.variant["mid_stride"] = mid_stride
             # after layers 2 and 4 of 6, or after layer 3 without self-conditioning
             after = (num_layers // 3, 2 * num_layers // 3) if self_condition else (num_layers // 2,)
             self.aux_after = tuple(sorted({n for n in after if 0 < n < num_layers}))
-            self.stem = (MaskedStem if stem == "resnet" else MaskedConvNeXtStem)(dropout * 0.5)
-            self.proj = nn.Sequential(nn.Linear(128 * 4, d_model), nn.LayerNorm(d_model))
+            if stem == "convnext":
+                self.stem = MaskedConvNeXtStem(dropout * 0.5)
+            else:
+                self.stem = MaskedStem(dropout * 0.5, channels, stem == "slim")
+            self.proj = nn.Sequential(nn.Linear(channels[3] * 4, d_model), nn.LayerNorm(d_model))
             self.spec_aug = spec_augment()
             self.blocks = nn.ModuleList([
                 MaskedConformerBlock(d_model, nhead, dim_feedforward, conv_kernel_size, dropout,
@@ -232,6 +285,18 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
             ])
             self.head = nn.Linear(d_model, num_classes)
             self.condition = nn.Linear(num_classes, d_model) if self_condition else None
+
+        @staticmethod
+        def _halve(seq: torch.Tensor, valid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            """Means of neighbouring steps of (B, T, D), valid steps only, and the (B, ceil(T / 2), 1) valid mask."""
+            steps = (seq.shape[1] + 1) // 2
+
+            def pairs(values: torch.Tensor) -> torch.Tensor:
+                values = nn.functional.pad(values, (0, 0, 0, 1))  # so that an odd last step has a partner
+                return values[:, 0::2][:, :steps] + values[:, 1::2][:, :steps]
+
+            count = pairs(valid)
+            return pairs(seq * valid) / count.clamp(min=1.0), (count > 0).to(seq.dtype)
 
         def set_onnx_export_mode(self, enabled: bool) -> None:
             for block in self.blocks:
@@ -256,11 +321,21 @@ def build_v4_model_classes(v3_classes: tuple[Any, ...]) -> tuple[Any, Any]:
                 padding = None  # nothing to hide from attention in a single line, and masking costs time
 
             aux: list[torch.Tensor] = []
+            full_valid, full_padding, full_seq = valid, padding, None
             for i, block in enumerate(self.blocks, start=1):
+                if self.mid_stride == 2 and i == 2:
+                    full_seq = seq
+                    seq, valid = self._halve(seq, valid)
+                    padding = None if padding is None else valid.squeeze(2) == 0
+                if full_seq is not None and i == len(self.blocks):
+                    seq = full_seq + torch.repeat_interleave(seq, 2, dim=1)[:, : full_seq.shape[1]]
+                    valid, padding, full_seq = full_valid, full_padding, None
+                    seq = seq * valid
                 seq = block(seq, valid, padding)
                 if i in self.aux_after:
                     logits = self.head(seq)
-                    aux.append(logits.permute(1, 0, 2))
+                    full_rate = logits if full_seq is None else torch.repeat_interleave(logits, 2, dim=1)[:, : full_seq.shape[1]]
+                    aux.append(full_rate.permute(1, 0, 2))
                     if self.condition is not None:
                         seq = seq + self.condition(torch.softmax(logits, dim=-1)) * valid
             out = self.head(seq).permute(1, 0, 2)
@@ -310,6 +385,35 @@ def to_line_mode(model: Any) -> Any:
     replace(line)
     line.line_mode = True
     return line
+
+
+def fuse_for_export(model: Any) -> Any:
+    """A copy of a v4 model with every masked batch norm folded into the convolution before it (Spec 025).
+
+    The copy is for export: it reads as the source does after training, and a model without batch norms comes
+    back as a plain copy.
+    """
+    import torch
+    import torch.nn as nn
+
+    class Folded(nn.Module):
+        def forward(self, x, valid):
+            return x * valid
+
+    fused = copy.deepcopy(model).eval()
+    pairs = (("conv", "norm"), ("conv1", "norm1"), ("conv2", "norm2"), ("skip", "norm_skip"))
+    with torch.no_grad():
+        for module in list(fused.modules()):
+            for conv_name, norm_name in pairs:
+                norm = getattr(module, norm_name, None)
+                if type(norm).__name__ != "MaskedBatchNorm2d":
+                    continue
+                conv = getattr(module, conv_name)
+                scale = norm.weight / torch.sqrt(norm.running_var + norm.eps)
+                conv.weight.mul_(scale.view(-1, 1, 1, 1))
+                conv.bias = nn.Parameter(norm.bias - norm.running_mean * scale)
+                setattr(module, norm_name, Folded())
+    return fused
 
 
 # --- dataset shares ---------------------------------------------------------------------------------

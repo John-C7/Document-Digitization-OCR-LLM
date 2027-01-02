@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Fast encoder variants and distillation (Specs 025, 028) - 2027-01-02
+
+### Added
+- v4 options that are cheaper to run: `--stem slim` (ReLU and a mask-aware batch norm, folded into the convolutions at export), `--stem-channels`, and `--mid-stride 2` (middle blocks at half rate). A non-default variant is recorded in the checkpoint and `reader.json`. The default model is unchanged.
+- `train_htr.py --teacher-checkpoint` distils a v4 teacher into a v4 student frame by frame (`models/distill_ctc.py`).
+- The learning gate also trains each variant.
+- None of this has been trained on real data: no accuracy effect has been measured.
+
 ## [Unreleased] - Line-mode export (Spec 022) - 2027-01-02
 
 ### Added

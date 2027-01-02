@@ -2,9 +2,9 @@
 
     uv --directory backend run python ../eval/learning_gate.py --fonts-dir <folder with handwriting fonts>
 
-Trains small versions of v3, v4 and a control on the same rendered words and compares validation loss. The control
+Trains small versions of v3, v4, the variants of Spec 025 and a control on the same rendered words and compares validation loss. The control
 is v4 with the per-pixel normalisation that collapsed on the GPU: if it does not fail, the test proves nothing. This measures
-learning, not reading accuracy. Six runs of about five minutes each, two at a time.
+learning, not reading accuracy. Two runs of each model, two at a time; ``--models`` picks the variants.
 """
 from __future__ import annotations
 
@@ -23,7 +23,15 @@ sys.path[:0] = [str(ROOT / "models"), str(ROOT / "HTRPipeline")]
 import htr_datasets  # noqa: E402
 import train_htr  # noqa: E402
 
-MODELS = ("v3", "v4", "control")
+NARROW = (16, 48, 80, 128)
+VARIANTS: dict[str, dict] = {  # Spec 025: each must learn as v4 must
+    "slim": {"stem": "slim"},
+    "narrow": {"stem_channels": NARROW},
+    "slim-narrow": {"stem": "slim", "stem_channels": NARROW},
+    "mid2": {"mid_stride": 2},
+    "fast": {"stem": "slim", "stem_channels": NARROW, "mid_stride": 2},
+}
+MODELS = ("v3", "v4", "control", *VARIANTS)
 SEEDS = (1, 2)
 STEPS = 400  # at 100 steps the control is level with v3
 MARGIN = 0.15  # validation loss v4 may be above v3
@@ -38,7 +46,8 @@ def verdict(loss: dict[str, dict[int, float]]) -> str:
 
     if any(learns("control", s) for s in loss["v3"]):
         return "invalid"
-    return "pass" if all(learns("v4", s) for s in loss["v3"]) else "fail"
+    others = [m for m in loss if m not in ("v3", "control")]
+    return "pass" if all(learns(m, s) for m in others for s in loss["v3"]) else "fail"
 
 
 def lines(fonts: list[Path | None], count: int) -> list[tuple]:
@@ -62,7 +71,9 @@ def build(name: str, size: dict):
         return train_htr._get_v3_model_classes()[0](num_classes=train_htr.NUM_CLASSES, **size)
     import torch.nn as nn
 
-    model = train_htr._get_v4_model_classes()[0](num_classes=train_htr.NUM_CLASSES, self_condition=False, **size)
+    model = train_htr._get_v4_model_classes()[0](
+        num_classes=train_htr.NUM_CLASSES, self_condition=False, **size, **VARIANTS.get(name, {})
+    )
     if name == "control":
         class PerPixelNorm(nn.Module):
             def __init__(self, channels: int, shortcut: bool) -> None:
@@ -117,6 +128,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fonts-dir", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=STEPS)
+    ap.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS),
+                    help="v3, v4 and control are always trained")
     ap.add_argument("--jobs", type=int, default=2, help="runs at the same time, two CPU threads each")
     ap.add_argument("--out", type=Path, default=ROOT / "eval" / "cache" / "learning_gate")
     ap.add_argument("--one", nargs=2, metavar=("MODEL", "SEED"), help=argparse.SUPPRESS)
@@ -144,11 +157,14 @@ def main() -> int:
         subprocess.run([sys.executable, __file__, "--fonts-dir", str(args.fonts_dir), "--steps", str(args.steps),
                         "--out", str(args.out), "--one", job[0], str(job[1])], check=True)
 
+    models = [m for m in MODELS if m in ("v3", "v4", "control", *args.models)]
     with ThreadPoolExecutor(max(1, args.jobs)) as pool:
-        list(pool.map(run, [(m, s) for s in SEEDS for m in MODELS]))
-    last = {m: {s: json.loads((args.out / f"{m}-s{s}.json").read_text(encoding="utf-8"))[-1] for s in SEEDS} for m in MODELS}
+        list(pool.map(run, [(m, s) for s in SEEDS for m in models]))
+    last = {m: {s: json.loads((args.out / f"{m}-s{s}.json").read_text(encoding="utf-8"))[-1] for s in SEEDS} for m in models}
     result = verdict({m: {s: row["val_loss"] for s, row in by_seed.items()} for m, by_seed in last.items()})
-    print(json.dumps({"verdict": result, "last": last}, indent=1))
+    losses = {m: {s: row["val_loss"] for s, row in by_seed.items()} for m, by_seed in last.items()}
+    each = {m: verdict({k: losses[k] for k in ("v3", "control", m)}) for m in models if m not in ("v3", "control")}
+    print(json.dumps({"verdict": result, "each": each, "last": last}, indent=1))
     if result == "invalid":
         print("The control was not caught, so this says nothing about v4.")
     return 0 if result == "pass" else 1

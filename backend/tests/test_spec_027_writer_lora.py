@@ -118,6 +118,15 @@ def test_SC_027_04_adapter_belongs_to_one_base(tmp_path):
     assert not any(isinstance(m, lora.LoRALinear) for m in fresh.modules())
 
 
+def test_SC_027_11_a_variant_base_checkpoint_is_refused(tmp_path):
+    cls, _ = train_htr._get_v4_model_classes()
+    model = cls(num_classes=train_htr.NUM_CLASSES, mid_stride=2, **SMALL)
+    torch.save({"arch": train_htr.V4_MODEL_ARCHITECTURE, "model_state_dict": model.state_dict(),
+                "variant": model.variant}, tmp_path / "mid2.pt")
+    with pytest.raises(ValueError, match="variant"):
+        adapt_writer.load_base(tmp_path / "mid2.pt", SMALL["nhead"])
+
+
 # --- the command ------------------------------------------------------------------------------------
 
 
