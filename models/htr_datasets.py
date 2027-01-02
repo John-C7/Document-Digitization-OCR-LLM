@@ -1523,6 +1523,117 @@ def load_synth_bundle(folder: str | Path) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Text pseudo-labels and the frozen real sets (Spec 029)
+# ---------------------------------------------------------------------------
+
+FROZEN_DIR = Path(__file__).resolve().parents[1] / "eval" / "data" / "real"
+
+
+def _freeze_tools() -> Any:
+    """``eval/freeze_real_set.py``, so that frozen sets are matched with the hashes they were frozen with."""
+    folder = str(Path(__file__).resolve().parents[1] / "eval")
+    if folder not in sys.path:
+        sys.path.append(folder)
+    import freeze_real_set
+
+    return freeze_real_set
+
+
+def frozen_manifests(given: Sequence[str | Path] = ()) -> list[Path]:
+    """The ``given`` manifests and those in ``FROZEN_DIR``, which are checked whether named or not."""
+    names = _freeze_tools().REAL_SETS
+    return [*(Path(p) for p in given), *(p for p in (FROZEN_DIR / f"{n}.json" for n in names) if p.is_file())]
+
+
+def load_pseudo_labels(manifest: str | Path, min_agreement: float,
+                       frozen: Sequence[str | Path] = ()) -> list[dict[str, Any]]:
+    """Training records of the pseudo-labelled lines with enough agreement.
+
+    Raises ``ValueError`` for a manifest that does not match its description, and for a kept line that is in a
+    frozen real set (``frozen`` plus the manifests in ``FROZEN_DIR``).
+    """
+    frs = _freeze_tools()
+    path = Path(manifest).resolve()
+    if not 0.0 <= min_agreement <= 1.0:
+        raise ValueError(f"min_agreement must be between 0 and 1, not {min_agreement}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise ValueError(f"cannot read the pseudo-label manifest {path.name}: {err}") from err
+    rows = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or data.get("name") != "pseudo_labels" or not isinstance(rows, list) or not rows:
+        raise ValueError(f"{path.name} is not a pseudo_labels manifest with lines")
+
+    held = []
+    for held_path in frozen_manifests(frozen):
+        content = json.loads(held_path.read_text(encoding="utf-8"))
+        if not isinstance(content, dict) or content.get("name") not in frs.REAL_SETS or not content.get("lines"):
+            raise ValueError(f"{held_path} is not a manifest of a frozen set ({', '.join(frs.REAL_SETS)}) with lines")
+        lines = content["lines"]
+        held.append((content["name"], {x["sha256"] for x in lines}, frs._near_bits(x["near"] for x in lines),
+                     {(str(x["writer"]), str(x["page"])) for x in lines}))
+
+    root = path.parent
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for number, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise ValueError(f"{path.name}: line {number} is not an object")
+        for key, types in (("id", (str, int)), ("image", (str,)), ("text", (str,)), ("writer", (str, int)),
+                           ("page", (str, int)), ("agreement", (int, float))):
+            value = row.get(key)
+            if not isinstance(value, types) or isinstance(value, bool) or not str(value).strip():
+                raise ValueError(f"{path.name}: line {number}: {key} is missing, empty or of the wrong type")
+        line_id, text, agreement = str(row["id"]), row["text"], float(row["agreement"])
+        if line_id in seen:
+            raise ValueError(f"{line_id}: repeated id")
+        seen.add(line_id)
+        if not 0.0 <= agreement <= 1.0:
+            raise ValueError(f"{line_id}: agreement must be between 0 and 1")
+        if any(ch not in CHAR_TO_IDX for ch in text):
+            raise ValueError(f"{line_id}: characters outside printable ASCII")
+        image_path = (root / row["image"]).resolve()
+        if not image_path.is_relative_to(root) or not image_path.is_file():
+            raise ValueError(f"{line_id}: image is missing or outside the manifest's folder")
+        if agreement < min_agreement:
+            continue
+        image = frs.read_image(image_path)
+        exact, near = frs.exact_hash(image), frs.near_hash(image)
+        bits = frs._near_bits([near]) if near else []
+        page = (str(row["writer"]).strip(), str(row["page"]).strip())
+        for name, hashes, near_bits, pages in held:
+            if exact in hashes or page in pages or (bits and frs._is_near(bits[0], near_bits)):
+                raise ValueError(f"{line_id}: this line or its page is in {name} and cannot be trained on")
+        records.append({
+            "id": line_id,
+            "image": image,
+            "text": text,
+            "writer_id": page[0],
+            "writer_id_known": True,
+            "dataset": "pseudo",
+            "is_word_crop": False,
+            "width": int(image.shape[1]),
+            "height": int(image.shape[0]),
+        })
+    if not records:
+        raise ValueError(f"{path.name}: no line has an agreement of {min_agreement} or more")
+    return records
+
+
+def pixel_digests(records: Sequence[dict[str, Any]]) -> set[str]:
+    """Digests of the records' images as grayscale pixels, to compare with loaded pseudo-labels."""
+    digests: set[str] = set()
+    for rec in records:
+        image = rec.get("image")
+        if image is None and rec.get("path") is not None:
+            image = _freeze_tools().read_image(Path(str(rec["path"])))
+        if image is not None:
+            image = np.asarray(image.convert("L") if hasattr(image, "convert") else image)
+            digests.add(_record_image_sha256({"image": image}))
+    return digests
+
+
+# ---------------------------------------------------------------------------
 # Data Hygiene & Anti-Leakage Utilities
 # ---------------------------------------------------------------------------
 

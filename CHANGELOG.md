@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - Post-training in the trainer, sampling weights and pseudo-labels (Specs 026, 029) - 2027-01-02
+
+### Added
+- `train_htr.py --post-train mwer|scst` fine-tunes the `--init-weights` model towards the error rate, prints the share of lines whose readings differ in risk, and can stop when it is low.
+- `train_htr.py --hard-weight` draws a bundle's hard examples more often inside their dataset; `--pseudo-labels` adds text pseudo-labels to the training split only and refuses lines of the frozen real sets.
+- Both are off by default. None of this has been trained on real data: no accuracy effect has been measured.
+
 ## [Unreleased] - Fast encoder variants and distillation (Specs 025, 028) - 2027-01-02
 
 ### Added
